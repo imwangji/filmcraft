@@ -183,6 +183,20 @@ class ServerApiTests(unittest.TestCase):
         status, _, _ = self.request("GET", "/api/v1/storage/projects", headers={"Sec-Fetch-Site": "cross-site"})
         self.assertEqual(status, 403)
 
+    def test_upload_limits_can_be_checked_before_sending_a_file(self):
+        self.server.storage.max_upload_bytes = 3 * 1024 * 1024
+        for path, limit in (
+            ("/api/v1/storage/files", self.server.storage.max_upload_bytes),
+            ("/api/v1/storage/projects/upload", storage.MAX_PROJECT_BYTES),
+        ):
+            with self.subTest(path=path):
+                status, headers, data = self.request("HEAD", path)
+                self.assertEqual(status, 200)
+                self.assertEqual(int(headers["X-FilmCraft-Max-Upload-Bytes"]), limit)
+                self.assertEqual(data, b"")
+                status, _, _ = self.request("POST", path, headers={"Content-Length": str(limit + 1)})
+                self.assertEqual(status, 413)
+
 
 if __name__ == "__main__":
     unittest.main()

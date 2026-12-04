@@ -22,7 +22,7 @@ import gateway
 
 ITEM_ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$")
 MAX_PROJECT_BYTES = 128 * 1024 * 1024
-DEFAULT_MAX_UPLOAD_MB = 2048
+DEFAULT_MAX_UPLOAD_MB = 8192
 CHUNK_BYTES = 256 * 1024
 INVALID_NAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 PROJECT_PREFIX = "/server-projects/"

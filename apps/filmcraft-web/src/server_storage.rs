@@ -19,6 +19,7 @@ use crate::fs;
 use crate::import::on_ui;
 
 const PROJECTS_API: &str = "/api/v1/storage/projects";
+const PROJECT_UPLOAD_API: &str = "/api/v1/storage/projects/upload";
 const FILES_API: &str = "/api/v1/storage/files";
 const SERVER_PROJECT_PREFIX: &str = "/server-projects/";
 
@@ -91,6 +92,31 @@ async fn fetch_same_origin(
         request.headers().set("Content-Type", ct)?;
     }
     JsFuture::from(window.fetch_with_request(&request)).await?.dyn_into()
+}
+
+/// Check the server's configured limit before sending a request body. A rejection
+/// while the body is still in flight can surface as a browser network error.
+async fn check_upload_size(endpoint: &str, size: u64, language: Language) -> Result<(), JsValue> {
+    if size == 0 {
+        return Err(JsValue::from_str(language.tr("The file is empty.")));
+    }
+    let response = fetch_same_origin("HEAD", endpoint, None, None, language).await?;
+    if !response.ok() {
+        let status = response.status().to_string();
+        let error = i18n::fmt(language.tr("The project server rejected the request (HTTP {status})."), &[("status", &status)]);
+        return Err(JsValue::from_str(&error));
+    }
+    let limit = response
+        .headers()
+        .get("X-FilmCraft-Max-Upload-Bytes")?
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| JsValue::from_str(language.tr("Could not read the upload size limit. Reload the page and try again.")))?;
+    if size > limit {
+        let limit_mb = (limit / (1024 * 1024)).to_string();
+        let error = i18n::fmt(language.tr("The file exceeds the {limit} MB upload limit."), &[("limit", &limit_mb)]);
+        return Err(JsValue::from_str(&error));
+    }
+    Ok(())
 }
 
 pub async fn list_projects() -> Result<Vec<ServerProject>, String> {
@@ -220,9 +246,10 @@ pub async fn upload_project_file(file: web_sys::File) -> Result<String, String> 
 }
 
 async fn upload_project_file_inner(file: web_sys::File, language: Language) -> Result<String, JsValue> {
+    check_upload_size(PROJECT_UPLOAD_API, file.size() as u64, language).await?;
     let buf = JsFuture::from(file.array_buffer()).await?;
     let bytes = js_sys::Uint8Array::new(&buf).to_vec();
-    let url = format!("{PROJECTS_API}/upload?name={}", encode_component(&file.name()));
+    let url = format!("{PROJECT_UPLOAD_API}?name={}", encode_component(&file.name()));
     let blob = fs::bytes_to_blob(&bytes, "application/json; charset=utf-8")?;
     let body: JsValue = blob.into();
     let response = fetch_same_origin("POST", &url, Some("application/json; charset=utf-8"), Some(&body), language).await?;
@@ -331,6 +358,7 @@ pub async fn upload_media_file(file: &web_sys::File) -> Result<String, String> {
 }
 
 async fn upload_media_file_xhr(file: &web_sys::File, upload_id: u64, display_name: &str, total: u64, language: Language) -> Result<String, JsValue> {
+    check_upload_size(FILES_API, total, language).await?;
     let url = format!("{FILES_API}?name={}", encode_component(display_name));
     let xhr = web_sys::XmlHttpRequest::new()?;
     xhr.open_with_async("POST", &url, true)?;

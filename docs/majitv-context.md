@@ -75,7 +75,8 @@ E:\majitv\
 - `PUT /api/v1/storage/projects/<id>`：原子保存 `.fcproj`
 - `DELETE /api/v1/storage/projects/<id>`：删除工程目录
 - `GET /api/v1/storage/files`：列出已上传媒体文件元数据
-- `POST /api/v1/storage/files?name=...`：流式上传媒体文件（默认上限 `2048 MB`，可通过 `FILMCRAFT_MAX_UPLOAD_MB` 调整）
+- `POST /api/v1/storage/files?name=...`：流式上传媒体文件（默认上限 `8192 MB`，可通过 `FILMCRAFT_MAX_UPLOAD_MB` 调整）
+- `HEAD /api/v1/storage/files` 和 `HEAD /api/v1/storage/projects/upload` 通过 `X-FilmCraft-Max-Upload-Bytes` 返回对应的文件大小上限，网页在上传前校验。
 - `GET` / `HEAD /api/v1/storage/files/<id>/<filename>`：支持 `Accept-Ranges: bytes` 与 `206 Partial Content` 分段流式读取
 
 **虚拟路径映射**：

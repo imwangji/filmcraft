@@ -37,7 +37,7 @@ py -3 .\Start-Majitv.py
 | FILMCRAFT_WEB_ORIGIN | 反向代理对团队提供的 HTTPS 地址 |
 | FILMCRAFT_PROJECTS_DIR | 服务器工程文件目录，默认部署目录平级的 `../projects` |
 | FILMCRAFT_FILES_DIR | 服务器媒体文件目录，默认部署目录平级的 `../files` |
-| FILMCRAFT_MAX_UPLOAD_MB | 单次媒体上传大小上限（MB），默认 `2048` |
+| FILMCRAFT_MAX_UPLOAD_MB | 单个媒体文件上传大小上限（MB），默认 `8192` |
 | FILMCRAFT_PACKAGING_URL | 运行机器能访问的包装库 URL，默认 `http://127.0.0.1:8765`。网页会同源转发包装参考视频 |
 | BRAVE_SEARCH_API_KEY | 公网搜索 API 密钥 |
 | STORYBLOCKS_API_KEY、STORYBLOCKS_API_SECRET | Storyblocks API 凭据 |

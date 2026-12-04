@@ -94,6 +94,12 @@ class Handler(SimpleHTTPRequestHandler):
             remaining -= len(chunk)
         return b"".join(chunks)
 
+    def upload_limit(self, limit: int):
+        self.send_response(200)
+        self.send_header("X-FilmCraft-Max-Upload-Bytes", str(limit))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
     def guard(self):
         if self.headers.get("Host", "").lower() not in self.server.allowed_hosts:
             raise gateway.Failure("请求的主机地址与部署配置不符。", 421)
@@ -123,12 +129,15 @@ class Handler(SimpleHTTPRequestHandler):
                 record = store.create_project(body.get("name") if isinstance(body.get("name"), str) else None)
                 return self.json({"status": "ok", "project": record}, status=201)
 
-        if path == f"{projects_base}/upload" and self.command == "POST":
-            length = self.read_content_length(storage.MAX_PROJECT_BYTES)
-            raw_name = (query.get("name") or [None])[0]
-            data = self.read_exact(length)
-            record = store.upload_project(raw_name, data)
-            return self.json({"status": "ok", "project": record}, status=201)
+        if path == f"{projects_base}/upload":
+            if self.command == "HEAD":
+                return self.upload_limit(storage.MAX_PROJECT_BYTES)
+            if self.command == "POST":
+                length = self.read_content_length(storage.MAX_PROJECT_BYTES)
+                raw_name = (query.get("name") or [None])[0]
+                data = self.read_exact(length)
+                record = store.upload_project(raw_name, data)
+                return self.json({"status": "ok", "project": record}, status=201)
 
         if path.startswith(f"{projects_base}/"):
             project_id = path.removeprefix(f"{projects_base}/")
@@ -166,7 +175,9 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.json({"status": "ok", "id": project_id})
 
         if path == files_base:
-            if self.command in {"GET", "HEAD"}:
+            if self.command == "HEAD":
+                return self.upload_limit(store.max_upload_bytes)
+            if self.command == "GET":
                 return self.json({"status": "ok", "files": store.list_files()})
             if self.command == "POST":
                 length = self.read_content_length(store.max_upload_bytes)

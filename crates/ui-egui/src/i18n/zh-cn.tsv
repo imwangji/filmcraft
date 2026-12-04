@@ -3858,6 +3858,9 @@
 	Saving project to server…	正在保存…
 	Saved project to server	已保存
 	Could not reach the project server.	无法连接服务。
+	The file is empty.	文件为空。
+	Could not read the upload size limit. Reload the page and try again.	无法读取上传上限，请刷新页面后重试。
+	The file exceeds the {limit} MB upload limit.	文件超过单个文件 {limit} MB 的上传上限。
 	Invalid project server response (HTTP {status}).	服务返回了无效响应（HTTP {status}）。
 	The project server rejected the request (HTTP {status}).	请求失败（HTTP {status}）。
 	Failed to save project to server: {error}	保存失败：{error}
