@@ -31,6 +31,7 @@ impl FilmcraftApp {
         Self {
             session,
             ui: UiState { language, ..UiState::default() },
+            majitv: false,
             tokens: Tokens::for_kind(ThemeKind::Dark),
             frames,
             scope_worker: scope_worker::ScopeWorker::new(),
@@ -136,6 +137,10 @@ impl FilmcraftApp {
             workspaces,
             menu_workspaces: Default::default(),
         }
+    }
+
+    pub fn awaiting_project(&self) -> bool {
+        self.majitv && self.session.document_epoch == 0
     }
 
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {

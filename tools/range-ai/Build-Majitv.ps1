@@ -40,11 +40,12 @@ try {
     $filmPageText = [ordered]@{
         '<html lang="en">' = '<html lang="zh-CN">'
         '<title>FilmCraft</title>' = '<title>FilmCraft MAJI TV</title>'
-        '<canvas id="filmcraft_canvas">' = '<canvas id="filmcraft_canvas" data-interface-language="zh-cn" data-chinese-font="./NotoSansCJKsc-Regular.otf">'
+        '<canvas id="filmcraft_canvas">' = '<canvas id="filmcraft_canvas" data-filmcraft-edition="majitv" data-interface-language="zh-cn" data-chinese-font="./NotoSansCJKsc-Regular.otf">'
         'Loading FilmCraft…' = '正在加载 FilmCraft MAJI TV…'
         'FilmCraft stopped working' = 'FilmCraft 停止运行'
         'Unsaved changes are kept in the browser every few seconds and come back when you reload.' = '浏览器每隔几秒保存一次未保存的更改，刷新后即可恢复。'
-        '>Reload</button>' = '>重新加载</button>'
+        '>Reload</button>' = '>重新加载并恢复</button>'
+        '() => location.reload();' = '() => { const url = new URL(location.href); url.searchParams.delete("fresh"); url.searchParams.delete("norecover"); url.searchParams.set("recover", ""); location.assign(url); };'
         'FilmCraft failed to start:' = 'FilmCraft 启动失败：'
     }
     foreach ($filmOriginal in $filmPageText.Keys) {

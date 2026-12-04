@@ -142,6 +142,7 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
     let t0 = web_time::Instant::now();
     let doc = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
     let canvas: web_sys::HtmlCanvasElement = doc.get_element_by_id(&canvas_id).ok_or("no canvas")?.dyn_into()?;
+    let majitv = canvas.get_attribute("data-filmcraft-edition").as_deref() == Some("majitv");
     let interface_language = canvas.get_attribute("data-interface-language").as_deref().and_then(Language::parse);
     if let Some(url) = canvas.get_attribute("data-chinese-font") {
         let file = api::fetch_file(&url, Some("Noto Sans CJK SC".to_owned())).await?;
@@ -168,13 +169,17 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
 
     // Media kept in OPFS by earlier sessions come back under their paths (recovery).
     let restored = if !in_host_mode && opfs::available() && !query_flag("fresh") { recovery::restore_media().await } else { 0 };
-    let recovered = if in_host_mode || query_flag("fresh") || query_flag("norecover") { None } else { recovery::load_snapshot().await };
+    let recovered = if in_host_mode || query_flag("fresh") || query_flag("norecover") || (majitv && !query_flag("recover")) {
+        None
+    } else {
+        recovery::load_snapshot().await
+    };
     webcodecs::probe().await;
 
     api::install()?;
     import::install_drop_handlers()?;
 
-    let demo = !in_host_mode && !query_flag("empty");
+    let demo = !majitv && !in_host_mode && !query_flag("empty");
     let mut web_options = eframe::WebOptions::default();
     // `?webgl`: WebGL2 only. The page reloads with it when starting on WebGPU fails (an adapter
     // whose device can't be created, a driver the browser rejects…); see `index.html`.
@@ -229,6 +234,7 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
                     let _ = session.execute("file.openDemoProject", json!({}));
                 }
                 let mut app = FilmcraftApp::new(session);
+                app.majitv = majitv && !in_host_mode;
                 import::install_hooks(&mut app);
                 range_ai::install_hooks(&mut app);
                 // Settings ▸ General ▸ Interface Language ▸ System Language (#218): the browser's languages.

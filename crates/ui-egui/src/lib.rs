@@ -214,6 +214,8 @@ mod range_ai;
 pub struct FilmcraftApp {
     pub session: Session,
     pub ui: UiState,
+    /// The MAJI TV web edition uses a project chooser and its own header layout.
+    pub majitv: bool,
     pub tokens: Tokens,
     pub frames: Arc<FrameServer>,
     /// Video Scopes signals and images, computed off the UI pass.

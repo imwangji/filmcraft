@@ -249,6 +249,9 @@ fn export_preview_command<'a>(app: &FilmcraftApp, id: &'a str, params: &Value) -
 
 /// Execute a UI or engine command by id.
 pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut params: Value) -> Result<Value, String> {
+    if app.majitv && demo_command(id) {
+        return Err(format!("unknown command: {id}"));
+    }
     if let Some(tool) = crate::range_ai::Tool::for_command(id) {
         return crate::range_ai::open(app, tool).map(|()| Value::Null);
     }
@@ -1091,6 +1094,9 @@ pub const NATIVE_APP_MENU: [&str; 4] = ["Settings", "Hide FilmCraft", "Hide Othe
 
 pub fn menu_items(app: &FilmcraftApp) -> Vec<MenuItem> {
     let mut v = menu_items_for(&app.session);
+    if app.majitv {
+        v.retain(|item| !demo_command(&item.id));
+    }
     for it in &mut v {
         it.label = app.ui.language.tr(&it.label).to_string();
         match it.id.as_str() {
@@ -1124,6 +1130,10 @@ pub fn menu_items(app: &FilmcraftApp) -> Vec<MenuItem> {
     crate::panels::workspaces::menu(app, &mut v);
     open_recent(&mut v, &app.session, |n| app.ui.language.tr(n).to_string());
     v
+}
+
+fn demo_command(id: &str) -> bool {
+    matches!(id, "file.openDemoProject" | "file.importDemoFootage")
 }
 
 /// Checkmark state of the engine's on/off menu commands (`{"on":bool?}`, toggled when invoked from a

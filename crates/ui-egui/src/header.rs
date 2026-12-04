@@ -1,7 +1,5 @@
-//! The header bar (Premiere 26 layout, 38 pt): Home and Import / Edit / Export on the left, the
-//! document title centred, the workspace name and quick actions on the right. On macOS the menus
-//! live in the native menu bar (set up by the app); elsewhere a compact in-window menu bar follows
-//! the mode tabs.
+//! The header bar (38 pt): document title, workspace and quick actions. The MAJI TV edition
+//! puts the in-window menus on the left and the mode tabs on the right.
 
 use egui::{Color32, Rect, Sense, Stroke, pos2, vec2};
 
@@ -30,35 +28,18 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
     }
     let mut x = rect.min.x + if app.integrated_titlebar { 104.0 } else { 14.0 };
-    // Home
-    let home = Rect::from_center_size(pos2(x + 10.0, rect.center().y), vec2(26.0, 26.0));
-    let hresp = ui.interact(home, egui::Id::unique("hdr-home"), Sense::click()).on_hover_text(tl!("Home"));
-    app.auto.add("header.home", home, "Home");
-    if hresp.hovered() {
-        p.rect_filled(home, 4.0, t.hover);
-    }
-    icons::paint(&p, home.shrink(5.0), Icon::Home, if hresp.hovered() { t.text } else { t.text_dim });
-    if hresp.clicked() {
-        app.ui.mode = Mode::Import;
-    }
-    x = home.max.x + 16.0;
-    // Mode tabs (14 pt; active = primary text with a 2 pt underline under the label)
-    for (m, label, shown) in [(Mode::Import, "Import", tl!("Import")), (Mode::Edit, "Edit", tl!("Edit")), (Mode::Export, "Export", tl!("Export"))] {
-        let active = app.ui.mode == m;
-        let galley = p.layout_no_wrap(shown.to_string(), Tokens::ui(14.0), if active { t.tab_text_active } else { t.tab_text });
-        let r = Rect::from_min_size(pos2(x - 6.0, rect.min.y + 6.0), vec2(galley.size().x + 12.0, rect.height() - 12.0));
-        let resp = ui.interact(r, egui::Id::unique(("mode", label)), Sense::click());
-        app.auto.add(&format!("header.mode.{}", label.to_ascii_lowercase()), r, label);
-        let col = if active || resp.hovered() { t.tab_text_active } else { t.tab_text };
-        let gw = galley.size().x;
-        p.galley_with_override_text_color(pos2(x, rect.center().y - galley.size().y / 2.0), galley, col);
-        if active {
-            p.line_segment([pos2(x, rect.min.y + 29.0), pos2(x + gw, rect.min.y + 29.0)], Stroke::new(2.0, t.tab_text_active));
+    if !app.majitv {
+        let home = Rect::from_center_size(pos2(x + 10.0, rect.center().y), vec2(26.0, 26.0));
+        let hresp = ui.interact(home, egui::Id::unique("hdr-home"), Sense::click()).on_hover_text(tl!("Home"));
+        app.auto.add("header.home", home, "Home");
+        if hresp.hovered() {
+            p.rect_filled(home, 4.0, t.hover);
         }
-        if resp.clicked() {
-            app.set_mode(m);
+        icons::paint(&p, home.shrink(5.0), Icon::Home, if hresp.hovered() { t.text } else { t.text_dim });
+        if hresp.clicked() {
+            app.ui.mode = Mode::Import;
         }
-        x += gw + 24.0;
+        x = mode_tabs(app, ui, rect, home.max.x + 16.0, false);
     }
     let mut left_end = x;
     // In-window menus when there is no native menu bar.
@@ -139,7 +120,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ui.painter().galley(pos2(r.min.x + 25.0, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
         // Localized menus and user titles can be wider than English. Use the actual gap.
         let left = left_end + 12.0;
-        let right = r.min.x - 12.0;
+        let right = if app.majitv { mode_tabs(app, ui, rect, r.min.x - 12.0, true) } else { r.min.x - 12.0 };
         if right > left + 40.0 {
             let mut job = egui::text::LayoutJob::simple_singleline(title, Tokens::ui(14.0), t.tab_text_active);
             job.wrap.max_width = right - left;
@@ -202,6 +183,36 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             ui.ctx().data_mut(|d| d.insert_temp(popup_id, false));
         }
     }
+}
+
+/// Mode tabs with a 2 pt underline under the active label. Returns the edge facing the title.
+fn mode_tabs(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, edge: f32, right_aligned: bool) -> f32 {
+    let t = app.tokens;
+    let p = ui.painter();
+    let tabs = [(Mode::Import, "Import", tl!("Import")), (Mode::Edit, "Edit", tl!("Edit")), (Mode::Export, "Export", tl!("Export"))]
+        .map(|(mode, label, shown)| (mode, label, p.layout_no_wrap(shown.to_string(), Tokens::ui(14.0), t.tab_text)));
+    let mut x = edge;
+    if right_aligned {
+        x -= tabs.iter().map(|(_, _, galley)| galley.size().x + 24.0).sum::<f32>() - 18.0;
+    }
+    let left = x - 12.0;
+    for (mode, label, galley) in tabs {
+        let active = app.ui.mode == mode;
+        let width = galley.size().x;
+        let r = Rect::from_min_size(pos2(x - 6.0, rect.min.y + 6.0), vec2(width + 12.0, rect.height() - 12.0));
+        let resp = ui.interact(r, egui::Id::unique(("mode", label)), Sense::click());
+        app.auto.add(&format!("header.mode.{}", label.to_ascii_lowercase()), r, label);
+        let color = if active || resp.hovered() { t.tab_text_active } else { t.tab_text };
+        p.galley_with_override_text_color(pos2(x, rect.center().y - galley.size().y / 2.0), galley, color);
+        if active {
+            p.line_segment([pos2(x, rect.min.y + 29.0), pos2(x + width, rect.min.y + 29.0)], Stroke::new(2.0, t.tab_text_active));
+        }
+        if resp.clicked() {
+            app.set_mode(mode);
+        }
+        x += width + 24.0;
+    }
+    if right_aligned { left } else { x }
 }
 
 #[cfg(test)]

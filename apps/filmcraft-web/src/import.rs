@@ -174,7 +174,7 @@ pub fn take_files(files: Vec<web_sys::File>) {
                 crate::post(move |w, _| w.app.status(e));
             }
         }
-        if !media.is_empty() {
+        if !media.is_empty() && !on_ui(|w, _| w.app.awaiting_project()).await {
             import_files(media).await;
         }
     });
