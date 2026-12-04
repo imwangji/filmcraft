@@ -22,7 +22,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use filmcraft_frame::{AudioBuffer, VideoFrame};
 use filmcraft_isobmff::{CodecConfig, Mp4File, TrackKind};
@@ -76,6 +76,8 @@ thread_local! {
     /// Codec families the browser decodes ("avc", "hevc", "vp9", "av1").
     static SUPPORTED: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
     static SESSIONS: RefCell<HashMap<u32, Session>> = RefCell::new(HashMap::new());
+    static DECODER_LRU: RefCell<crate::decoder_pool::DecoderLru> = RefCell::new(crate::decoder_pool::DecoderLru::default());
+    static EVICTED: Cell<u64> = const { Cell::new(0) };
     static NEXT_ID: Cell<u32> = const { Cell::new(1) };
     static CANVAS: RefCell<Option<(web_sys::OffscreenCanvas, web_sys::OffscreenCanvasRenderingContext2d)>> = const { RefCell::new(None) };
     static DECODED: Cell<u64> = const { Cell::new(0) };
@@ -205,7 +207,16 @@ pub fn stats() -> serde_json::Value {
         let s = s.borrow();
         json!({"nativeFrames":s.native,"canvasFrames":s.canvas,"closedFrames":s.closed,"staleFrames":s.stale,"nativeBytes":s.bytes,"nativeMs":s.native_ms,"canvasMs":s.canvas_ms,"canvasReasons":s.reasons})
     });
-    json!({"sources": SOURCES.with(Cell::get), "framesDecoded": DECODED.with(Cell::get), "fallbacks": FALLBACKS.with(Cell::get), "sessions": sessions,"transfers":transfers})
+    json!({
+        "sources": SOURCES.with(Cell::get),
+        "framesDecoded": DECODED.with(Cell::get),
+        "fallbacks": FALLBACKS.with(Cell::get),
+        "activeDecoders": sessions.len(),
+        "maxActiveDecoders": crate::decoder_pool::MAX_ACTIVE_DECODERS,
+        "evictedDecoders": EVICTED.with(Cell::get),
+        "sessions": sessions,
+        "transfers": transfers
+    })
 }
 
 /// A [`SharedReader`] as the demuxer's byte source.
@@ -261,7 +272,7 @@ pub fn reader_opener(name: &str, head: &[u8], reader: &SharedReader) -> Option<R
         track,
         id,
         config: Config { codec, description, width: w, height: h, rotation, color, par },
-        state: Mutex::new(Cache::default()),
+        state: Arc::new(Mutex::new(Cache::default())),
     })))
 }
 
@@ -302,6 +313,7 @@ struct Session {
     copying: Rc<Cell<u32>>,
     generation: Rc<Cell<u64>>,
     alive: Rc<Cell<bool>>,
+    cache: Weak<Mutex<Cache>>,
     _closures: (Closure<dyn FnMut(JsValue)>, Closure<dyn FnMut(JsValue)>),
 }
 
@@ -329,7 +341,7 @@ fn to_rgba(frame: &JsValue) -> Option<VideoFrame> {
 }
 
 impl Session {
-    fn new(cfg: &Config) -> Result<Session, JsValue> {
+    fn new(cfg: &Config, cache: Weak<Mutex<Cache>>) -> Result<Session, JsValue> {
         let vd = ctor("VideoDecoder").ok_or("no VideoDecoder")?;
         let out: Rc<RefCell<Vec<(i64, VideoFrame)>>> = Rc::default();
         let errored = Rc::new(Cell::new(false));
@@ -417,10 +429,20 @@ impl Session {
             copying,
             generation,
             alive,
+            cache,
             _closures: (on_output, on_error),
         };
         s.configure(cfg)?;
         Ok(s)
+    }
+
+    fn is_busy(&self) -> bool {
+        let fresh = now_ms() - self.last_output.get() < STALE_MS;
+        fresh
+            && (self.flushing.get()
+                || self.copying.get() > 0
+                || self.queue() > 0
+                || (!self.needs_key && self.target != i64::MIN && self.out_max.get() < self.target))
     }
 
     fn configure(&self, cfg: &Config) -> Result<(), JsValue> {
@@ -458,7 +480,7 @@ pub struct WcSource {
     track: usize,
     id: u32,
     config: Config,
-    state: Mutex<Cache>,
+    state: Arc<Mutex<Cache>>,
 }
 
 enum Drive {
@@ -477,15 +499,41 @@ impl WcSource {
         let n = t.samples.len();
         SESSIONS.with(|ss| {
             let mut ss = ss.borrow_mut();
-            let s = match ss.entry(self.id) {
-                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                std::collections::hash_map::Entry::Vacant(v) => match Session::new(&self.config) {
-                    Ok(s) => v.insert(s),
+            let created = !ss.contains_key(&self.id);
+            if created {
+                match Session::new(&self.config, Arc::downgrade(&self.state)) {
+                    Ok(s) => {
+                        ss.insert(self.id, s);
+                    }
                     Err(e) => {
                         log::warn!("WebCodecs: {e:?}");
                         return Drive::Failed;
                     }
-                },
+                }
+            }
+            let victims = DECODER_LRU.with(|lru| {
+                let mut lru = lru.borrow_mut();
+                lru.touch(self.id);
+                if created {
+                    lru.evict_candidates(self.id, crate::decoder_pool::MAX_ACTIVE_DECODERS, crate::decoder_pool::HARD_ACTIVE_DECODERS, |id| {
+                        ss.get(&id).is_some_and(Session::is_busy)
+                    })
+                } else {
+                    Vec::new()
+                }
+            });
+            for victim_id in victims {
+                if let Some(victim) = ss.remove(&victim_id) {
+                    if let Some(cache) = victim.cache.upgrade()
+                        && let Ok(mut guard) = cache.try_lock()
+                    {
+                        guard.frames.clear();
+                    }
+                    EVICTED.with(|e| e.set(e.get().saturating_add(1)));
+                }
+            }
+            let Some(s) = ss.get_mut(&self.id) else {
+                return Drive::Failed;
             };
             if s.errored.get() {
                 return Drive::Failed;
@@ -602,6 +650,11 @@ impl Drop for WcSource {
                 ss.remove(&self.id);
             }
         });
+        DECODER_LRU.with(|lru| {
+            if let Ok(mut lru) = lru.try_borrow_mut() {
+                lru.remove(self.id);
+            }
+        });
     }
 }
 
@@ -624,6 +677,11 @@ impl MediaSource for WcSource {
         let want = t.samples[i].pts;
         self.collect(&mut c, want);
         if let Some(f) = c.frames.get(&want) {
+            DECODER_LRU.with(|lru| {
+                if let Ok(mut lru) = lru.try_borrow_mut() {
+                    lru.touch(self.id);
+                }
+            });
             return Ok(f.clone());
         }
         match self.drive(i, want) {

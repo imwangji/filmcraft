@@ -20,11 +20,14 @@
 
 pub mod api;
 pub mod audio;
+pub mod decoder_pool;
 pub mod download_pacing;
 pub mod fs;
 pub mod host;
 pub mod hostmode;
 pub mod import;
+mod lookahead;
+pub mod lookahead_policy;
 pub mod opfs;
 mod range_ai;
 pub mod recovery;
@@ -92,6 +95,7 @@ pub struct WebApp {
     pub app: FilmcraftApp,
     pub audio: Option<audio::Handle>,
     pub autosave: recovery::Autosave,
+    pub lookahead: lookahead::Lookahead,
     /// The host bridge in host mode (`?host=parent` / `data-host="page"`): written files go to
     /// the host instead of downloads, it hears about unsaved changes, and it opens the files it
     /// sends.
@@ -128,6 +132,7 @@ impl eframe::App for WebApp {
             server_storage::cancel_original_cache();
             self.app.server_projects.finish_original_caching();
         }
+        self.lookahead.tick(&self.app);
         self.autosave.tick(&self.app.session, ctx);
         self.app.finish_ime_reset_logic(ctx);
         filmcraft_ui_egui::framework::close_path(ctx, &mut self.app);
@@ -286,7 +291,7 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
                 }
                 set_info("audio", json!(audio.is_some()));
                 set_info("restoredMedia", json!(restored));
-                Ok(Box::new(WebApp { app, audio, autosave: recovery::Autosave::default(), host: host_for_app }))
+                Ok(Box::new(WebApp { app, audio, autosave: recovery::Autosave::default(), lookahead: lookahead::Lookahead::default(), host: host_for_app }))
             }),
         )
         .await;

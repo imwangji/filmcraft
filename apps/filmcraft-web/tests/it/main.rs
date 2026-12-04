@@ -1,3 +1,5 @@
+mod decoder_pool;
 mod download_pacing;
 mod hostmode;
+mod lookahead_policy;
 mod recovery_policy;

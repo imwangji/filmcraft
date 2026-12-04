@@ -45,7 +45,7 @@ E:\majitv\
         └── proxies\          # 720p 流畅代理缓存目录（FILMCRAFT_PROXIES_DIR，可随时清理重建）
 ```
 
-> 720p 服务端自动代理与「流畅 720p / 原画」按需缓存预览的完整技术方案与回归测试用例见 [docs/majitv-proxy-design.md](majitv-proxy-design.md) 及 GitHub Issue [imwangji/filmcraft#1](https://github.com/imwangji/filmcraft/issues/1)。后续每个新需求都应在 `imwangji/filmcraft` 创建对应的 GitHub Issue 作为回归测试用例。
+> 720p 服务端自动代理与「流畅 720p / 原画」按需缓存预览的完整技术方案与回归测试用例见 [docs/majitv-proxy-design.md](majitv-proxy-design.md) 及 GitHub Issue [imwangji/filmcraft#1](https://github.com/imwangji/filmcraft/issues/1)；大量零碎素材播放与 Seek 优化（WebCodecs 解码器 LRU 池 + 播放头前瞻预热）见 [docs/majitv-fragmented-clips-design.md](majitv-fragmented-clips-design.md) 及 GitHub Issue [imwangji/filmcraft#2](https://github.com/imwangji/filmcraft/issues/2)。后续每个新需求都应在 `imwangji/filmcraft` 创建对应的 GitHub Issue 作为回归测试用例。
 
 - **物理分离约束**：
   - `app\` 可随时重新打包、升级、回滚甚至清空重装，绝不混入任何用户数据；
