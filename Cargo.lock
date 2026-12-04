@@ -3417,11 +3417,13 @@ dependencies = [
  "pollster 1.0.1",
  "rayon",
  "rustix 1.1.6",
+ "rustls-rustcrypto",
  "serde",
  "serde_json",
  "tempfile",
  "toml 1.1.6+spec-1.1.0",
  "unicode-bidi",
+ "ureq",
  "web-time",
 ]
 

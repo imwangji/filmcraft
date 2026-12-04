@@ -5,6 +5,8 @@ use crate::{Dialog, FilmcraftApp};
 
 pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     crate::panels::marker_properties::show(app, ctx);
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::range_ai::show(app, ctx);
     crate::panels::custom_colors::show(app, ctx);
     crate::panels::palette_manager::show(app, ctx);
     crate::panels::media_dialogs::show(app, ctx);

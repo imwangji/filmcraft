@@ -74,3 +74,20 @@ fn mark_selection_in_the_ruler_menu_marks_the_selected_clips() {
     assert_eq!(q.mark_in, Some(start), "the In point is the selection's start");
     assert_eq!(q.mark_out, Some(end - frame), "the Out point is its last frame");
 }
+
+#[test]
+fn opens_range_ai_from_the_ruler_with_both_marks() {
+    let mut d = Driver::demo();
+    d.ok("engine.execute", json!({"command": "playhead.set", "params": {"seconds": 1.0}}));
+    d.ok("engine.execute", json!({"command": "markers.markIn", "params": {}}));
+    d.ok("engine.execute", json!({"command": "playhead.set", "params": {"seconds": 3.0}}));
+    d.ok("engine.execute", json!({"command": "markers.markOut", "params": {}}));
+    d.frames(2);
+    let (x, y) = d.centre("timeline.ruler");
+    d.ok("ui.click", json!({"x": x + 300.0, "y": y, "button": "right"}));
+    d.ok("ui.click", json!({"id": "timeline.rulerMenu.rangeAi"}));
+    assert!(d.has("rangeAi.query"));
+    d.ok("ui.key", json!({"key": "Escape"}));
+    d.frames(2);
+    assert!(!d.has("rangeAi.query"));
+}

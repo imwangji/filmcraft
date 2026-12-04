@@ -47,6 +47,8 @@ impl FilmcraftApp {
             updates_rt: Default::default(),
             file_dialogs: Default::default(),
             native_dialog: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            range_ai: None,
             overwrite_prompt: None,
             auto: Default::default(),
             ime_replacement_epoch: 0,
