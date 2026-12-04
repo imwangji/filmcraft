@@ -3780,18 +3780,17 @@
 	Read Video Scopes	读取视频示波器
 
 # 时间轴出入点 AI
-	AI for In/Out Range…	出入点 AI 助手…
-	AI for In/Out Range	出入点 AI 助手
+	Analyze Packaging	分析包装方案
+	Find Matching Media	寻找相应素材
+	Generate AI Video	生成AI视频
 	Set both an In and an Out point.	请先设置入点和出点。
-	Packaging	栏目包装
 	Stock Media	素材库
 	Web	网页
-	Find Packaging	查找包装方案
 	Search Stock Media	搜索素材库
 	Search Web	搜索网页
-	Generate Video	生成视频
 	The AI request stopped.	AI 请求已中断。
-	Dialogue, search terms, or video prompt	台词、搜索关键词或视频提示词
+	Dialogue or search terms	对白或搜索关键词
+	Video prompt	视频提示词
 	Enter a shorter request before continuing.	请输入 1 至 500 字后再继续。
 	Waiting for the AI server…	正在等待 AI 服务响应…
 	No results found.	没有找到结果。

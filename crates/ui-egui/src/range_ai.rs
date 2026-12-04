@@ -49,7 +49,13 @@ impl Range {
     }
 }
 
-pub(crate) struct Draft {
+#[derive(Default)]
+pub(crate) struct State {
+    drafts: [Option<Draft>; 3],
+    visible: Option<Tool>,
+}
+
+struct Draft {
     range: Range,
     query: String,
     action: Action,
@@ -58,7 +64,58 @@ pub(crate) struct Draft {
     error: Option<String>,
     focus_query: bool,
     applied: bool,
-    visible: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Tool {
+    Packaging,
+    Materials,
+    Video,
+}
+
+impl Tool {
+    const ALL: [Self; 3] = [Self::Packaging, Self::Materials, Self::Video];
+
+    pub(crate) fn for_command(id: &str) -> Option<Self> {
+        match id {
+            "timeline.analyzePackaging" | "timeline.rangeAi" => Some(Self::Packaging),
+            "timeline.findMatchingMedia" => Some(Self::Materials),
+            "timeline.generateAiVideo" => Some(Self::Video),
+            _ => None,
+        }
+    }
+
+    fn menu_id(self) -> &'static str {
+        match self {
+            Self::Packaging => "timeline.rulerMenu.analyzePackaging",
+            Self::Materials => "timeline.rulerMenu.findMatchingMedia",
+            Self::Video => "timeline.rulerMenu.generateAiVideo",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Packaging => tl!("Analyze Packaging"),
+            Self::Materials => tl!("Find Matching Media"),
+            Self::Video => tl!("Generate AI Video"),
+        }
+    }
+
+    fn query_label(self) -> &'static str {
+        match self {
+            Self::Packaging => tl!("Dialogue"),
+            Self::Materials => tl!("Dialogue or search terms"),
+            Self::Video => tl!("Video prompt"),
+        }
+    }
+
+    fn default_action(self) -> Action {
+        match self {
+            Self::Packaging => Action::Packaging,
+            Self::Materials => Action::Stock,
+            Self::Video => Action::Video,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -71,23 +128,12 @@ enum Action {
 }
 
 impl Action {
-    const ALL: [Self; 4] = [Self::Packaging, Self::Stock, Self::Web, Self::Video];
-
-    fn mode(self) -> &'static str {
-        match self {
-            Self::Packaging => tl!("Packaging"),
-            Self::Stock => tl!("Stock Media"),
-            Self::Web => tl!("Web"),
-            Self::Video => tl!("Video"),
-        }
-    }
-
     fn label(self) -> &'static str {
         match self {
-            Self::Packaging => tl!("Find Packaging"),
+            Self::Packaging => Tool::Packaging.label(),
             Self::Stock => tl!("Search Stock Media"),
             Self::Web => tl!("Search Web"),
-            Self::Video => tl!("Generate Video"),
+            Self::Video => Tool::Video.label(),
         }
     }
 }
@@ -127,12 +173,15 @@ enum WorkerOutput {
     File(String),
 }
 
-pub(crate) fn menu_item(app: &mut FilmcraftApp, ui: &mut egui::Ui, id: &str) {
-    let label = tl!("AI for In/Out Range…");
-    let response = ui.add_enabled(enabled(&app.session), egui::Button::new(label)).on_disabled_hover_text(tl!("Set both an In and an Out point."));
-    app.auto.add_response(id, &response, label);
-    if response.clicked() && open(app).is_ok() {
-        ui.close();
+pub(crate) fn menu_items(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
+    let has_range = enabled(&app.session);
+    for tool in Tool::ALL {
+        let label = tool.label();
+        let response = ui.add_enabled(has_range, egui::Button::new(label)).on_disabled_hover_text(tl!("Set both an In and an Out point."));
+        app.auto.add_response(tool.menu_id(), &response, label);
+        if response.clicked() && open(app, tool).is_ok() {
+            ui.close();
+        }
     }
 }
 
@@ -140,12 +189,13 @@ pub(crate) fn enabled(session: &filmcraft_engine::Session) -> bool {
     session.active_sequence().is_some_and(|q| matches!((q.mark_in, q.mark_out), (Some(a), Some(b)) if a >= Tick::ZERO && b >= a))
 }
 
-pub(crate) fn open(app: &mut FilmcraftApp) -> Result<(), String> {
-    if let Some(draft) = app.range_ai.as_ref()
-        && (draft.pending.is_some() || matches!(draft.response, Some(Response::Running { .. })) || draft.range.still_selected(app))
-        && let Some(draft) = app.range_ai.as_mut()
+pub(crate) fn open(app: &mut FilmcraftApp, tool: Tool) -> Result<(), String> {
+    let index = tool as usize;
+    if app.range_ai.drafts[index]
+        .as_ref()
+        .is_some_and(|draft| draft.pending.is_some() || matches!(draft.response, Some(Response::Running { .. })) || draft.range.still_selected(app))
     {
-        draft.visible = true;
+        app.range_ai.visible = Some(tool);
         return Ok(());
     }
     let range = Range::current(app).ok_or_else(|| tl!("Set both an In and an Out point.").to_owned())?;
@@ -166,17 +216,15 @@ pub(crate) fn open(app: &mut FilmcraftApp) -> Result<(), String> {
             })
         })
         .unwrap_or_default();
-    app.range_ai =
-        Some(Draft { range, query, action: Action::Packaging, response: None, pending: None, error: None, focus_query: true, applied: false, visible: true });
+    app.range_ai.drafts[index] =
+        Some(Draft { range, query, action: tool.default_action(), response: None, pending: None, error: None, focus_query: true, applied: false });
+    app.range_ai.visible = Some(tool);
     Ok(())
 }
 
 pub(crate) fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    let Some(mut draft) = app.range_ai.take() else { return };
-    if !draft.visible {
-        app.range_ai = Some(draft);
-        return;
-    }
+    let Some(tool) = app.range_ai.visible else { return };
+    let Some(mut draft) = app.range_ai.drafts[tool as usize].take() else { return };
     if let Some(receiver) = &draft.pending {
         match receiver.try_recv() {
             Ok(result) => {
@@ -207,25 +255,26 @@ pub(crate) fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     let mut close = false;
     let modal = egui::Modal::new(egui::Id::unique("range-ai")).show(ctx, |ui| {
         ui.set_width(ui.ctx().content_rect().width().clamp(260.0, 640.0) - 32.0);
-        ui.heading(tl!("AI for In/Out Range"));
+        ui.heading(tool.label());
         ui.label(format!("{:.3}–{:.3} s", draft.range.start.seconds(), draft.range.end.seconds()));
         let waiting = draft.pending.is_some();
         let running = matches!(draft.response, Some(Response::Running { .. }));
         ui.add_enabled_ui(!waiting && !running, |ui| {
-            let previous = draft.action;
-            ui.horizontal_wrapped(|ui| {
-                for action in Action::ALL {
-                    let label = action.mode();
-                    let response = ui.radio_value(&mut draft.action, action, label);
-                    app.auto.add_response(&format!("rangeAi.action.{}", action as u8), &response, label);
+            if matches!(tool, Tool::Materials) {
+                let previous = draft.action;
+                ui.horizontal_wrapped(|ui| {
+                    for (action, label, id) in [(Action::Stock, tl!("Stock Media"), "rangeAi.source.stock"), (Action::Web, tl!("Web"), "rangeAi.source.web")] {
+                        let response = ui.radio_value(&mut draft.action, action, label);
+                        app.auto.add_response(id, &response, label);
+                    }
+                });
+                if previous != draft.action {
+                    draft.response = None;
+                    draft.error = None;
                 }
-            });
-            if previous != draft.action {
-                draft.response = None;
-                draft.error = None;
-                draft.applied = false;
             }
-            let query_label = tl!("Dialogue, search terms, or video prompt");
+
+            let query_label = tool.query_label();
             let label = ui.label(query_label);
             let text = egui::TextEdit::multiline(&mut draft.query).desired_rows(3).desired_width(f32::INFINITY).show(ui);
             let response = egui::Response::clone(&text.response).labelled_by(label.id);
@@ -328,8 +377,10 @@ pub(crate) fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
         app.auto.add_response("rangeAi.close", &button, label);
         close = button.clicked();
     });
-    draft.visible = !close && !modal.should_close();
-    app.range_ai = Some(draft);
+    if close || modal.should_close() {
+        app.range_ai.visible = None;
+    }
+    app.range_ai.drafts[tool as usize] = Some(draft);
 }
 
 impl Draft {

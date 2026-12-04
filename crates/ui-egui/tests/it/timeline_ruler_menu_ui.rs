@@ -76,7 +76,7 @@ fn mark_selection_in_the_ruler_menu_marks_the_selected_clips() {
 }
 
 #[test]
-fn opens_range_ai_from_the_ruler_with_both_marks() {
+fn opens_each_range_tool_directly_from_the_ruler() {
     let mut d = Driver::demo();
     d.ok("engine.execute", json!({"command": "playhead.set", "params": {"seconds": 1.0}}));
     d.ok("engine.execute", json!({"command": "markers.markIn", "params": {}}));
@@ -84,10 +84,22 @@ fn opens_range_ai_from_the_ruler_with_both_marks() {
     d.ok("engine.execute", json!({"command": "markers.markOut", "params": {}}));
     d.frames(2);
     let (x, y) = d.centre("timeline.ruler");
-    d.ok("ui.click", json!({"x": x + 300.0, "y": y, "button": "right"}));
-    d.ok("ui.click", json!({"id": "timeline.rulerMenu.rangeAi"}));
-    assert!(d.has("rangeAi.query"));
-    d.ok("ui.key", json!({"key": "Escape"}));
-    d.frames(2);
-    assert!(!d.has("rangeAi.query"));
+    let tools =
+        [("analyzePackaging", "Analyze Packaging", false), ("findMatchingMedia", "Search Stock Media", true), ("generateAiVideo", "Generate AI Video", false)];
+    for (command, submit, materials) in tools {
+        d.ok("ui.click", json!({"x": x + 300.0, "y": y, "button": "right"}));
+        for (id, _, _) in tools {
+            assert!(d.has(&format!("timeline.rulerMenu.{id}")));
+        }
+        assert!(!d.has("timeline.rulerMenu.rangeAi"));
+        d.ok("ui.click", json!({"id": format!("timeline.rulerMenu.{command}")}));
+        assert!(d.has("rangeAi.query"));
+        let controls = d.ok("ui.elements", json!({"prefix": "rangeAi.submit"}));
+        assert_eq!(controls[0]["label"], submit, "the chosen action is ready to submit");
+        assert_eq!(d.has("rangeAi.source.stock"), materials, "only material search chooses a source");
+        assert_eq!(d.has("rangeAi.source.web"), materials);
+        d.ok("ui.key", json!({"key": "Escape"}));
+        d.frames(2);
+        assert!(!d.has("rangeAi.query"), "Escape closes the dialog");
+    }
 }

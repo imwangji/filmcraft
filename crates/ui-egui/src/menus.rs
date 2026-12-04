@@ -22,7 +22,9 @@ macro_rules! uic {
 }
 
 pub const UI_COMMANDS: &[UiCommand] = &[
-    uic!("timeline.rangeAi", "AI for In/Out Range…", ["Markers"], None),
+    uic!("timeline.analyzePackaging", "Analyze Packaging", ["Markers"], None),
+    uic!("timeline.findMatchingMedia", "Find Matching Media", ["Markers"], None),
+    uic!("timeline.generateAiVideo", "Generate AI Video", ["Markers"], None),
     uic!("window.dockAction", "Docking Action", [], None),
     uic!("window.dockPanel", "Dock Panel", [], None),
     uic!("window.floatPanel", "Undock Panel", [], None),
@@ -247,8 +249,8 @@ fn export_preview_command<'a>(app: &FilmcraftApp, id: &'a str, params: &Value) -
 
 /// Execute a UI or engine command by id.
 pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut params: Value) -> Result<Value, String> {
-    if id == "timeline.rangeAi" {
-        return crate::range_ai::open(app).map(|()| Value::Null);
+    if let Some(tool) = crate::range_ai::Tool::for_command(id) {
+        return crate::range_ai::open(app, tool).map(|()| Value::Null);
     }
     app.ui.script.sync_project(&app.session.project_instance);
     if let Some(command) = export_preview_command(app, id, &params) {
@@ -1196,7 +1198,7 @@ pub fn menu_items_for(session: &filmcraft_engine::Session) -> Vec<MenuItem> {
         if c.menu.is_empty() {
             continue;
         }
-        let enabled = c.id != "timeline.rangeAi" || crate::range_ai::enabled(session);
+        let enabled = crate::range_ai::Tool::for_command(c.id).is_none() || crate::range_ai::enabled(session);
         out.push(MenuItem {
             id: c.id.into(),
             label: c.label.into(),

@@ -173,10 +173,8 @@ const RULER_MENU: &[&[(&str, &str)]] = &[
 ];
 
 pub(super) fn ruler_menu(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui) {
-    {
-        crate::range_ai::menu_item(app, ui, "timeline.rulerMenu.rangeAi");
-        ui.separator();
-    }
+    crate::range_ai::menu_items(app, ui);
+    ui.separator();
     for (i, group) in RULER_MENU.iter().enumerate() {
         if i > 0 {
             ui.separator();
