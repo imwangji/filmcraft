@@ -32,17 +32,20 @@
 
 ---
 
-## 3. 目录架构与三分离原则（已定案）
+## 3. 目录架构与四分离原则（已定案）
 
-MAJI TV 是品牌名，未来会有多个应用；采用 **品牌总目录 + 按应用分家，应用内“部署 / 工程 / 文件”三分离**（方案 A）：
+MAJI TV 是品牌名，未来会有多个应用；采用 **品牌总目录 + 按应用分家，应用内“部署 / 工程 / 原片 / 代理”四分离**（方案 A）：
 
 ```text
 E:\majitv\
   └── filmcraft\              # 本视频剪辑应用（未来其他 MAJI TV 应用与 filmcraft 平级放置）
         ├── app\              # 程序部署目录（仅放 releases/、current.txt、Start-Majitv.py、README.md）
         ├── projects\         # 工程目录（FILMCRAFT_PROJECTS_DIR，仅存 .fcproj 与 meta.json）
-        └── files\            # 文件目录（FILMCRAFT_FILES_DIR，存上传的视频/音频/图片与 AI 生成素材）
+        ├── files\            # 原片目录（FILMCRAFT_FILES_DIR，存上传的视频/音频/图片与 AI 生成素材）
+        └── proxies\          # 720p 流畅代理缓存目录（FILMCRAFT_PROXIES_DIR，可随时清理重建）
 ```
+
+> 720p 服务端自动代理与「流畅 720p / 原画」按需缓存预览的完整技术方案与回归测试用例见 [docs/majitv-proxy-design.md](majitv-proxy-design.md) 及 GitHub Issue [imwangji/filmcraft#1](https://github.com/imwangji/filmcraft/issues/1)。后续每个新需求都应在 `imwangji/filmcraft` 创建对应的 GitHub Issue 作为回归测试用例。
 
 - **物理分离约束**：
   - `app\` 可随时重新打包、升级、回滚甚至清空重装，绝不混入任何用户数据；

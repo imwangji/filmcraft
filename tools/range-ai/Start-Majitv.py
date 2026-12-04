@@ -21,6 +21,7 @@ def main():
         raise SystemExit(f"Missing release {release_id}.")
     os.environ.setdefault("FILMCRAFT_PROJECTS_DIR", str((root.parent / "projects").resolve()))
     os.environ.setdefault("FILMCRAFT_FILES_DIR", str((root.parent / "files").resolve()))
+    os.environ.setdefault("FILMCRAFT_PROXIES_DIR", str((root.parent / "proxies").resolve()))
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(release))
     runpy.run_path(str(release / "majitv_server.py"), run_name="__main__")

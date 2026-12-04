@@ -122,6 +122,12 @@ impl eframe::App for WebApp {
         if let Some(a) = &self.audio {
             a.pump();
         }
+        if self.app.majitv && !self.app.session.prefs.media.enable_proxies {
+            self.app.server_projects.set_original_streaming(fs::remote_inflight() > 0);
+        } else if self.app.server_projects.original_cache.caching || self.app.server_projects.original_cache.streaming {
+            server_storage::cancel_original_cache();
+            self.app.server_projects.finish_original_caching();
+        }
         self.autosave.tick(&self.app.session, ctx);
         self.app.finish_ime_reset_logic(ctx);
         filmcraft_ui_egui::framework::close_path(ctx, &mut self.app);
@@ -245,6 +251,8 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
                 import::install_hooks(&mut app);
                 range_ai::install_hooks(&mut app);
                 if app.majitv {
+                    app.session.prefs.media.enable_proxies = true;
+                    app.session.media.set_use_proxies(true);
                     server_storage::install_hooks(&mut app);
                     if !recovered_opened {
                         app.server_projects.open = true;

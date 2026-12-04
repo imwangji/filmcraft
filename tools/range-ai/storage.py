@@ -19,6 +19,7 @@ import shutil
 from urllib.parse import quote
 
 import gateway
+import proxies
 
 ITEM_ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$")
 MAX_PROJECT_BYTES = 128 * 1024 * 1024
@@ -69,42 +70,50 @@ def _is_relative_to(child: Path, parent: Path) -> bool:
         return False
 
 
-def default_storage_dirs(release_dir: Path) -> tuple[Path, Path]:
-    """Return default `(projects_dir, files_dir)` outside the deployment root."""
+def default_storage_dirs(release_dir: Path) -> tuple[Path, Path, Path]:
+    """Return default `(projects_dir, files_dir, proxies_dir)` outside the deployment root."""
     resolved = release_dir.resolve()
     if resolved.parent.name == "releases":
         deployment_root = resolved.parent.parent
         base = deployment_root.parent
     else:
         base = resolved.parent
-    return base / "projects", base / "files"
+    return base / "projects", base / "files", base / "proxies"
 
 
 def resolve_storage_dirs(
     release_dir: Path,
     projects_dir: str | Path | None = None,
     files_dir: str | Path | None = None,
-) -> tuple[Path, Path]:
-    """Resolve and validate separated directories for projects and media files."""
+    proxies_dir: str | Path | None = None,
+) -> tuple[Path, Path, Path]:
+    """Resolve and validate separated directories for projects, media files, and 720p proxies."""
     resolved_release = release_dir.resolve()
     deployment_root = resolved_release.parent.parent if resolved_release.parent.name == "releases" else None
-    default_projects, default_files = default_storage_dirs(resolved_release)
+    default_projects, default_files, default_proxies = default_storage_dirs(resolved_release)
 
     projects_root = Path(projects_dir).expanduser().resolve() if projects_dir else default_projects.resolve()
     files_root = Path(files_dir).expanduser().resolve() if files_dir else default_files.resolve()
+    proxies_root = Path(proxies_dir).expanduser().resolve() if proxies_dir else default_proxies.resolve()
 
-    if projects_root == files_root or _is_relative_to(projects_root, files_root) or _is_relative_to(files_root, projects_root):
-        raise ValueError("FILMCRAFT_PROJECTS_DIR and FILMCRAFT_FILES_DIR must be separate directories and not nested inside each other.")
-
-    for label, target in (("FILMCRAFT_PROJECTS_DIR", projects_root), ("FILMCRAFT_FILES_DIR", files_root)):
-        if _is_relative_to(target, resolved_release):
-            raise ValueError(f"{label} must be outside the release directory: {target}")
-        if deployment_root is not None and _is_relative_to(target, deployment_root):
-            raise ValueError(f"{label} must be outside the deployment directory ({deployment_root}): {target}")
+    named = [
+        ("FILMCRAFT_PROJECTS_DIR", projects_root),
+        ("FILMCRAFT_FILES_DIR", files_root),
+        ("FILMCRAFT_PROXIES_DIR", proxies_root),
+    ]
+    for i, (label_a, dir_a) in enumerate(named):
+        for label_b, dir_b in named[i + 1 :]:
+            if dir_a == dir_b or _is_relative_to(dir_a, dir_b) or _is_relative_to(dir_b, dir_a):
+                raise ValueError(f"{label_a} and {label_b} must be separate directories and not nested inside each other.")
+        if _is_relative_to(dir_a, resolved_release):
+            raise ValueError(f"{label_a} must be outside the release directory: {dir_a}")
+        if deployment_root is not None and _is_relative_to(dir_a, deployment_root):
+            raise ValueError(f"{label_a} must be outside the deployment directory ({deployment_root}): {dir_a}")
 
     projects_root.mkdir(parents=True, exist_ok=True)
     files_root.mkdir(parents=True, exist_ok=True)
-    return projects_root, files_root
+    proxies_root.mkdir(parents=True, exist_ok=True)
+    return projects_root, files_root, proxies_root
 
 
 def sanitize_display_name(raw: str | None, fallback: str = "Untitled") -> str:
@@ -186,14 +195,25 @@ def _atomic_write_json(target: Path, payload: dict) -> None:
 
 
 class Storage:
-    """Manages separated server directories for `.fcproj` projects and media files."""
+    """Manages separated server directories for `.fcproj` projects, original media files, and 720p proxies."""
 
-    def __init__(self, projects_root: Path, files_root: Path, max_upload_bytes: int = DEFAULT_MAX_UPLOAD_MB * 1024 * 1024):
+    def __init__(
+        self,
+        projects_root: Path,
+        files_root: Path,
+        proxies_root: Path | None = None,
+        max_upload_bytes: int = DEFAULT_MAX_UPLOAD_MB * 1024 * 1024,
+    ):
         self.projects_root = projects_root.resolve()
         self.files_root = files_root.resolve()
+        self.proxies_root = (proxies_root.resolve() if proxies_root else (self.files_root.parent / "proxies").resolve())
         self.max_upload_bytes = max(1024 * 1024, int(max_upload_bytes))
         self.projects_root.mkdir(parents=True, exist_ok=True)
         self.files_root.mkdir(parents=True, exist_ok=True)
+        self.proxies = proxies.ProxyManager(self.proxies_root)
+
+    def close(self) -> None:
+        self.proxies.shutdown()
 
     # ---------------------------------------------------------------- projects
 
@@ -382,6 +402,7 @@ class Storage:
                         "url": file_api_url(entry.name, child.name),
                         "bytes": stat.st_size,
                         "updated_at": updated_at,
+                        "proxy": self.proxies.get_status(entry.name, child.name),
                     }
                 )
                 break
@@ -420,6 +441,7 @@ class Storage:
         except OSError:
             shutil.rmtree(folder, ignore_errors=True)
             raise gateway.Failure("保存上传的文件到服务器失败。", 500) from None
+        proxy_status = self.proxies.ensure(file_id, target, clean_name)
         return {
             "id": file_id,
             "name": clean_name,
@@ -427,7 +449,26 @@ class Storage:
             "url": file_api_url(file_id, clean_name),
             "bytes": written,
             "updated_at": utc_now(),
+            "proxy": proxy_status,
         }
+
+    def get_proxy_status(self, file_id: str) -> dict:
+        source_name = None
+        try:
+            _, source_name, _ = self.resolve_file(file_id)
+        except gateway.Failure:
+            pass
+        return self.proxies.get_status(file_id, source_name)
+
+    def ensure_proxy(self, file_id: str) -> dict:
+        source_path, source_name, _ = self.resolve_file(file_id)
+        return self.proxies.ensure(file_id, source_path, source_name)
+
+    def list_proxies(self) -> list[dict]:
+        return self.proxies.list_ready()
+
+    def resolve_proxy(self, file_id: str, requested_name: str | None = None) -> tuple[Path, str, int]:
+        return self.proxies.resolve_proxy(file_id, requested_name)
 
     def resolve_file(self, file_id: str, requested_name: str | None = None) -> tuple[Path, str, int]:
         folder = self._file_dir(file_id)

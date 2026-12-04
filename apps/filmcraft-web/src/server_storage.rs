@@ -21,10 +21,15 @@ use crate::import::on_ui;
 const PROJECTS_API: &str = "/api/v1/storage/projects";
 const PROJECT_UPLOAD_API: &str = "/api/v1/storage/projects/upload";
 const FILES_API: &str = "/api/v1/storage/files";
+const PROXIES_API: &str = "/api/v1/storage/proxies";
 const SERVER_PROJECT_PREFIX: &str = "/server-projects/";
+const SERVER_FILE_PREFIX: &str = "/server-files/";
+const ORIGINAL_FULL_CACHE_LIMIT: u64 = 48 << 20;
+const ORIGINAL_WINDOW_BYTES: u64 = 24 << 20;
 
 thread_local! {
     static ENABLED: Cell<bool> = const { Cell::new(false) };
+    static ORIGINAL_CACHE_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 pub fn enabled() -> bool {
@@ -131,7 +136,8 @@ async fn list_projects_inner(language: Language) -> Result<Vec<ServerProject>, J
     serde_json::from_value::<Vec<ServerProject>>(list).map_err(|e| JsValue::from_str(&format!("Invalid project list: {e}")))
 }
 
-/// Register all media files stored on the server as HTTP Range-backed virtual files (zero upfront download).
+/// Register all media files (and any ready 720p proxies) stored on the server as HTTP Range-backed
+/// virtual files (zero upfront download).
 async fn sync_server_files_inner(language: Language) -> Result<usize, JsValue> {
     let response = fetch_same_origin("GET", FILES_API, None, None, language).await?;
     let payload = parse_json_response(&response, language).await?;
@@ -144,6 +150,13 @@ async fn sync_server_files_inner(language: Language) -> Result<usize, JsValue> {
         let Some(url) = item.get("url").and_then(Value::as_str) else { continue };
         let Some(size) = item.get("bytes").and_then(Value::as_u64) else { continue };
         fs::register_remote(path, url.to_owned(), size);
+        if let Some(proxy) = item.get("proxy")
+            && proxy.get("status").and_then(Value::as_str) == Some("ready")
+            && let (Some(p_path), Some(p_url), Some(p_bytes)) =
+                (proxy.get("path").and_then(Value::as_str), proxy.get("url").and_then(Value::as_str), proxy.get("bytes").and_then(Value::as_u64))
+        {
+            fs::register_remote(p_path, p_url.to_owned(), p_bytes);
+        }
         count += 1;
     }
     Ok(count)
@@ -237,6 +250,7 @@ async fn open_project_inner(project_id: String, language: Language) -> Result<St
     let bytes = js_sys::Uint8Array::new(&buf).to_vec();
     fs::put(&virtual_path, bytes);
     on_ui(move |w, _| w.app.session.execute("file.open", json!({"path": virtual_path})).map_err(|e| e.to_string())).await.map_err(|e| JsValue::from_str(&e))?;
+    spawn_local(attach_missing_proxies_for_open_project());
     Ok(name)
 }
 
@@ -308,9 +322,17 @@ pub fn save_project_to_server(path: String, bytes: Vec<u8>) {
     });
 }
 
+/// Metadata returned after uploading a media file to the server.
+pub struct UploadedMedia {
+    pub upload_id: u64,
+    pub file_id: String,
+    pub path: String,
+    pub proxy: Value,
+}
+
 /// Upload a local browser `File` to the server's `files` directory with real-time XHR byte progress,
-/// returning `(upload_task_id, server_virtual_path)`.
-pub async fn upload_media_file_tracked(file: &web_sys::File) -> Result<(u64, String), String> {
+/// returning `(upload_id, file_id, server_virtual_path, initial_proxy_status)`.
+pub async fn upload_media_file_tracked(file: &web_sys::File) -> Result<UploadedMedia, String> {
     let language = i18n::current();
     let display_name = file.name();
     let total = file.size().max(0.0) as u64;
@@ -319,10 +341,10 @@ pub async fn upload_media_file_tracked(file: &web_sys::File) -> Result<(u64, Str
     let uploading = i18n::fmt(language.tr("Uploading {name}…"), &[("name", &display_name)]);
     crate::post(move |w, _| w.app.status(uploading));
     match upload_media_file_xhr(file, upload_id, &display_name, total, language).await {
-        Ok(server_path) => {
+        Ok((file_id, server_path, proxy)) => {
             fs::register_blob_at(&server_path, file.clone().into());
             crate::post(move |w, _| w.app.server_projects.set_upload_stage(upload_id, UploadStage::Importing));
-            Ok((upload_id, server_path))
+            Ok(UploadedMedia { upload_id, file_id, path: server_path, proxy })
         }
         Err(error) => {
             let reason = browser_error(error, language, "Could not reach the project server.");
@@ -334,7 +356,7 @@ pub async fn upload_media_file_tracked(file: &web_sys::File) -> Result<(u64, Str
     }
 }
 
-/// Finish an upload task after `file.import` completes or fails.
+/// Finish an upload task after `file.import` (and optional proxy generation) completes or fails.
 pub fn finish_upload_task(upload_id: u64, name: &str, result: Result<(), String>) {
     let language = i18n::current();
     let display_name = name.to_owned();
@@ -352,12 +374,226 @@ pub fn finish_upload_task(upload_id: u64, name: &str, result: Result<(), String>
 
 /// Upload a local browser `File` to the server's `files` directory and mark the upload complete.
 pub async fn upload_media_file(file: &web_sys::File) -> Result<String, String> {
-    let (upload_id, path) = upload_media_file_tracked(file).await?;
-    finish_upload_task(upload_id, &file.name(), Ok(()));
-    Ok(path)
+    let uploaded = upload_media_file_tracked(file).await?;
+    finish_upload_task(uploaded.upload_id, &file.name(), Ok(()));
+    Ok(uploaded.path)
 }
 
-async fn upload_media_file_xhr(file: &web_sys::File, upload_id: u64, display_name: &str, total: u64, language: Language) -> Result<String, JsValue> {
+/// Poll a newly uploaded video's 720p proxy job and attach it to `item_id` once ready.
+pub fn spawn_proxy_watcher(upload_id: Option<u64>, file_id: String, item_id: u64, name: String, initial_proxy: Value) {
+    spawn_local(async move {
+        let language = i18n::current();
+        let mut proxy = initial_proxy;
+        for _ in 0..900 {
+            let status = proxy.get("status").and_then(Value::as_str).unwrap_or("skipped");
+            match status {
+                "ready" => {
+                    if let (Some(p_path), Some(p_url), Some(p_bytes)) =
+                        (proxy.get("path").and_then(Value::as_str), proxy.get("url").and_then(Value::as_str), proxy.get("bytes").and_then(Value::as_u64))
+                    {
+                        fs::register_remote(p_path, p_url.to_owned(), p_bytes);
+                        crate::import::prewarm(p_path, p_bytes).await;
+                        if let Err(err) = attach_proxy_to_item(item_id, p_path).await {
+                            log::warn!("attach 720p proxy {p_path} to item {item_id}: {err}");
+                        }
+                    }
+                    if let Some(uid) = upload_id {
+                        finish_upload_task(uid, &name, Ok(()));
+                    }
+                    return;
+                }
+                "queued" | "running" => {
+                    let progress = proxy.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                    if let Some(uid) = upload_id {
+                        crate::post(move |w, _| w.app.server_projects.set_upload_stage(uid, UploadStage::Optimizing(progress)));
+                    }
+                    fs::sleep(800).await;
+                    match fetch_proxy_status(&file_id, language).await {
+                        Ok(next) => proxy = next,
+                        Err(err) => {
+                            log::warn!("poll proxy status {file_id}: {err:?}");
+                            if let Some(uid) = upload_id {
+                                finish_upload_task(uid, &name, Ok(()));
+                            }
+                            return;
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(uid) = upload_id {
+                        finish_upload_task(uid, &name, Ok(()));
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(uid) = upload_id {
+            finish_upload_task(uid, &name, Ok(()));
+        }
+    });
+}
+
+async fn fetch_proxy_status(file_id: &str, language: Language) -> Result<Value, JsValue> {
+    let url = format!("{PROXIES_API}/{file_id}/status");
+    let response = fetch_same_origin("GET", &url, None, None, language).await?;
+    let payload = parse_json_response(&response, language).await?;
+    Ok(payload["proxy"].clone())
+}
+
+async fn ensure_server_proxy(file_id: &str, language: Language) -> Result<Value, JsValue> {
+    let url = format!("{PROXIES_API}/{file_id}/ensure");
+    let response = fetch_same_origin("POST", &url, None, None, language).await?;
+    let payload = parse_json_response(&response, language).await?;
+    Ok(payload["proxy"].clone())
+}
+
+async fn attach_proxy_to_item(item_id: u64, proxy_path: &str) -> Result<(), String> {
+    for force in [false, true] {
+        for _ in 0..400 {
+            let path = proxy_path.to_owned();
+            let (res, pending) = on_ui(move |w, _| {
+                let _ = filmcraft_media::pending::take();
+                let res = w.app.session.execute("media.attachProxies", json!({"item": item_id, "path": path, "force": force})).map_err(|e| e.to_string());
+                (res, filmcraft_media::pending::take())
+            })
+            .await;
+            if res.is_ok() {
+                return Ok(());
+            }
+            if pending {
+                fs::idle().await;
+                continue;
+            }
+            if force {
+                return res.map(|_| ());
+            }
+            break;
+        }
+    }
+    Err("timed out attaching proxy".into())
+}
+
+fn server_file_id(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix(SERVER_FILE_PREFIX)?;
+    let (id, _) = rest.split_once('/')?;
+    (!id.is_empty() && !id.contains('/')).then_some(id)
+}
+
+async fn attach_missing_proxies_for_open_project() {
+    let language = i18n::current();
+    let missing: Vec<(u64, String, String)> = on_ui(|w, _| {
+        w.app
+            .session
+            .project
+            .items
+            .values()
+            .filter_map(|item| {
+                let media = item.as_media()?;
+                if media.proxy.is_some() || !media.info.has_video() {
+                    return None;
+                }
+                let filmcraft_engine::project::MediaRef::File { path } = &media.media else { return None };
+                let file_id = server_file_id(path)?.to_owned();
+                Some((item.id.0, file_id, item.name.clone()))
+            })
+            .collect()
+    })
+    .await;
+    for (item_id, file_id, name) in missing {
+        if let Ok(proxy) = ensure_server_proxy(&file_id, language).await {
+            let status = proxy.get("status").and_then(Value::as_str).unwrap_or("skipped");
+            if matches!(status, "ready" | "queued" | "running") {
+                spawn_proxy_watcher(None, file_id, item_id, name, proxy);
+            }
+        }
+    }
+}
+
+/// Cancel any in-flight original-media pre-caching pass (e.g. when returning to Fluent 720p).
+pub fn cancel_original_cache() {
+    ORIGINAL_CACHE_GEN.with(|g| g.set(g.get().wrapping_add(1)));
+}
+
+/// Pre-cache original media windows locally when the user switches to Original playback, reporting
+/// real-time byte progress to the monitor overlay.
+pub fn prepare_original_media(targets: Vec<(String, f64)>) {
+    let generation = ORIGINAL_CACHE_GEN.with(|g| {
+        let next = g.get().wrapping_add(1);
+        g.set(next);
+        next
+    });
+    spawn_local(async move {
+        let language = i18n::current();
+        let is_cancelled = move || ORIGINAL_CACHE_GEN.with(Cell::get) != generation;
+        let mut cached_any_remote = false;
+
+        for (path, frac) in targets {
+            if is_cancelled() {
+                return;
+            }
+            if !fs::is_remote(&path) {
+                continue;
+            }
+            let Some(size) = fs::size_of(&path) else { continue };
+            cached_any_remote = true;
+            let label = path.rsplit('/').next().unwrap_or(&path).to_owned();
+            let label_for_start = label.clone();
+            crate::post(move |w, _| w.app.server_projects.set_original_caching(label_for_start, 0, size.min(ORIGINAL_WINDOW_BYTES)));
+
+            // Prewarm container index (e.g. MP4 moov) so seeking/decoding starts cleanly.
+            crate::import::prewarm(&path, size).await;
+            if is_cancelled() {
+                return;
+            }
+
+            let (start, end) = if size <= ORIGINAL_FULL_CACHE_LIMIT {
+                (0u64, size)
+            } else {
+                let anchor = ((frac.clamp(0.0, 1.0) * size as f64) as u64).saturating_sub(4 << 20);
+                let aligned = (anchor / fs::CHUNK) * fs::CHUNK;
+                (aligned, (aligned + ORIGINAL_WINDOW_BYTES).min(size))
+            };
+
+            let label_for_progress = label.clone();
+            let last_reported = Cell::new(u64::MAX);
+            match fs::prefetch_with_progress(&path, start, end, is_cancelled, |loaded, total| {
+                if loaded != last_reported.get() {
+                    last_reported.set(loaded);
+                    let name = label_for_progress.clone();
+                    crate::post(move |w, _| w.app.server_projects.set_original_caching(name, loaded, total));
+                }
+            })
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(err) => {
+                    crate::post(move |w, _| w.app.server_projects.fail_original_caching(err));
+                    return;
+                }
+            }
+        }
+
+        if !is_cancelled() {
+            let ready_msg = language.tr("Original video cached and ready").to_owned();
+            crate::post(move |w, ctx| {
+                w.app.server_projects.finish_original_caching();
+                if cached_any_remote {
+                    w.app.status(ready_msg);
+                }
+                ctx.request_repaint();
+            });
+        }
+    });
+}
+
+async fn upload_media_file_xhr(
+    file: &web_sys::File,
+    upload_id: u64,
+    display_name: &str,
+    total: u64,
+    language: Language,
+) -> Result<(String, String, Value), JsValue> {
     check_upload_size(FILES_API, total, language).await?;
     let url = format!("{FILES_API}?name={}", encode_component(display_name));
     let xhr = web_sys::XmlHttpRequest::new()?;
@@ -448,12 +684,11 @@ async fn upload_media_file_xhr(file: &web_sys::File, upload_id: u64, display_nam
 
     let text = result?.as_string().ok_or_else(|| JsValue::from_str("Invalid upload response."))?;
     let payload: Value = serde_json::from_str(&text).map_err(|_| JsValue::from_str("Invalid upload response JSON."))?;
-    payload
-        .get("file")
-        .and_then(|f| f.get("path"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| JsValue::from_str("Missing uploaded file path from server."))
+    let file_obj = payload.get("file").ok_or_else(|| JsValue::from_str("Missing uploaded file payload from server."))?;
+    let file_id = file_obj.get("id").and_then(Value::as_str).ok_or_else(|| JsValue::from_str("Missing uploaded file id from server."))?.to_owned();
+    let path = file_obj.get("path").and_then(Value::as_str).ok_or_else(|| JsValue::from_str("Missing uploaded file path from server."))?.to_owned();
+    let proxy = file_obj.get("proxy").cloned().unwrap_or(Value::Null);
+    Ok((file_id, path, proxy))
 }
 
 fn has_fsa_picker() -> bool {
@@ -574,6 +809,9 @@ pub fn install_hooks(app: &mut FilmcraftApp) {
             spawn_local(async move {
                 done(delete_project(project_id).await);
             });
+        }),
+        prepare_original: Box::new(|targets| {
+            prepare_original_media(targets);
         }),
     });
 }

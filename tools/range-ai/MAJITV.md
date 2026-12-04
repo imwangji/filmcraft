@@ -12,10 +12,11 @@
 E:\majitv\filmcraft\
   ├── app\        # 程序部署目录（仅包含 releases/、current.txt、Start-Majitv.py）
   ├── projects\   # 服务器工程目录（FILMCRAFT_PROJECTS_DIR，仅存 .fcproj 与工程元数据）
-  └── files\      # 服务器文件目录（FILMCRAFT_FILES_DIR，存上传的视频/音频/图片等素材）
+  ├── files\      # 服务器原片目录（FILMCRAFT_FILES_DIR，存上传的视频/音频/图片等素材）
+  └── proxies\    # 服务器 720p 代理缓存目录（FILMCRAFT_PROXIES_DIR，可随时清理重建）
 ```
 
-通过 `Start-Majitv.py` 启动时，如未显式配置环境变量，默认自动使用部署目录平级的 `../projects` 与 `../files`；服务端也会拒绝把工程或文件目录放到部署目录内部，避免程序发布与用户数据混放。
+通过 `Start-Majitv.py` 启动时，如未显式配置环境变量，默认自动使用部署目录平级的 `../projects`、`../files` 与 `../proxies`；服务端也会拒绝把工程、原片或代理目录放到部署目录内部，避免程序发布与用户数据混放。
 
 ## 运行与迁移
 
@@ -36,7 +37,9 @@ py -3 .\Start-Majitv.py
 | FILMCRAFT_WEB_PORT | 服务端口，默认 `8788` |
 | FILMCRAFT_WEB_ORIGIN | 反向代理对团队提供的 HTTPS 地址 |
 | FILMCRAFT_PROJECTS_DIR | 服务器工程文件目录，默认部署目录平级的 `../projects` |
-| FILMCRAFT_FILES_DIR | 服务器媒体文件目录，默认部署目录平级的 `../files` |
+| FILMCRAFT_FILES_DIR | 服务器媒体原片目录，默认部署目录平级的 `../files` |
+| FILMCRAFT_PROXIES_DIR | 服务器 720p 剪辑代理目录，默认部署目录平级的 `../proxies` |
+| FILMCRAFT_PROXY_ENCODER | 代理编码器模式：`auto`（默认，优先 NVENC 失败切 CPU）或 `cpu` |
 | FILMCRAFT_MAX_UPLOAD_MB | 单个媒体文件上传大小上限（MB），默认 `8192` |
 | FILMCRAFT_PACKAGING_URL | 运行机器能访问的包装库 URL，默认 `http://127.0.0.1:8765`。网页会同源转发包装参考视频 |
 | BRAVE_SEARCH_API_KEY | 公网搜索 API 密钥 |

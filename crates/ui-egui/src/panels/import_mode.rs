@@ -227,6 +227,10 @@ fn show_majitv_upload(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         (text, t.accent)
                     }
                     UploadStage::Importing => (tl!("Importing into project…").to_owned(), t.accent),
+                    UploadStage::Optimizing(progress) => {
+                        let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+                        (tlf!("Optimizing smooth playback {pct}%…", pct = pct), t.accent)
+                    }
                     UploadStage::Done => (tl!("Uploaded and imported").to_owned(), Color32::from_rgb(76, 175, 110)),
                     UploadStage::Failed(err) => (tlf!("Upload failed: {error}", error = err), Color32::from_rgb(220, 86, 82)),
                 };

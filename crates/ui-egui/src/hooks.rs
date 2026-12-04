@@ -111,13 +111,15 @@ pub struct HostHooks {
 /// Callback delivered when an asynchronous server storage request finishes.
 pub type ServerStorageDone<T> = Box<dyn FnOnce(Result<T, String>)>;
 
-/// Transport hooks for server-backed project listing, creation, opening, upload and deletion.
+/// Transport hooks for server-backed project listing, creation, opening, upload, deletion,
+/// and original-media caching when toggling out of 720p proxy playback.
 pub struct ServerStorageHooks {
     pub list_projects: Box<dyn Fn(ServerStorageDone<Vec<crate::server_projects::ServerProject>>)>,
     pub create_project: Box<dyn Fn(String, ServerStorageDone<crate::server_projects::ServerProject>)>,
     pub open_project: Box<dyn Fn(String, ServerStorageDone<String>)>,
     pub upload_project: Box<dyn Fn(ServerStorageDone<Option<String>>)>,
     pub delete_project: Box<dyn Fn(String, ServerStorageDone<()>)>,
+    pub prepare_original: Box<dyn Fn(Vec<(String, f64)>)>,
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -43,16 +43,18 @@ pub enum HubView {
 }
 
 /// Live stage of a media upload.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum UploadStage {
     Uploading,
     Importing,
+    /// Generating the server-side 720p fluent editing proxy (`0.0..=1.0`).
+    Optimizing(f32),
     Done,
     Failed(String),
 }
 
 /// One media file upload tracked for the Upload / Import UI.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct UploadTask {
     pub id: u64,
     pub name: String,
@@ -63,14 +65,24 @@ pub struct UploadTask {
 
 impl UploadTask {
     pub fn fraction(&self) -> f32 {
-        if self.total == 0 {
-            return match self.stage {
-                UploadStage::Done => 1.0,
-                _ => 0.0,
-            };
+        match self.stage {
+            UploadStage::Optimizing(progress) => progress.clamp(0.0, 1.0),
+            UploadStage::Done => 1.0,
+            _ if self.total == 0 => 0.0,
+            _ => (self.loaded as f32 / self.total as f32).clamp(0.0, 1.0),
         }
-        (self.loaded as f32 / self.total as f32).clamp(0.0, 1.0)
     }
+}
+
+/// Live local-caching status shown when the user switches to Original playback.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OriginalCacheState {
+    pub caching: bool,
+    pub streaming: bool,
+    pub label: String,
+    pub loaded: u64,
+    pub total: u64,
+    pub error: Option<String>,
 }
 
 /// Asynchronous results delivered from the web storage hooks back to the UI thread.
@@ -95,6 +107,7 @@ pub struct State {
     pub confirm_delete: Option<String>,
     pub initialized: bool,
     pub uploads: Vec<UploadTask>,
+    pub original_cache: OriginalCacheState,
     next_upload_id: u64,
     events: Arc<Mutex<Vec<Event>>>,
 }
@@ -113,6 +126,7 @@ impl Default for State {
             confirm_delete: None,
             initialized: false,
             uploads: Vec::new(),
+            original_cache: OriginalCacheState::default(),
             next_upload_id: 1,
             events: Arc::new(Mutex::new(Vec::new())),
         }
@@ -160,14 +174,156 @@ impl State {
         }
     }
 
-    /// Whether any upload is currently in flight.
+    /// Whether any upload or proxy optimization is currently in flight.
     pub fn has_active_uploads(&self) -> bool {
-        self.uploads.iter().any(|t| matches!(t.stage, UploadStage::Uploading | UploadStage::Importing))
+        self.uploads.iter().any(|t| matches!(t.stage, UploadStage::Uploading | UploadStage::Importing | UploadStage::Optimizing(_)))
     }
 
     /// Remove finished or failed entries from the upload list.
     pub fn clear_finished_uploads(&mut self) {
-        self.uploads.retain(|t| matches!(t.stage, UploadStage::Uploading | UploadStage::Importing));
+        self.uploads.retain(|t| matches!(t.stage, UploadStage::Uploading | UploadStage::Importing | UploadStage::Optimizing(_)));
+    }
+
+    /// Update the active original-media pre-caching progress.
+    pub fn set_original_caching(&mut self, label: String, loaded: u64, total: u64) {
+        self.original_cache.caching = true;
+        self.original_cache.label = label;
+        self.original_cache.loaded = loaded;
+        self.original_cache.total = total;
+        self.original_cache.error = None;
+    }
+
+    /// Update whether remote original chunks are actively buffering during Original playback.
+    pub fn set_original_streaming(&mut self, streaming: bool) {
+        self.original_cache.streaming = streaming;
+    }
+
+    /// Clear active original-media caching state.
+    pub fn finish_original_caching(&mut self) {
+        self.original_cache.caching = false;
+        self.original_cache.streaming = false;
+        self.original_cache.error = None;
+    }
+
+    /// Record an original-media caching failure.
+    pub fn fail_original_caching(&mut self, error: String) {
+        self.original_cache.caching = false;
+        self.original_cache.error = Some(error);
+    }
+}
+
+/// Collect `/server-files/...` original media paths under the playhead (or in the active sequence /
+/// source monitor), paired with their normalized `0.0..=1.0` position for Original pre-caching.
+pub fn active_original_targets(app: &FilmcraftApp) -> Vec<(String, f64)> {
+    let mut targets: Vec<(String, f64)> = Vec::new();
+    let push_item = |targets: &mut Vec<(String, f64)>, item_id: filmcraft_project::ItemId, frac: f64| {
+        let Some(item) = app.session.project.item(item_id) else { return };
+        let Some(media) = item.as_media() else { return };
+        let filmcraft_project::MediaRef::File { path } = &media.media else { return };
+        if !path.starts_with("/server-files/") {
+            return;
+        }
+        if !targets.iter().any(|(existing, _)| existing == path) {
+            targets.push((path.clone(), frac.clamp(0.0, 1.0)));
+        }
+    };
+
+    if let Some(seq) = app.session.active_sequence() {
+        let playhead = app.session.playhead();
+        for track in seq.video_tracks.iter().chain(seq.audio_tracks.iter()) {
+            for clip in &track.items {
+                if playhead >= clip.start && playhead <= clip.end() {
+                    let src_pos = clip.source_in.0.saturating_add(playhead.0.saturating_sub(clip.start.0));
+                    let total = app.session.project.item(clip.item).and_then(|i| i.as_media()).map(|m| m.info.duration.0).unwrap_or(0);
+                    let frac = if total > 0 { src_pos as f64 / total as f64 } else { 0.0 };
+                    push_item(&mut targets, clip.item, frac);
+                }
+            }
+        }
+        if targets.is_empty() {
+            for track in seq.video_tracks.iter().chain(seq.audio_tracks.iter()) {
+                for clip in &track.items {
+                    let total = app.session.project.item(clip.item).and_then(|i| i.as_media()).map(|m| m.info.duration.0).unwrap_or(0);
+                    let frac = if total > 0 { clip.source_in.0 as f64 / total as f64 } else { 0.0 };
+                    push_item(&mut targets, clip.item, frac);
+                    if !targets.is_empty() {
+                        break;
+                    }
+                }
+                if !targets.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    if targets.is_empty()
+        && let Some(src_item) = app.session.state.source_item
+    {
+        let total = app.session.project.item(src_item).and_then(|i| i.as_media()).map(|m| m.info.duration.0).unwrap_or(0);
+        let frac = if total > 0 { app.session.state.source_playhead.0 as f64 / total as f64 } else { 0.0 };
+        push_item(&mut targets, src_item, frac);
+    }
+    targets
+}
+
+/// Paint a clear caching status pill over the video monitor while Original media is buffering locally.
+pub fn draw_original_cache_overlay(app: &mut FilmcraftApp, ui: &mut egui::Ui, video_area: egui::Rect, ctx: &egui::Context) {
+    if !app.majitv || app.hooks.server_storage.is_none() || app.session.prefs.media.enable_proxies {
+        return;
+    }
+    let state = app.server_projects.original_cache.clone();
+    if !state.caching && !state.streaming && state.error.is_none() {
+        return;
+    }
+    let t = app.tokens;
+    let max_w = (video_area.width() - 32.0).clamp(220.0, 420.0);
+    let height = if state.caching && state.total > 0 { 68.0 } else { 48.0 };
+    let rect = egui::Rect::from_center_size(egui::pos2(video_area.center().x, video_area.min.y + 16.0 + height / 2.0), Vec2::new(max_w, height));
+    let mut switch_to_fluent = false;
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("original-cache-overlay").layout(egui::Layout::top_down(egui::Align::Min)));
+
+    let is_error = state.error.is_some();
+    egui::Frame::new()
+        .fill(if is_error { egui::Color32::from_rgba_unmultiplied(78, 28, 28, 232) } else { egui::Color32::from_rgba_unmultiplied(22, 24, 28, 230) })
+        .stroke(Stroke::new(1.0, if is_error { egui::Color32::from_rgb(200, 84, 80) } else { t.accent }))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(&mut child, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let text = if let Some(err) = &state.error {
+                    tlf!("Original cache failed: {error}", error = err)
+                } else if state.caching && state.total > 0 {
+                    let pct = ((state.loaded as f64 / state.total as f64) * 100.0).clamp(0.0, 100.0).round() as u32;
+                    tlf!("Caching original {pct}% ({loaded} / {total})…", pct = pct, loaded = format_bytes(state.loaded), total = format_bytes(state.total))
+                } else {
+                    tl!("Caching original video locally…").to_owned()
+                };
+                ui.label(RichText::new(text).font(Tokens::semibold(12.5)).color(if is_error {
+                    egui::Color32::from_rgb(255, 200, 196)
+                } else {
+                    egui::Color32::WHITE
+                }));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = tl!("Back to Fluent");
+                    let btn = ui.button(RichText::new(label).font(Tokens::ui(11.5)));
+                    app.auto.add("monitor.originalCache.backToFluent", btn.rect, label);
+                    if btn.clicked() {
+                        switch_to_fluent = true;
+                    }
+                });
+            });
+            if state.caching && state.total > 0 {
+                ui.add_space(6.0);
+                let frac = (state.loaded as f32 / state.total as f32).clamp(0.0, 1.0);
+                let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), egui::Sense::hover());
+                ui.painter().rect_filled(bar, 2.5, t.separator);
+                ui.painter().rect_filled(egui::Rect::from_min_size(bar.min, Vec2::new(bar.width() * frac, bar.height())), 2.5, t.accent);
+            }
+        });
+
+    if switch_to_fluent {
+        let _ = crate::menus::invoke(app, ctx, "media.toggleProxies", serde_json::json!({"enabled": true}));
     }
 }
 
@@ -785,6 +941,7 @@ mod tests {
                 delete_calls.lock().unwrap().push(format!("delete:{id}"));
                 done(Ok(()));
             }),
+            prepare_original: Box::new(|_| {}),
         });
 
         let ctx = egui::Context::default();

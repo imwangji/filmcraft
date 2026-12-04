@@ -3865,3 +3865,16 @@
 	The project server rejected the request (HTTP {status}).	请求失败（HTTP {status}）。
 	Failed to save project to server: {error}	保存失败：{error}
 	Failed to upload {name}: {error}	上传 {name} 失败：{error}
+	Fluent 720p	流畅 720p
+	Original	原画
+	Original (Caching…)	原画（缓存中…）
+	Playing lightweight 720p proxy. Click to view Original (requires local caching).	当前为 720p 流畅播放，点击切换为原画（需缓存原画到本地）。
+	Playing Original quality. Click to return to Fluent 720p.	当前为原画播放，点击切回流畅 720p。
+	Back to Fluent	切回流畅
+	Caching original video locally…	正在缓存原画到本地…
+	Caching original {pct}% ({loaded} / {total})…	正在缓存原画 {pct}%（{loaded} / {total}）…
+	Original cache failed: {error}	原画缓存失败：{error}
+	Optimizing smooth playback {pct}%…	正在优化流畅播放 {pct}%…
+	Switched to Fluent 720p playback	已切回流畅 720p 模式
+	Switched to Original playback; caching original media locally…	已切换为原画模式，正在缓存原画到本地…
+	Original video cached and ready	原画缓存完成，可流畅查看原画

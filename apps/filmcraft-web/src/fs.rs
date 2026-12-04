@@ -208,6 +208,33 @@ pub fn inflight() -> usize {
     FS.with(|fs| fs.borrow().inflight.len())
 }
 
+/// Fetches still running specifically for HTTP Range-backed remote files.
+pub fn remote_inflight() -> usize {
+    FS.with(|fs| {
+        let fs = fs.borrow();
+        fs.inflight.iter().filter(|(id, _)| matches!(fs.sources.get(id), Some(Backing::Remote { .. }))).count()
+    })
+}
+
+/// Whether `path` is backed by a remote HTTP Range source (not already a local `Blob`).
+pub fn is_remote(path: &str) -> bool {
+    FS.with(|fs| {
+        let fs = fs.borrow();
+        match fs.entries.get(path) {
+            Some(Entry::Blob { id, .. }) => matches!(fs.sources.get(id), Some(Backing::Remote { .. })),
+            _ => false,
+        }
+    })
+}
+
+/// Total byte size of a registered virtual file, if present.
+pub fn size_of(path: &str) -> Option<u64> {
+    FS.with(|fs| match fs.borrow().entries.get(path)? {
+        Entry::Blob { size, .. } => Some(*size),
+        Entry::Mem(b) => Some(b.len() as u64),
+    })
+}
+
 /// Wait until no fetch is running.
 pub async fn idle() {
     while inflight() > 0 {
@@ -225,23 +252,79 @@ pub async fn sleep(ms: i32) {
     let _ = JsFuture::from(p).await;
 }
 
-/// Load `[a, b)` of a registered Blob into the chunk cache (import prewarm: container index).
+/// Load `[a, b)` of a registered Blob or Remote stream into the chunk cache (import prewarm: container index).
 pub async fn prefetch(path: &str, a: u64, b: u64) {
+    let _ = prefetch_with_progress(path, a, b, || false, |_, _| {}).await;
+}
+
+/// Load `[a, b)` into the chunk cache while reporting `(cached_bytes, target_bytes)` progress.
+/// Returns `Ok(true)` when completed, `Ok(false)` if cancelled, or `Err` if a chunk failed.
+pub async fn prefetch_with_progress(path: &str, a: u64, b: u64, cancelled: impl Fn() -> bool, mut on_progress: impl FnMut(u64, u64)) -> Result<bool, String> {
     let Some((id, size)) = FS.with(|fs| match fs.borrow().entries.get(path) {
         Some(Entry::Blob { id, size }) => Some((*id, *size)),
         _ => None,
     }) else {
-        return;
+        return Ok(false);
     };
-    let (c0, c1) = (a / CHUNK, b.min(size).div_ceil(CHUNK));
+    let end = b.min(size);
+    if a >= end {
+        return Ok(true);
+    }
+    let (c0, c1) = (a / CHUNK, end.div_ceil(CHUNK));
+    let total_bytes = end - a;
+    let count_cached = || -> (u64, Option<String>) {
+        FS.with(|fs| {
+            let fs = fs.borrow();
+            let mut bytes = 0u64;
+            for c in c0..c1 {
+                if let Some(err) = fs.failed.get(&(id, c)) {
+                    return (bytes, Some(err.clone()));
+                }
+                if fs.chunks.contains_key(&(id, c)) {
+                    let lo = (c * CHUNK).max(a);
+                    let hi = ((c + 1) * CHUNK).min(end);
+                    bytes += hi.saturating_sub(lo);
+                }
+            }
+            (bytes, None)
+        })
+    };
+    let (initial, _) = count_cached();
+    on_progress(initial, total_bytes);
     for c in c0..c1 {
+        if cancelled() {
+            return Ok(false);
+        }
         request(id, c);
-        // keep a bounded number of reads in flight
-        while inflight() >= 8 {
-            sleep(2).await;
+        while inflight() >= 6 {
+            if cancelled() {
+                return Ok(false);
+            }
+            let (done, err) = count_cached();
+            if let Some(err) = err {
+                return Err(err);
+            }
+            on_progress(done, total_bytes);
+            sleep(25).await;
         }
     }
-    idle().await;
+    while inflight() > 0 {
+        if cancelled() {
+            return Ok(false);
+        }
+        let (done, err) = count_cached();
+        if let Some(err) = err {
+            return Err(err);
+        }
+        on_progress(done, total_bytes);
+        sleep(25).await;
+    }
+    let (done, err) = count_cached();
+    if let Some(err) = err {
+        return Err(err);
+    }
+    on_progress(done.min(total_bytes), total_bytes);
+    Ok(true)
 }
 
 impl Fs {

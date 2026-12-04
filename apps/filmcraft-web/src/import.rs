@@ -113,9 +113,12 @@ pub async fn import_files(files: Vec<web_sys::File>) -> Value {
     for f in files {
         let name = f.name();
         let size = f.size() as u64;
-        let (upload_id, path) = if crate::server_storage::enabled() {
+        let (uploaded, path) = if crate::server_storage::enabled() {
             match crate::server_storage::upload_media_file_tracked(&f).await {
-                Ok((id, server_path)) => (Some(id), server_path),
+                Ok(info) => {
+                    let server_path = info.path.clone();
+                    (Some(info), server_path)
+                }
                 Err(error) => {
                     errors.push(json!(error));
                     continue;
@@ -128,21 +131,30 @@ pub async fn import_files(files: Vec<web_sys::File>) -> Value {
         match import_path(path.clone(), bin).await {
             Ok(v) => {
                 let file_errors = v.get("errors").and_then(Value::as_array).cloned().unwrap_or_default();
-                items.extend(v.get("items").and_then(Value::as_array).cloned().unwrap_or_default());
-                if let Some(id) = upload_id {
+                let imported_items = v.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+                let first_item_id = imported_items.first().and_then(Value::as_u64);
+                items.extend(imported_items);
+                if let Some(info) = uploaded {
                     if file_errors.is_empty() {
-                        crate::server_storage::finish_upload_task(id, &name, Ok(()));
+                        let proxy_status = info.proxy.get("status").and_then(Value::as_str).unwrap_or("skipped");
+                        if let Some(item_id) = first_item_id
+                            && matches!(proxy_status, "queued" | "running" | "ready")
+                        {
+                            crate::server_storage::spawn_proxy_watcher(Some(info.upload_id), info.file_id, item_id, name.clone(), info.proxy);
+                        } else {
+                            crate::server_storage::finish_upload_task(info.upload_id, &name, Ok(()));
+                        }
                     } else {
                         let msg = file_errors.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
-                        crate::server_storage::finish_upload_task(id, &name, Err(msg));
+                        crate::server_storage::finish_upload_task(info.upload_id, &name, Err(msg));
                     }
                 }
                 errors.extend(file_errors);
                 crate::recovery::keep_media(&path, &f);
             }
             Err(e) => {
-                if let Some(id) = upload_id {
-                    crate::server_storage::finish_upload_task(id, &name, Err(e.clone()));
+                if let Some(info) = uploaded {
+                    crate::server_storage::finish_upload_task(info.upload_id, &name, Err(e.clone()));
                 }
                 errors.push(json!(e));
             }

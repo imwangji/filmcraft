@@ -137,7 +137,12 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ui.painter().galley(pos2(r.min.x + 25.0, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
         // Localized menus and user titles can be wider than English. Use the actual gap.
         let left = left_end + 12.0;
-        let right = if app.majitv { mode_tabs(app, ui, rect, r.min.x - 12.0, true) } else { r.min.x - 12.0 };
+        let right = if app.majitv {
+            let tabs_left = mode_tabs(app, ui, rect, r.min.x - 12.0, true);
+            playback_quality_pill(app, ui, rect, tabs_left)
+        } else {
+            r.min.x - 12.0
+        };
         if right > left + 40.0 {
             let mut job = egui::text::LayoutJob::simple_singleline(title, Tokens::ui(14.0), t.tab_text_active);
             job.wrap.max_width = right - left;
@@ -230,6 +235,49 @@ fn mode_tabs(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, edge: f32, r
         x += width + 24.0;
     }
     if right_aligned { left } else { x }
+}
+
+/// Compact Fluent 720p / Original playback quality toggle pill for the MAJI TV web edition.
+fn playback_quality_pill(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, right_edge: f32) -> f32 {
+    if app.hooks.server_storage.is_none() {
+        return right_edge;
+    }
+    let right_edge = right_edge - 10.0;
+    let t = app.tokens;
+    let p = ui.painter();
+    let fluent = app.session.prefs.media.enable_proxies;
+    let caching = !fluent && (app.server_projects.original_cache.caching || app.server_projects.original_cache.streaming);
+    let label = if fluent {
+        tl!("Fluent 720p")
+    } else if caching {
+        tl!("Original (Caching…)")
+    } else {
+        tl!("Original")
+    };
+    let tip = if fluent {
+        tl!("Playing lightweight 720p proxy. Click to view Original (requires local caching).")
+    } else {
+        tl!("Playing Original quality. Click to return to Fluent 720p.")
+    };
+    let fg = if fluent { t.text } else { Color32::WHITE };
+    let galley = p.layout_no_wrap(label.to_string(), Tokens::semibold(12.0), fg);
+    let width = galley.size().x + 18.0;
+    let pill = Rect::from_min_size(pos2(right_edge - width, rect.center().y - 11.0), vec2(width, 22.0));
+    let resp = ui.interact(pill, egui::Id::unique("hdr-playback-quality"), Sense::click()).on_hover_text(tip);
+    app.auto.add("header.playbackQuality", pill, label);
+    let bg = if fluent {
+        if resp.hovered() { t.hover } else { t.control_surface }
+    } else if resp.hovered() {
+        t.accent_hover
+    } else {
+        t.accent
+    };
+    p.rect_filled(pill, 11.0, bg);
+    p.galley_with_override_text_color(pos2(pill.min.x + 9.0, rect.center().y - galley.size().y / 2.0), galley, fg);
+    if resp.clicked() {
+        let _ = crate::menus::invoke(app, ui.ctx(), "media.toggleProxies", serde_json::json!({}));
+    }
+    pill.min.x - 10.0
 }
 
 #[cfg(test)]

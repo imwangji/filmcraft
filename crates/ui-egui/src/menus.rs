@@ -1165,8 +1165,22 @@ fn server_hub_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, par
 }
 
 fn after_server_project_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, ok: bool) {
-    if ok && matches!(id, "file.closeProject" | "file.closeAllProjects") && app.majitv && app.hooks.server_storage.is_some() {
+    if !ok || !app.majitv || app.hooks.server_storage.is_none() {
+        return;
+    }
+    if matches!(id, "file.closeProject" | "file.closeAllProjects") {
         crate::server_projects::open_hub(app, ctx);
+    } else if id == "media.toggleProxies" {
+        if app.session.prefs.media.enable_proxies {
+            app.server_projects.finish_original_caching();
+            app.status(tl!("Switched to Fluent 720p playback").to_owned());
+        } else {
+            let targets = crate::server_projects::active_original_targets(app);
+            if let Some(storage) = app.hooks.server_storage.as_ref() {
+                (storage.prepare_original)(targets);
+            }
+            app.status(tl!("Switched to Original playback; caching original media locally…").to_owned());
+        }
     }
 }
 

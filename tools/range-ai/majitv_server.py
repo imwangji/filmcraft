@@ -112,6 +112,7 @@ class Handler(SimpleHTTPRequestHandler):
         store: storage.Storage = self.server.storage
         projects_base = f"{STORAGE_API}/projects"
         files_base = f"{STORAGE_API}/files"
+        proxies_base = f"{STORAGE_API}/proxies"
 
         if path == projects_base:
             if self.command in {"GET", "HEAD"}:
@@ -192,6 +193,23 @@ class Handler(SimpleHTTPRequestHandler):
             requested_name = unquote(parts[1]) if len(parts) == 2 and parts[1] else None
             file_path, actual_name, total = store.resolve_file(file_id, requested_name)
             return self.serve_stored_file(file_path, actual_name, total)
+
+        if path == proxies_base and self.command in {"GET", "HEAD"}:
+            return self.json({"status": "ok", "proxies": store.list_proxies()})
+
+        if path.startswith(f"{proxies_base}/"):
+            rest = path.removeprefix(f"{proxies_base}/")
+            parts = rest.split("/", 1)
+            file_id = parts[0]
+            tail = parts[1] if len(parts) == 2 else ""
+            if tail == "status" and self.command in {"GET", "HEAD"}:
+                return self.json({"status": "ok", "proxy": store.get_proxy_status(file_id)})
+            if tail == "ensure" and self.command == "POST":
+                return self.json({"status": "ok", "proxy": store.ensure_proxy(file_id)})
+            if self.command in {"GET", "HEAD"}:
+                requested_name = unquote(tail) if tail else None
+                proxy_path, actual_name, total = store.resolve_proxy(file_id, requested_name)
+                return self.serve_stored_file(proxy_path, actual_name, total)
 
         raise gateway.Failure("找不到这个项目存储接口。", 404)
 
@@ -347,6 +365,14 @@ class Handler(SimpleHTTPRequestHandler):
     do_DELETE = serve
 
 
+class MajitvHTTPServer(ThreadingHTTPServer):
+    def server_close(self):
+        store = getattr(self, "storage", None)
+        if store is not None:
+            store.close()
+        super().server_close()
+
+
 def build_server(
     *,
     release: Path,
@@ -354,6 +380,7 @@ def build_server(
     origin: str | None = None,
     projects_dir: str | Path | None = None,
     files_dir: str | Path | None = None,
+    proxies_dir: str | Path | None = None,
     max_upload_mb: int = storage.DEFAULT_MAX_UPLOAD_MB,
     host: str = "127.0.0.1",
 ) -> ThreadingHTTPServer:
@@ -361,7 +388,7 @@ def build_server(
     www = resolved_release / "www"
     if not (www / "index.html").is_file():
         raise ValueError(f"missing static site at {www}")
-    projects_root, files_root = storage.resolve_storage_dirs(resolved_release, projects_dir, files_dir)
+    projects_root, files_root, proxies_root = storage.resolve_storage_dirs(resolved_release, projects_dir, files_dir, proxies_dir)
     local_origin = f"http://127.0.0.1:{port}"
     origins = {local_origin, f"http://localhost:{port}"}
     if origin:
@@ -371,7 +398,7 @@ def build_server(
         origins.add(origin.rstrip("/"))
     service = partial(Handler, directory=str(www))
     Handler.extensions_map = {**Handler.extensions_map, ".wasm": "application/wasm", ".js": "text/javascript", ".otf": "font/otf"}
-    server = ThreadingHTTPServer((host, port), service)
+    server = MajitvHTTPServer((host, port), service)
     actual_port = server.server_address[1]
     if port == 0:
         origins = {f"http://127.0.0.1:{actual_port}", f"http://localhost:{actual_port}"}
@@ -380,7 +407,7 @@ def build_server(
     server.allowed_origins = origins
     server.allowed_hosts = {urlsplit(value).netloc.lower() for value in origins}
     server.release = resolved_release.name
-    server.storage = storage.Storage(projects_root, files_root, max_upload_bytes=max_upload_mb * 1024 * 1024)
+    server.storage = storage.Storage(projects_root, files_root, proxies_root, max_upload_bytes=max_upload_mb * 1024 * 1024)
     return server
 
 
@@ -392,6 +419,7 @@ def main():
     parser.add_argument("--release", type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument("--projects-dir", default=os.environ.get("FILMCRAFT_PROJECTS_DIR"))
     parser.add_argument("--files-dir", default=os.environ.get("FILMCRAFT_FILES_DIR"))
+    parser.add_argument("--proxies-dir", default=os.environ.get("FILMCRAFT_PROXIES_DIR"))
     parser.add_argument("--max-upload-mb", type=int, default=int(os.environ.get("FILMCRAFT_MAX_UPLOAD_MB", str(storage.DEFAULT_MAX_UPLOAD_MB))))
     args = parser.parse_args()
     try:
@@ -401,6 +429,7 @@ def main():
             origin=args.origin,
             projects_dir=args.projects_dir,
             files_dir=args.files_dir,
+            proxies_dir=args.proxies_dir,
             max_upload_mb=args.max_upload_mb,
             host=args.host,
         )
@@ -411,6 +440,7 @@ def main():
         print(f"FilmCraft MAJI TV is ready at {origin}/ ({server.release})", flush=True)
         print(f"Projects directory: {server.storage.projects_root}", flush=True)
         print(f"Files directory: {server.storage.files_root}", flush=True)
+        print(f"Proxies directory: {server.storage.proxies_root}", flush=True)
         server.serve_forever()
 
 

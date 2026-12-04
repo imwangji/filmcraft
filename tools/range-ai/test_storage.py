@@ -3,8 +3,11 @@
 from http.client import HTTPConnection
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from urllib.parse import quote, unquote
 
@@ -28,11 +31,13 @@ class SeparationTests(unittest.TestCase):
             root = Path(tmp) / "majitv-server"
             release = root / "app" / "releases" / "20261204-175000000Z-abcdef1"
             release.mkdir(parents=True)
-            projects_dir, files_dir = storage.resolve_storage_dirs(release)
+            projects_dir, files_dir, proxies_dir = storage.resolve_storage_dirs(release)
             self.assertEqual(projects_dir, (root / "projects").resolve())
             self.assertEqual(files_dir, (root / "files").resolve())
+            self.assertEqual(proxies_dir, (root / "proxies").resolve())
             self.assertTrue(projects_dir.is_dir())
             self.assertTrue(files_dir.is_dir())
+            self.assertTrue(proxies_dir.is_dir())
 
     def test_rejects_storage_inside_deployment_or_nested(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -41,11 +46,13 @@ class SeparationTests(unittest.TestCase):
             release = app / "releases" / "20261204-175000000Z-abcdef1"
             release.mkdir(parents=True)
             with self.assertRaises(ValueError):
-                storage.resolve_storage_dirs(release, projects_dir=app / "projects", files_dir=root / "files")
+                storage.resolve_storage_dirs(release, projects_dir=app / "projects", files_dir=root / "files", proxies_dir=root / "proxies")
             with self.assertRaises(ValueError):
-                storage.resolve_storage_dirs(release, projects_dir=root / "data", files_dir=root / "data" / "files")
+                storage.resolve_storage_dirs(release, projects_dir=root / "data", files_dir=root / "data" / "files", proxies_dir=root / "proxies")
             with self.assertRaises(ValueError):
-                storage.resolve_storage_dirs(release, projects_dir=root / "shared", files_dir=root / "shared")
+                storage.resolve_storage_dirs(release, projects_dir=root / "projects", files_dir=root / "files", proxies_dir=root / "files" / "proxies")
+            with self.assertRaises(ValueError):
+                storage.resolve_storage_dirs(release, projects_dir=root / "shared", files_dir=root / "shared", proxies_dir=root / "proxies")
 
 
 class ServerApiTests(unittest.TestCase):
@@ -57,11 +64,13 @@ class ServerApiTests(unittest.TestCase):
         (self.release / "www" / "index.html").write_text("<!doctype html><title>test</title>", encoding="utf-8")
         self.projects_dir = root / "projects"
         self.files_dir = root / "files"
+        self.proxies_dir = root / "proxies"
         self.server = majitv_server.build_server(
             release=self.release,
             port=0,
             projects_dir=self.projects_dir,
             files_dir=self.files_dir,
+            proxies_dir=self.proxies_dir,
         )
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -196,6 +205,98 @@ class ServerApiTests(unittest.TestCase):
                 self.assertEqual(data, b"")
                 status, _, _ = self.request("POST", path, headers={"Content-Length": str(limit + 1)})
                 self.assertEqual(status, 413)
+
+    def test_video_upload_generates_720p_proxy_and_streams_range(self):
+        ffmpeg = shutil.which("ffmpeg")
+        ffprobe = shutil.which("ffprobe")
+        if not ffmpeg or not ffprobe:
+            self.skipTest("ffmpeg/ffprobe not installed")
+
+        # Non-video upload skips proxy generation.
+        status, _, data = self.request(
+            "POST",
+            f"/api/v1/storage/files?name={quote('voice.mp3')}",
+            body=b"ID3" + b"\x00" * 128,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(status, 201)
+        audio_record = json.loads(data)["file"]
+        self.assertEqual(audio_record["proxy"]["status"], "skipped")
+
+        # Generate a 1-second 1920x1080 MP4 with audio to upload.
+        sample_mp4 = Path(self.tmp.name) / "sample_1080p.mp4"
+        subprocess.run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1080:rate=30:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                str(sample_mp4),
+            ],
+            check=True,
+        )
+        payload = sample_mp4.read_bytes()
+        status, _, data = self.request(
+            "POST",
+            f"/api/v1/storage/files?name={quote('片头素材.mp4')}",
+            body=payload,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(status, 201)
+        record = json.loads(data)["file"]
+        file_id = record["id"]
+        self.assertIn(record["proxy"]["status"], {"queued", "running", "ready"})
+
+        # Poll proxy status until ready.
+        proxy_info = record["proxy"]
+        deadline = time.monotonic() + 30.0
+        while proxy_info.get("status") in {"queued", "running"} and time.monotonic() < deadline:
+            time.sleep(0.2)
+            status, _, body = self.request("GET", f"/api/v1/storage/proxies/{file_id}/status")
+            self.assertEqual(status, 200)
+            proxy_info = json.loads(body)["proxy"]
+
+        self.assertEqual(proxy_info["status"], "ready", f"proxy failed: {proxy_info}")
+        self.assertGreater(proxy_info["bytes"], 0)
+        proxy_file = self.proxies_dir / file_id / proxy_info["name"]
+        self.assertTrue(proxy_file.is_file())
+
+        # Verify 720p dimensions, no B-frames, yuv420p.
+        probed = json.loads(
+            subprocess.check_output(
+                [ffprobe, "-v", "error", "-print_format", "json", "-show_streams", str(proxy_file)],
+                text=True,
+            )
+        )
+        vstream = next(s for s in probed["streams"] if s["codec_type"] == "video")
+        self.assertEqual(vstream["width"], 1280)
+        self.assertEqual(vstream["height"], 720)
+        self.assertEqual(vstream["pix_fmt"], "yuv420p")
+        self.assertEqual(vstream.get("has_b_frames", 0), 0)
+
+        # Verify Range streaming on proxy endpoint.
+        status, headers, chunk = self.request("GET", proxy_info["url"], headers={"Range": "bytes=0-15"})
+        self.assertEqual(status, 206)
+        self.assertEqual(len(chunk), 16)
+        self.assertEqual(chunk[4:8], b"ftyp")
+        self.assertTrue(headers["Content-Range"].startswith("bytes 0-15/"))
 
 
 if __name__ == "__main__":

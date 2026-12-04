@@ -81,6 +81,7 @@ FilmCraft is a Rust video editor (workspace edition 2024). Run it with `cargo ru
 ## MAJI TV fork maintenance
 
 - Maintain the MAJI TV edition on the `majitv` branch of `imwangji/filmcraft`.
-- Read `docs/majitv-context.md` first for MAJI TV product principles, deployment layout (`E:\majitv\filmcraft\{app,projects,files}`), storage APIs, and handoff notes.
+- Read `docs/majitv-context.md` first for MAJI TV product principles, deployment layout (`E:\majitv\filmcraft\{app,projects,files,proxies}`), storage APIs, and handoff notes.
+- Create a GitHub Issue on `imwangji/filmcraft` (`gh issue create -R imwangji/filmcraft`) for every new user feature requirement, including the technical design and a regression test checklist so issues serve as future regression test cases. Never create MAJI TV issues on upstream `storytold/filmcraft`.
 - Make one Git commit per user-requested change. Include the source, tests, and documentation required by that request in its commit. Stage only files related to the request.
 - Push verified commits to `origin/majitv` and report the commit hash or link. Treat changes to the default branch as a separate request.

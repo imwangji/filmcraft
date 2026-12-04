@@ -387,6 +387,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, which: Which)
         );
     }
     drop_indicator(app, ui, video_area, which, &t);
+    crate::server_projects::draw_original_cache_overlay(app, ui, video_area, &ctx);
     if cinema {
         ui.set_clip_rect(saved_clip);
         return;
