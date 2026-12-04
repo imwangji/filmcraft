@@ -32,7 +32,7 @@ py -3 .\Start-Majitv.py
 在 FilmCraft 源码目录用 PowerShell 7 运行构建。Rust 需要 wasm32-unknown-unknown target 和 wasm-bindgen-cli 0.2.129。省略 -Activate 只归档新版本。需要切换时带 -Activate，并重启运行中的服务。
 
 ```powershell
-.\tools\range-ai\Build-Majitv.ps1 -DeploymentRoot 'D:\deploy\FilmCraft-Majitv' -Activate
+.\tools\range-ai\Build-Majitv.ps1 -DeploymentRoot 'E:\filmcraft-majitv' -Activate
 ```
 
 如需让 Codex 或 Google Antigravity 使用同一批搜索工具，可在当前版本目录用 MCP SDK 2.3.0 启动 mcp_tools.py。
