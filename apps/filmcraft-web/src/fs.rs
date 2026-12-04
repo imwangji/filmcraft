@@ -31,6 +31,12 @@ pub const CACHE_BUDGET: usize = 384 << 20;
 /// Largest Blob `read_file` will load whole (captions, interchange documents, projects).
 const WHOLE_FILE_MAX: u64 = 256 << 20;
 
+#[derive(Clone)]
+enum Backing {
+    Blob(web_sys::Blob),
+    Remote { url: String, size: u64 },
+}
+
 enum Entry {
     Blob { id: u32, size: u64 },
     Mem(Arc<[u8]>),
@@ -39,7 +45,7 @@ enum Entry {
 #[derive(Default)]
 struct Fs {
     entries: HashMap<String, Entry>,
-    blobs: HashMap<u32, web_sys::Blob>,
+    sources: HashMap<u32, Backing>,
     next_id: u32,
     chunks: HashMap<(u32, u64), (Arc<[u8]>, u64)>,
     bytes: usize,
@@ -92,11 +98,55 @@ pub fn register_blob(name: &str, blob: web_sys::Blob) -> String {
         };
         let id = fs.next_id;
         fs.next_id += 1;
-        fs.blobs.insert(id, blob);
+        fs.sources.insert(id, Backing::Blob(blob));
         fs.entries.insert(path.clone(), Entry::Blob { id, size });
         fs.recount();
         path
     })
+}
+
+/// Register a browser `Blob` at an exact virtual path (e.g. a server media path uploaded in this session).
+pub fn register_blob_at(path: &str, blob: web_sys::Blob) {
+    let size = blob.size() as u64;
+    FS.with(|fs| {
+        let mut fs = fs.borrow_mut();
+        if let Some(Entry::Blob { id: old_id, .. }) = fs.entries.remove(path) {
+            fs.drop_source(old_id);
+        }
+        let id = fs.next_id;
+        fs.next_id += 1;
+        fs.sources.insert(id, Backing::Blob(blob));
+        fs.entries.insert(path.to_owned(), Entry::Blob { id, size });
+        fs.recount();
+    });
+}
+
+/// Register a same-origin HTTP Range-backed file at an exact virtual path.
+/// If a local `Blob` of the same size is already registered at `path`, keep the faster local `Blob`.
+pub fn register_remote(path: &str, url: String, size: u64) {
+    FS.with(|fs| {
+        let mut fs = fs.borrow_mut();
+        if let Some(Entry::Blob { id, size: existing_size }) = fs.entries.get(path)
+            && *existing_size == size
+        {
+            let keep = match fs.sources.get(id) {
+                Some(Backing::Blob(_)) => true,
+                Some(Backing::Remote { url: existing_url, .. }) => existing_url == &url,
+                None => false,
+            };
+            if keep {
+                return;
+            }
+        }
+        if let Some(Entry::Blob { id: old_id, .. }) = fs.entries.remove(path) {
+            fs.drop_source(old_id);
+        }
+        let id = fs.next_id;
+        fs.next_id += 1;
+        fs.sources.insert(id, Backing::Remote { url, size });
+        fs.entries.insert(path.to_owned(), Entry::Blob { id, size });
+        fs.recount();
+    });
 }
 
 /// Put bytes at a path (no download).
@@ -136,7 +186,10 @@ pub fn blob(path: &str) -> Option<web_sys::Blob> {
     FS.with(|fs| {
         let fs = fs.borrow();
         match fs.entries.get(path)? {
-            Entry::Blob { id, .. } => fs.blobs.get(id).cloned(),
+            Entry::Blob { id, .. } => match fs.sources.get(id) {
+                Some(Backing::Blob(blob)) => Some(blob.clone()),
+                _ => None,
+            },
             Entry::Mem(b) => bytes_to_blob(b, "application/octet-stream").ok(),
         }
     })
@@ -192,6 +245,12 @@ pub async fn prefetch(path: &str, a: u64, b: u64) {
 }
 
 impl Fs {
+    fn drop_source(&mut self, id: u32) {
+        self.sources.remove(&id);
+        self.chunks.retain(|(entry_id, _), _| *entry_id != id);
+        self.failed.retain(|(entry_id, _), _| *entry_id != id);
+    }
+
     fn recount(&mut self) {
         self.bytes = self.chunks.values().map(|(d, _)| d.len()).sum();
     }
@@ -212,32 +271,63 @@ impl Fs {
     }
 }
 
-/// Start fetching chunk `c` of blob `id` unless it is cached or already on its way.
+async fn fetch_remote_chunk(url: &str, a: u64, b: u64) -> Result<Vec<u8>, wasm_bindgen::JsValue> {
+    if a >= b {
+        return Ok(Vec::new());
+    }
+    let window = web_sys::window().ok_or_else(|| wasm_bindgen::JsValue::from_str("no window"))?;
+    let init = web_sys::RequestInit::new();
+    init.set_method("GET");
+    init.set_mode(web_sys::RequestMode::SameOrigin);
+    let request = web_sys::Request::new_with_str_and_init(url, &init)?;
+    request.headers().set("Range", &format!("bytes={a}-{}", b - 1))?;
+    let response: web_sys::Response = JsFuture::from(window.fetch_with_request(&request)).await?.dyn_into()?;
+    let status = response.status();
+    if status != 206 && !(status == 200 && a == 0) {
+        return Err(wasm_bindgen::JsValue::from_str(&format!("{url}: HTTP {status}")));
+    }
+    let buf = JsFuture::from(response.array_buffer()?).await?;
+    let mut data = js_sys::Uint8Array::new(&buf).to_vec();
+    let expected = (b - a) as usize;
+    if status == 200 && data.len() > expected {
+        data.truncate(expected);
+    }
+    Ok(data)
+}
+
+/// Start fetching chunk `c` of stream `id` unless it is cached or already on its way.
 fn request(id: u32, c: u64) {
-    let blob = FS.with(|fs| {
+    let source = FS.with(|fs| {
         let mut fs = fs.borrow_mut();
         if fs.chunks.contains_key(&(id, c)) || fs.inflight.contains(&(id, c)) {
             return None;
         }
-        let blob = fs.blobs.get(&id)?.clone();
+        let source = fs.sources.get(&id)?.clone();
         fs.failed.remove(&(id, c));
         fs.inflight.insert((id, c));
-        Some(blob)
+        Some(source)
     });
-    let Some(blob) = blob else { return };
-    let size = blob.size() as u64;
-    let (a, b) = (c * CHUNK, ((c + 1) * CHUNK).min(size));
-    let fut = blob.slice_with_f64_and_f64(a as f64, b as f64).map(|s| JsFuture::from(s.array_buffer()));
+    let Some(source) = source else { return };
     wasm_bindgen_futures::spawn_local(async move {
-        let r = match fut {
-            Ok(f) => f.await.map(|buf| js_sys::Uint8Array::new(&buf).to_vec()),
-            Err(e) => Err(e),
+        let r = match source {
+            Backing::Blob(blob) => {
+                let size = blob.size() as u64;
+                let (a, b) = (c * CHUNK, ((c + 1) * CHUNK).min(size));
+                match blob.slice_with_f64_and_f64(a as f64, b as f64) {
+                    Ok(slice) => JsFuture::from(slice.array_buffer()).await.map(|buf| js_sys::Uint8Array::new(&buf).to_vec()),
+                    Err(e) => Err(e),
+                }
+            }
+            Backing::Remote { url, size } => {
+                let (a, b) = (c * CHUNK, ((c + 1) * CHUNK).min(size));
+                fetch_remote_chunk(&url, a, b).await
+            }
         };
         let wake = FS.with(|fs| {
             let mut fs = fs.borrow_mut();
             fs.inflight.remove(&(id, c));
-            // a blob replaced or dropped meanwhile: discard
-            if fs.blobs.contains_key(&id) {
+            // a source replaced or dropped meanwhile: discard
+            if fs.sources.contains_key(&id) {
                 match r {
                     Ok(v) => {
                         fs.clock += 1;

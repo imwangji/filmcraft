@@ -1,4 +1,4 @@
-# Run with PowerShell 7 from a FilmCraft checkout that contains this script.
+﻿# Run with PowerShell 7 from a FilmCraft checkout that contains this script.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$DeploymentRoot,
@@ -25,7 +25,11 @@ try {
     $filmWeb = Join-Path $filmStage 'www'
     $filmRelease = Join-Path $filmReleases $filmBuildId
     New-Item -Path $filmWeb -ItemType Directory | Out-Null
-    $filmTarget = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, $filmSource) } else { Join-Path $filmSource 'target' }
+    $filmTarget = if ($env:CARGO_TARGET_DIR) {
+        if ([IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) { $env:CARGO_TARGET_DIR } else { [IO.Path]::GetFullPath((Join-Path $filmSource $env:CARGO_TARGET_DIR)) }
+    } else {
+        Join-Path $filmSource 'target'
+    }
     $filmWasm = Join-Path $filmTarget 'wasm32-unknown-unknown/release/filmcraft_web.wasm'
     wasm-bindgen --target web --no-typescript --out-dir $filmWeb $filmWasm
     if ($LASTEXITCODE -ne 0) { throw "wasm-bindgen failed. Staging path: $filmStage" }
@@ -69,7 +73,7 @@ try {
             if ((Get-FileHash -LiteralPath $filmDownload -Algorithm SHA256).Hash -ine $filmFontAssets[$filmAsset]) {
                 throw "The downloaded Chinese font asset has an invalid checksum: $filmAsset"
             }
-            [IO.File]::Move($filmDownload, $filmCachedAsset, $true)
+            Move-Item -LiteralPath $filmDownload -Destination $filmCachedAsset -Force
         }
         if ((Get-FileHash -LiteralPath $filmCachedAsset -Algorithm SHA256).Hash -ine $filmFontAssets[$filmAsset]) {
             throw "The cached Chinese font asset has an invalid checksum: $filmCachedAsset"
@@ -77,7 +81,7 @@ try {
     }
     Copy-Item -LiteralPath (Join-Path $filmFontRoot 'NotoSansCJKsc-Regular.otf') -Destination $filmWeb
     Copy-Item -LiteralPath (Join-Path $filmFontRoot 'OFL.txt') -Destination (Join-Path $filmStage 'OFL-NotoSansCJKsc.txt')
-    foreach ($filmFile in @('majitv_server.py', 'gateway.py', 'mcp_tools.py')) {
+    foreach ($filmFile in @('majitv_server.py', 'storage.py', 'gateway.py', 'mcp_tools.py')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $filmFile) -Destination $filmStage
     }
     foreach ($filmFile in @('NOTICE', 'ATTRIBUTION.md', 'LICENSE-APACHE', 'LICENSE-MIT')) {
@@ -87,8 +91,9 @@ try {
         @{ name = $_.Name; bytes = $_.Length; sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
     }
     $filmDirty = [bool](git status --porcelain -- Cargo.toml Cargo.lock apps/filmcraft-web crates/ui-egui tools/range-ai)
-    @{ product = 'FilmCraft MAJI TV'; language = 'zh-CN'; release = $filmBuildId; source_commit = $filmCommit; source_has_local_changes = $filmDirty; files = @($filmFiles) } |
-        ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $filmStage 'manifest.json') -Encoding utf8NoBOM
+    $filmManifest = @{ product = 'FilmCraft MAJI TV'; language = 'zh-CN'; release = $filmBuildId; source_commit = $filmCommit; source_has_local_changes = $filmDirty; files = @($filmFiles) } |
+        ConvertTo-Json -Depth 6
+    [IO.File]::WriteAllText((Join-Path $filmStage 'manifest.json'), $filmManifest, [Text.UTF8Encoding]::new($false))
     [IO.Directory]::Move($filmStage, $filmRelease)
 
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Start-Majitv.py') -Destination $filmRoot
@@ -97,7 +102,7 @@ try {
         $filmPointer = Join-Path $filmRoot 'current.txt'
         $filmTempPointer = "$filmPointer.$filmBuildId.tmp"
         [IO.File]::WriteAllText($filmTempPointer, "$filmBuildId`n", [Text.UTF8Encoding]::new($false))
-        [IO.File]::Move($filmTempPointer, $filmPointer, $true)
+        Move-Item -LiteralPath $filmTempPointer -Destination $filmPointer -Force
     }
     Write-Output $filmRelease
 } finally {

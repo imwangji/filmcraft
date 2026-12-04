@@ -28,7 +28,24 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
     }
     let mut x = rect.min.x + if app.integrated_titlebar { 104.0 } else { 14.0 };
-    if !app.majitv {
+    if app.majitv && app.hooks.server_storage.is_some() {
+        let label = tl!("Projects");
+        let galley = p.layout_no_wrap(label.to_string(), Tokens::semibold(12.5), t.text);
+        let width = galley.size().x + 18.0;
+        let btn_rect = Rect::from_min_size(pos2(x, rect.center().y - 12.0), vec2(width, 24.0));
+        let resp = ui.interact(btn_rect, egui::Id::unique("hdr-server-projects"), Sense::click()).on_hover_text(tl!("Project Hub…"));
+        app.auto.add("header.projects", btn_rect, label);
+        p.rect_filled(btn_rect, 4.0, if resp.hovered() { t.hover } else { t.control_surface });
+        p.galley_with_override_text_color(
+            pos2(btn_rect.min.x + 9.0, rect.center().y - galley.size().y / 2.0),
+            galley,
+            if resp.hovered() { t.text } else { t.text_dim },
+        );
+        if resp.clicked() {
+            let _ = crate::menus::invoke(app, ui.ctx(), "file.projectHub", serde_json::json!({}));
+        }
+        x = btn_rect.max.x + 8.0;
+    } else if !app.majitv {
         let home = Rect::from_center_size(pos2(x + 10.0, rect.center().y), vec2(26.0, 26.0));
         let hresp = ui.interact(home, egui::Id::unique("hdr-home"), Sense::click()).on_hover_text(tl!("Home"));
         app.auto.add("header.home", home, "Home");

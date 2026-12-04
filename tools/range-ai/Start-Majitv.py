@@ -1,5 +1,6 @@
 """Run the active FilmCraft MAJI TV release from this deployment folder."""
 
+import os
 import re
 import runpy
 from pathlib import Path
@@ -18,6 +19,8 @@ def main():
     release = (releases / release_id).resolve()
     if release.parent != releases or not (release / "majitv_server.py").is_file():
         raise SystemExit(f"Missing release {release_id}.")
+    os.environ.setdefault("FILMCRAFT_PROJECTS_DIR", str((root.parent / "projects").resolve()))
+    os.environ.setdefault("FILMCRAFT_FILES_DIR", str((root.parent / "files").resolve()))
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(release))
     runpy.run_path(str(release / "majitv_server.py"), run_name="__main__")

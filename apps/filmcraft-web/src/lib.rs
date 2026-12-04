@@ -29,6 +29,7 @@ pub mod opfs;
 mod range_ai;
 pub mod recovery;
 pub mod recovery_policy;
+mod server_storage;
 pub mod webcodecs;
 
 use std::cell::RefCell;
@@ -207,6 +208,10 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
                     Some(bridge) => bridge.install(),
                     None => {
                         fs::set_on_write(|path, data| {
+                            if server_storage::enabled() && server_storage::parse_server_project_path(path).is_some() {
+                                server_storage::save_project_to_server(path.to_owned(), data.to_vec());
+                                return;
+                            }
                             if let Err(e) = fs::download(path, data) {
                                 log::warn!("download {path}: {e:?}");
                             }
@@ -219,6 +224,7 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
                     session.prefs.general.interface_language = language.code().to_owned();
                 }
                 let mut toast = None;
+                let mut recovered_opened = false;
                 if let Some((name, bytes)) = recovered {
                     let path = format!("/recovered/{name}");
                     fs::put(&path, bytes);
@@ -226,6 +232,7 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
                         Ok(_) => {
                             // the recovered changes are unsaved
                             session.saved_revision = 0;
+                            recovered_opened = true;
                             toast = Some(i18n::fmt(interface_language.unwrap_or_default().tr("Recovered unsaved changes to {name}"), &[("name", &name)]));
                         }
                         Err(e) => log::warn!("recovery failed: {e}"),
@@ -237,6 +244,12 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
                 app.majitv = majitv && !in_host_mode;
                 import::install_hooks(&mut app);
                 range_ai::install_hooks(&mut app);
+                if app.majitv {
+                    server_storage::install_hooks(&mut app);
+                    if !recovered_opened {
+                        app.server_projects.open = true;
+                    }
+                }
                 // Settings ▸ General ▸ Interface Language ▸ System Language (#218): the browser's languages.
                 app.hooks.system_languages =
                     Some(Box::new(|| web_sys::window().map(|w| w.navigator().languages().iter().filter_map(|v| v.as_string()).collect()).unwrap_or_default()));

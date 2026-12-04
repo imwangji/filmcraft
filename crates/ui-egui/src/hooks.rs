@@ -104,6 +104,20 @@ pub struct HostHooks {
     /// Prepare a generated video in the web host's virtual filesystem, then return its path.
     #[cfg(target_arch = "wasm32")]
     pub range_ai_media: Option<RangeAiMedia>,
+    /// Server-side project storage transport for the MAJI TV web edition.
+    pub server_storage: Option<ServerStorageHooks>,
+}
+
+/// Callback delivered when an asynchronous server storage request finishes.
+pub type ServerStorageDone<T> = Box<dyn FnOnce(Result<T, String>)>;
+
+/// Transport hooks for server-backed project listing, creation, opening, upload and deletion.
+pub struct ServerStorageHooks {
+    pub list_projects: Box<dyn Fn(ServerStorageDone<Vec<crate::server_projects::ServerProject>>)>,
+    pub create_project: Box<dyn Fn(String, ServerStorageDone<crate::server_projects::ServerProject>)>,
+    pub open_project: Box<dyn Fn(String, ServerStorageDone<String>)>,
+    pub upload_project: Box<dyn Fn(ServerStorageDone<Option<String>>)>,
+    pub delete_project: Box<dyn Fn(String, ServerStorageDone<()>)>,
 }
 
 #[cfg(target_arch = "wasm32")]

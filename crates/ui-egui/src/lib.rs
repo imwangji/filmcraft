@@ -73,6 +73,7 @@ pub mod play_ahead;
 mod rtl;
 pub mod scope_worker;
 pub mod scrub;
+pub mod server_projects;
 mod shuttle;
 pub mod source_playback;
 pub mod state;
@@ -107,7 +108,7 @@ mod raw_input;
 use audio::shuttle_mix_rate;
 pub use audio::{AUDIO_RETRY_S, AUDIO_STALL_S, playback_mix};
 pub use gpu::{gpu_compositor_unsupported, software_rasterizer};
-pub use hooks::{AudioDevices, AudioOut, ClipboardMedia, HostHooks, RelinkHint, SystemThemeFn};
+pub use hooks::{AudioDevices, AudioOut, ClipboardMedia, HostHooks, RelinkHint, ServerStorageDone, ServerStorageHooks, SystemThemeFn};
 pub(crate) use raw_input::drop_native_input;
 
 pub use ime_reset::install_ime_reset_callbacks;
@@ -216,6 +217,7 @@ pub struct FilmcraftApp {
     pub ui: UiState,
     /// The MAJI TV web edition uses a project chooser and its own header layout.
     pub majitv: bool,
+    pub server_projects: server_projects::State,
     pub tokens: Tokens,
     pub frames: Arc<FrameServer>,
     /// Video Scopes signals and images, computed off the UI pass.

@@ -113,7 +113,17 @@ pub async fn import_files(files: Vec<web_sys::File>) -> Value {
     for f in files {
         let name = f.name();
         let size = f.size() as u64;
-        let path = fs::register_blob(&name, f.clone().into());
+        let path = if crate::server_storage::enabled() {
+            match crate::server_storage::upload_media_file(&f).await {
+                Ok(server_path) => server_path,
+                Err(error) => {
+                    errors.push(json!(error));
+                    continue;
+                }
+            }
+        } else {
+            fs::register_blob(&name, f.clone().into())
+        };
         prewarm(&path, size).await;
         match import_path(path.clone(), bin).await {
             Ok(v) => {
@@ -170,7 +180,12 @@ pub fn take_files(files: Vec<web_sys::File>) {
     wasm_bindgen_futures::spawn_local(async move {
         let (projects, media): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.name().to_ascii_lowercase().ends_with(".fcproj"));
         for p in projects {
-            if let Err(e) = open_project_file(p).await {
+            let outcome = if crate::server_storage::enabled() {
+                crate::server_storage::upload_project_file(p).await.map(|_| Value::Null)
+            } else {
+                open_project_file(p).await
+            };
+            if let Err(e) = outcome {
                 crate::post(move |w, _| w.app.status(e));
             }
         }
@@ -186,8 +201,19 @@ fn picked(files: Vec<web_sys::File>, relink: Option<RelinkHint>) {
     let Some(hint) = relink else { return take_files(files) };
     let Some(f) = files.into_iter().next() else { return };
     wasm_bindgen_futures::spawn_local(async move {
-        let path = fs::register_blob(&f.name(), f.clone().into());
-        crate::recovery::keep_media(&path, &f);
+        let path = if crate::server_storage::enabled() {
+            match crate::server_storage::upload_media_file(&f).await {
+                Ok(server_path) => server_path,
+                Err(error) => {
+                    crate::post(move |w, _| w.app.status(error));
+                    return;
+                }
+            }
+        } else {
+            let p = fs::register_blob(&f.name(), f.clone().into());
+            crate::recovery::keep_media(&p, &f);
+            p
+        };
         let mut params = hint.params;
         if !params.is_object() {
             params = json!({});

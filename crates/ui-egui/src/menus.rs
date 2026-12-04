@@ -22,6 +22,7 @@ macro_rules! uic {
 }
 
 pub const UI_COMMANDS: &[UiCommand] = &[
+    uic!("file.projectHub", "Project Hub…", ["File"], None),
     uic!("timeline.analyzePackaging", "Analyze Packaging", ["Markers"], None),
     uic!("timeline.findMatchingMedia", "Find Matching Media", ["Markers"], None),
     uic!("timeline.generateAiVideo", "Generate AI Video", ["Markers"], None),
@@ -251,6 +252,9 @@ fn export_preview_command<'a>(app: &FilmcraftApp, id: &'a str, params: &Value) -
 pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut params: Value) -> Result<Value, String> {
     if app.majitv && demo_command(id) {
         return Err(format!("unknown command: {id}"));
+    }
+    if let Some(result) = server_hub_command(app, ctx, id, &params, !app.engine_call) {
+        return result;
     }
     if let Some(tool) = crate::range_ai::Tool::for_command(id) {
         return crate::range_ai::open(app, tool).map(|()| Value::Null);
@@ -817,6 +821,7 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
             saved_status(app, id, &path);
         }
     }
+    after_server_project_command(app, ctx, id, r.is_ok());
     if r.is_ok() && matches!(id, "playhead.start" | "playhead.end") {
         crate::panels::timeline::reveal_playhead(app, ctx);
     }
@@ -1097,6 +1102,9 @@ pub fn menu_items(app: &FilmcraftApp) -> Vec<MenuItem> {
     if app.majitv {
         v.retain(|item| !demo_command(&item.id));
     }
+    if !(app.majitv && app.hooks.server_storage.is_some()) {
+        v.retain(|item| item.id != "file.projectHub");
+    }
     for it in &mut v {
         it.label = app.ui.language.tr(&it.label).to_string();
         match it.id.as_str() {
@@ -1134,6 +1142,28 @@ pub fn menu_items(app: &FilmcraftApp) -> Vec<MenuItem> {
 
 fn demo_command(id: &str) -> bool {
     matches!(id, "file.openDemoProject" | "file.importDemoFootage")
+}
+
+fn server_hub_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Value, menu: bool) -> Option<Result<Value, String>> {
+    let server_mode = app.majitv && app.hooks.server_storage.is_some();
+    if id == "file.projectHub" {
+        if server_mode {
+            crate::server_projects::open_hub(app, ctx);
+            return Some(Ok(Value::Null));
+        }
+        return Some(Err(format!("unknown command: {id}")));
+    }
+    if menu && id == "file.open" && params.get("path").is_none() && server_mode {
+        crate::server_projects::open_hub(app, ctx);
+        return Some(Ok(Value::Null));
+    }
+    None
+}
+
+fn after_server_project_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, ok: bool) {
+    if ok && matches!(id, "file.closeProject" | "file.closeAllProjects") && app.majitv && app.hooks.server_storage.is_some() {
+        crate::server_projects::open_hub(app, ctx);
+    }
 }
 
 /// Checkmark state of the engine's on/off menu commands (`{"on":bool?}`, toggled when invoked from a

@@ -32,6 +32,7 @@ impl FilmcraftApp {
             session,
             ui: UiState { language, ..UiState::default() },
             majitv: false,
+            server_projects: server_projects::State::default(),
             tokens: Tokens::for_kind(ThemeKind::Dark),
             frames,
             scope_worker: scope_worker::ScopeWorker::new(),
@@ -140,7 +141,7 @@ impl FilmcraftApp {
     }
 
     pub fn awaiting_project(&self) -> bool {
-        self.majitv && self.session.document_epoch == 0
+        self.majitv && (self.server_projects.open || self.session.document_epoch == 0)
     }
 
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {
@@ -334,6 +335,7 @@ impl FilmcraftApp {
         self.ui_clock = self.ui_clock.max(ctx.input(|i| i.time));
         // a native file dialog's answer first, so the panels draw what it chose (#260)
         self.poll_native_dialog(ctx);
+        crate::server_projects::poll(self, ctx);
         self.logic_theme(ctx);
         let now = self.logic_clock(ctx);
         self.logic_control(ctx);

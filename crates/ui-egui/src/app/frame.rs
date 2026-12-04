@@ -130,26 +130,7 @@ impl FilmcraftApp {
     }
 
     fn project_chooser(&mut self, ui: &mut egui::Ui) {
-        let center = ui.max_rect().center();
-        let width = (ui.available_width() - 32.0).clamp(1.0, 260.0);
-        let actions = [("file.newProject", tl!("New Project"), -25.0), ("file.open", tl!("Open Project"), 25.0)];
-        for (command, label, y) in actions {
-            let rect = egui::Rect::from_center_size(center + egui::vec2(0.0, y), egui::vec2(width, 40.0));
-            let button = egui::Button::new(egui::RichText::new(label).font(Tokens::semibold(16.0)));
-            let response = ui.put(rect, button);
-            self.auto.add(&format!("startup.{command}"), response.rect, label);
-            if response.clicked() {
-                let params = if command == "file.newProject" { serde_json::json!({"name": tl!("Untitled")}) } else { serde_json::json!({}) };
-                self.ui.status.clear();
-                if let Err(error) = crate::menus::invoke(self, ui.ctx(), command, params) {
-                    self.status(error);
-                }
-            }
-        }
-        if !self.ui.status.is_empty() {
-            let rect = egui::Rect::from_center_size(center + egui::vec2(0.0, 76.0), egui::vec2(ui.available_width() - 32.0, 40.0));
-            ui.put(rect, egui::Label::new(egui::RichText::new(&self.ui.status).color(self.tokens.text_dim)));
-        }
+        crate::server_projects::show(self, ui);
     }
 
     /// The running job (export / render previews), if any; plays the rendered range when a preview

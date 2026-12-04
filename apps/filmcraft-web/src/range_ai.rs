@@ -63,9 +63,14 @@ async fn prepare_video(url: &str, language: Language) -> Result<String, JsValue>
     if js_sys::Uint8Array::new(&header).to_vec().get(4..8) != Some(b"ftyp") {
         return Err(language.tr("The generated video is not an MP4.").into());
     }
-    let path = crate::fs::register_blob(&file.name(), file.clone().into());
+    let path = if crate::server_storage::enabled() {
+        crate::server_storage::upload_media_file(&file).await.map_err(|error| JsValue::from_str(&error))?
+    } else {
+        let p = crate::fs::register_blob(&file.name(), file.clone().into());
+        crate::recovery::keep_media(&p, &file);
+        p
+    };
     crate::import::prewarm(&path, file.size() as u64).await;
-    crate::recovery::keep_media(&path, &file);
     Ok(path)
 }
 
