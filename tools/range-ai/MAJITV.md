@@ -9,7 +9,7 @@
 部署程序、工程文件与媒体素材三者物理分开存放，升级或回滚部署目录不会影响任何工程与素材：
 
 ```text
-E:\majitv\filmcraft-majitv-custom\
+E:\majitv\filmcraft\
   ├── app\        # 程序部署目录（仅包含 releases/、current.txt、Start-Majitv.py）
   ├── projects\   # 服务器工程目录（FILMCRAFT_PROJECTS_DIR，仅存 .fcproj 与工程元数据）
   └── files\      # 服务器文件目录（FILMCRAFT_FILES_DIR，存上传的视频/音频/图片等素材）
@@ -19,14 +19,14 @@ E:\majitv\filmcraft-majitv-custom\
 
 ## 运行与迁移
 
-需要 Python 3.10 或以上。在部署目录（例如 `E:\majitv\filmcraft-majitv-custom\app`）运行以下命令。Windows 用 `py -3`，Linux 用 `python3`。
+需要 Python 3.10 或以上。在部署目录（例如 `E:\majitv\filmcraft\app`）运行以下命令。Windows 用 `py -3`，Linux 用 `python3`。
 
 ```powershell
 py -3 .\Start-Majitv.py
 ```
 
 服务默认只监听 `127.0.0.1:8788`。迁移到正式服务器时：
-1. 将程序部署目录放到目标机（如 `/srv/majitv/filmcraft-majitv-custom/app`）；
+1. 将程序部署目录放到目标机（如 `/srv/majitv/filmcraft/app`）；
 2. 将工程目录与文件目录挂到独立数据盘或备份路径，按需设置 `FILMCRAFT_PROJECTS_DIR` 和 `FILMCRAFT_FILES_DIR`；
 3. 在私网入口或反向代理后启动，反向代理将 HTTPS 请求转发到该进程，保留原始 `Host`，并将 `FILMCRAFT_WEB_ORIGIN` 设置为浏览器使用的 HTTPS 地址（例如 `https://edit.example.com`）。供内部验证的路径是 `/api/health`。
 
@@ -54,7 +54,7 @@ py -3 .\Start-Majitv.py
 在 FilmCraft 源码目录用 PowerShell 7 运行构建。Rust 需要 `wasm32-unknown-unknown` target 和 `wasm-bindgen-cli 0.2.129`。省略 `-Activate` 只归档新版本。需要切换时带 `-Activate`，并重启运行中的服务。
 
 ```powershell
-.\tools\range-ai\Build-Majitv.ps1 -DeploymentRoot 'E:\majitv\filmcraft-majitv-custom\app' -Activate
+.\tools\range-ai\Build-Majitv.ps1 -DeploymentRoot 'E:\majitv\filmcraft\app' -Activate
 ```
 
 如需让 Codex 或 Google Antigravity 使用同一批搜索工具，可在当前版本目录用 MCP SDK 2.3.0 启动 `mcp_tools.py`。
