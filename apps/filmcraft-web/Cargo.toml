@@ -79,6 +79,7 @@ web-sys = { version = "0.3", features = [
     "OffscreenCanvas",
     "OffscreenCanvasRenderingContext2d",
     "Performance",
+    "ProgressEvent",
     "Request",
     "RequestInit",
     "RequestMode",
@@ -88,4 +89,7 @@ web-sys = { version = "0.3", features = [
     "UrlSearchParams",
     "Window",
     "WritableStream",
+    "XmlHttpRequest",
+    "XmlHttpRequestEventTarget",
+    "XmlHttpRequestUpload",
 ] }

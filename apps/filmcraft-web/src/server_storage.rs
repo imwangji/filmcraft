@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use filmcraft_ui_egui::i18n::{self, Language};
-use filmcraft_ui_egui::server_projects::ServerProject;
+use filmcraft_ui_egui::server_projects::{ServerProject, UploadStage};
 use filmcraft_ui_egui::{FilmcraftApp, ServerStorageDone, ServerStorageHooks};
 use serde_json::{Value, json};
 use wasm_bindgen::JsCast;
@@ -281,32 +281,145 @@ pub fn save_project_to_server(path: String, bytes: Vec<u8>) {
     });
 }
 
-/// Upload a local browser `File` to the server's `files` directory and register it at its canonical `/server-files/...` path.
-pub async fn upload_media_file(file: &web_sys::File) -> Result<String, String> {
+/// Upload a local browser `File` to the server's `files` directory with real-time XHR byte progress,
+/// returning `(upload_task_id, server_virtual_path)`.
+pub async fn upload_media_file_tracked(file: &web_sys::File) -> Result<(u64, String), String> {
     let language = i18n::current();
     let display_name = file.name();
-    let uploading = i18n::fmt(language.tr("Uploading {name} to server…"), &[("name", &display_name)]);
+    let total = file.size().max(0.0) as u64;
+    let task_name = display_name.clone();
+    let upload_id = on_ui(move |w, _| w.app.server_projects.begin_upload(task_name, total)).await;
+    let uploading = i18n::fmt(language.tr("Uploading {name}…"), &[("name", &display_name)]);
     crate::post(move |w, _| w.app.status(uploading));
-    match upload_media_file_inner(file, language).await {
+    match upload_media_file_xhr(file, upload_id, &display_name, total, language).await {
         Ok(server_path) => {
             fs::register_blob_at(&server_path, file.clone().into());
-            let uploaded = i18n::fmt(language.tr("Uploaded {name} to server"), &[("name", &display_name)]);
-            crate::post(move |w, _| w.app.status(uploaded));
-            Ok(server_path)
+            crate::post(move |w, _| w.app.server_projects.set_upload_stage(upload_id, UploadStage::Importing));
+            Ok((upload_id, server_path))
         }
         Err(error) => {
             let reason = browser_error(error, language, "Could not reach the project server.");
+            let fail_reason = reason.clone();
+            crate::post(move |w, _| w.app.server_projects.set_upload_stage(upload_id, UploadStage::Failed(fail_reason)));
             let message = i18n::fmt(language.tr("Failed to upload {name}: {error}"), &[("name", &display_name), ("error", &reason)]);
             Err(message)
         }
     }
 }
 
-async fn upload_media_file_inner(file: &web_sys::File, language: Language) -> Result<String, JsValue> {
-    let url = format!("{FILES_API}?name={}", encode_component(&file.name()));
-    let body: JsValue = file.clone().into();
-    let response = fetch_same_origin("POST", &url, Some("application/octet-stream"), Some(&body), language).await?;
-    let payload = parse_json_response(&response, language).await?;
+/// Finish an upload task after `file.import` completes or fails.
+pub fn finish_upload_task(upload_id: u64, name: &str, result: Result<(), String>) {
+    let language = i18n::current();
+    let display_name = name.to_owned();
+    crate::post(move |w, _| match result {
+        Ok(()) => {
+            w.app.server_projects.set_upload_stage(upload_id, UploadStage::Done);
+            w.app.status(i18n::fmt(language.tr("Uploaded {name}"), &[("name", &display_name)]));
+        }
+        Err(error) => {
+            w.app.server_projects.set_upload_stage(upload_id, UploadStage::Failed(error.clone()));
+            w.app.status(error);
+        }
+    });
+}
+
+/// Upload a local browser `File` to the server's `files` directory and mark the upload complete.
+pub async fn upload_media_file(file: &web_sys::File) -> Result<String, String> {
+    let (upload_id, path) = upload_media_file_tracked(file).await?;
+    finish_upload_task(upload_id, &file.name(), Ok(()));
+    Ok(path)
+}
+
+async fn upload_media_file_xhr(file: &web_sys::File, upload_id: u64, display_name: &str, total: u64, language: Language) -> Result<String, JsValue> {
+    let url = format!("{FILES_API}?name={}", encode_component(display_name));
+    let xhr = web_sys::XmlHttpRequest::new()?;
+    xhr.open_with_async("POST", &url, true)?;
+    xhr.set_request_header("Content-Type", "application/octet-stream")?;
+
+    let last_pct = Rc::new(Cell::new(u32::MAX));
+    let name_for_progress = display_name.to_owned();
+    let progress_cb = Closure::<dyn FnMut(web_sys::ProgressEvent)>::new(move |ev: web_sys::ProgressEvent| {
+        let loaded = ev.loaded().max(0.0) as u64;
+        let expected = if ev.length_computable() && ev.total() > 0.0 { ev.total() as u64 } else { total };
+        let pct = if expected > 0 { ((loaded as f64 / expected as f64) * 100.0).clamp(0.0, 100.0).round() as u32 } else { 0 };
+        if pct != last_pct.get() || loaded >= expected {
+            last_pct.set(pct);
+            let status_name = name_for_progress.clone();
+            let pct_str = pct.to_string();
+            let status = i18n::fmt(language.tr("Uploading {name} ({pct}%)…"), &[("name", &status_name), ("pct", &pct_str)]);
+            crate::post(move |w, _| {
+                w.app.server_projects.update_upload_progress(upload_id, loaded, expected);
+                w.app.status(status);
+            });
+        }
+    });
+    if let Ok(upload) = xhr.upload() {
+        upload.set_onprogress(Some(progress_cb.as_ref().unchecked_ref()));
+    }
+
+    let xhr_send = xhr.clone();
+    let file_to_send = file.clone();
+    let promise = js_sys::Promise::new(&mut |resolve, reject| {
+        let settled = Rc::new(Cell::new(false));
+        let xhr_done = xhr_send.clone();
+        let settled_load = settled.clone();
+        let resolve_load = resolve.clone();
+        let reject_load = reject.clone();
+        let on_load = Closure::<dyn FnMut()>::new(move || {
+            if settled_load.replace(true) {
+                return;
+            }
+            let status = xhr_done.status().unwrap_or(0);
+            let text = xhr_done.response_text().ok().flatten().unwrap_or_default();
+            if (200..300).contains(&status) {
+                let _ = resolve_load.call1(&JsValue::NULL, &JsValue::from_str(&text));
+            } else {
+                let msg =
+                    serde_json::from_str::<Value>(&text).ok().and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned)).unwrap_or_else(|| {
+                        let code = status.to_string();
+                        i18n::fmt(language.tr("The project server rejected the request (HTTP {status})."), &[("status", &code)])
+                    });
+                let _ = reject_load.call1(&JsValue::NULL, &JsValue::from_str(&msg));
+            }
+        });
+        xhr_send.set_onload(Some(on_load.as_ref().unchecked_ref()));
+        on_load.forget();
+
+        let settled_err = settled.clone();
+        let reject_err = reject.clone();
+        let on_err = Closure::<dyn FnMut()>::new(move || {
+            if settled_err.replace(true) {
+                return;
+            }
+            let _ = reject_err.call1(&JsValue::NULL, &JsValue::from_str(language.tr("Could not reach the project server.")));
+        });
+        xhr_send.set_onerror(Some(on_err.as_ref().unchecked_ref()));
+        on_err.forget();
+
+        let reject_send = reject.clone();
+        let settled_abort = settled;
+        let on_abort = Closure::<dyn FnMut()>::new(move || {
+            if settled_abort.replace(true) {
+                return;
+            }
+            let _ = reject.call1(&JsValue::NULL, &JsValue::from_str(language.tr("Upload cancelled.")));
+        });
+        xhr_send.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
+        on_abort.forget();
+
+        if let Err(err) = xhr_send.send_with_opt_blob(Some(&file_to_send)) {
+            let _ = reject_send.call1(&JsValue::NULL, &err);
+        }
+    });
+
+    let result = JsFuture::from(promise).await;
+    if let Ok(upload) = xhr.upload() {
+        upload.set_onprogress(None);
+    }
+    drop(progress_cb);
+
+    let text = result?.as_string().ok_or_else(|| JsValue::from_str("Invalid upload response."))?;
+    let payload: Value = serde_json::from_str(&text).map_err(|_| JsValue::from_str("Invalid upload response JSON."))?;
     payload
         .get("file")
         .and_then(|f| f.get("path"))

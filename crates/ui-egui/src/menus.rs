@@ -1153,8 +1153,12 @@ fn server_hub_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, par
         }
         return Some(Err(format!("unknown command: {id}")));
     }
+    if menu && server_mode && id == "file.newProject" && params.get("name").is_none() {
+        crate::server_projects::open_create(app);
+        return Some(Ok(Value::Null));
+    }
     if menu && id == "file.open" && params.get("path").is_none() && server_mode {
-        crate::server_projects::open_hub(app, ctx);
+        crate::server_projects::open_list(app, ctx);
         return Some(Ok(Value::Null));
     }
     None
