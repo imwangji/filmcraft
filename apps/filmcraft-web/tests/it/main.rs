@@ -4,3 +4,4 @@ mod hostmode;
 mod lookahead_policy;
 mod recovery_policy;
 mod scrub_policy;
+mod server_autosave;

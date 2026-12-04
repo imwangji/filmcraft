@@ -26,14 +26,181 @@ const SERVER_PROJECT_PREFIX: &str = "/server-projects/";
 const SERVER_FILE_PREFIX: &str = "/server-files/";
 const ORIGINAL_FULL_CACHE_LIMIT: u64 = 48 << 20;
 const ORIGINAL_WINDOW_BYTES: u64 = 24 << 20;
+/// Chromium caps `fetch(..., { keepalive: true })` payloads at 64 KiB.
+const KEEPALIVE_MAX_BYTES: usize = 60 * 1024;
+
+struct KeepaliveSnapshot {
+    url: String,
+    path: String,
+    revision: u64,
+    bytes: Vec<u8>,
+}
 
 thread_local! {
     static ENABLED: Cell<bool> = const { Cell::new(false) };
     static ORIGINAL_CACHE_GEN: Cell<u64> = const { Cell::new(0) };
+    static PENDING_FLUSH: Cell<bool> = const { Cell::new(false) };
+    static UNLOAD_INSTALLED: Cell<bool> = const { Cell::new(false) };
+    static KEEPALIVE: RefCell<Option<KeepaliveSnapshot>> = const { RefCell::new(None) };
 }
 
 pub fn enabled() -> bool {
     ENABLED.with(Cell::get)
+}
+
+/// Request an immediate background save of the active MAJI TV server project on the next logic tick.
+pub fn request_immediate_save() {
+    if enabled() {
+        PENDING_FLUSH.with(|f| f.set(true));
+        crate::repaint();
+    }
+}
+
+/// Sync the server's media/proxy catalogue before opening a recovered project on startup.
+pub async fn sync_server_files_for_startup() {
+    let _ = sync_server_files_inner(i18n::current()).await;
+}
+
+fn project_put_url(project_id: &str, name: Option<&str>) -> String {
+    match name {
+        Some(name) if !name.is_empty() => format!("{PROJECTS_API}/{project_id}?name={}", encode_component(name)),
+        _ => format!("{PROJECTS_API}/{project_id}"),
+    }
+}
+
+fn send_keepalive_if_dirty() {
+    let snapshot = KEEPALIVE.with(|k| k.borrow().as_ref().map(|s| (s.url.clone(), s.bytes.clone())));
+    let Some((url, bytes)) = snapshot else { return };
+    let Some(window) = web_sys::window() else { return };
+    let init = web_sys::RequestInit::new();
+    init.set_method("PUT");
+    init.set_mode(web_sys::RequestMode::SameOrigin);
+    if bytes.len() <= KEEPALIVE_MAX_BYTES {
+        let _ = js_sys::Reflect::set(&init, &"keepalive".into(), &JsValue::TRUE);
+    }
+    if let Ok(blob) = fs::bytes_to_blob(&bytes, "application/json; charset=utf-8") {
+        let body: JsValue = blob.into();
+        init.set_body(&body);
+        if let Ok(req) = web_sys::Request::new_with_str_and_init(&url, &init) {
+            let _ = req.headers().set("Content-Type", "application/json; charset=utf-8");
+            let _ = window.fetch_with_request(&req);
+        }
+    }
+}
+
+/// Install `pagehide` and `visibilitychange` hooks once so unsaved edits still flush to the server
+/// when the user refreshes or closes the tab immediately after editing.
+pub fn install_unload_flush() {
+    if UNLOAD_INSTALLED.with(|u| u.replace(true)) {
+        return;
+    }
+    let Some(window) = web_sys::window() else { return };
+    let on_pagehide = Closure::<dyn FnMut(web_sys::Event)>::new(|_| send_keepalive_if_dirty());
+    let _ = window.add_event_listener_with_callback("pagehide", on_pagehide.as_ref().unchecked_ref());
+    on_pagehide.forget();
+
+    if let Some(doc) = window.document() {
+        let doc_check = doc.clone();
+        let on_vis = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            if doc_check.hidden() {
+                send_keepalive_if_dirty();
+            }
+        });
+        let _ = doc.add_event_listener_with_callback("visibilitychange", on_vis.as_ref().unchecked_ref());
+        on_vis.forget();
+    }
+}
+
+struct AutosaveOutcome {
+    path: String,
+    revision: u64,
+    bytes: Vec<u8>,
+    ok: bool,
+}
+
+/// Per-frame automatic server project saver for MAJI TV mode: saves debounced edits (1.2 s) and
+/// immediate post-import/proxy milestones back to `PUT /api/v1/storage/projects/<id>`.
+pub struct ServerAutosave {
+    policy: crate::server_autosave::ServerAutosavePolicy,
+    outcomes: Rc<RefCell<Vec<AutosaveOutcome>>>,
+    clock: web_time::Instant,
+}
+
+impl Default for ServerAutosave {
+    fn default() -> Self {
+        Self { policy: crate::server_autosave::ServerAutosavePolicy::default(), outcomes: Rc::default(), clock: web_time::Instant::now() }
+    }
+}
+
+impl ServerAutosave {
+    pub fn tick(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context) {
+        if !app.majitv || !enabled() {
+            KEEPALIVE.with(|k| *k.borrow_mut() = None);
+            return;
+        }
+        let now = self.clock.elapsed().as_secs_f64();
+        for out in self.outcomes.borrow_mut().drain(..) {
+            self.policy.finished(&out.path, out.revision, out.ok, now);
+            if out.ok {
+                fs::put(&out.path, out.bytes);
+                if app.session.path.as_deref() == Some(out.path.as_str()) {
+                    app.session.saved_revision = app.session.saved_revision.max(out.revision);
+                }
+            }
+        }
+        let server_path = app.session.path.as_deref().filter(|p| parse_server_project_path(p).is_some()).map(str::to_owned);
+        if PENDING_FLUSH.with(|f| f.replace(false)) {
+            self.policy.request_flush_now();
+        }
+        // Keep the lightweight pagehide/visibilitychange keepalive snapshot in sync whenever dirty.
+        if let Some(ref path) = server_path
+            && let Some((project_id, name)) = parse_server_project_path(path)
+        {
+            let rev = app.session.revision;
+            if rev == app.session.saved_revision {
+                KEEPALIVE.with(|k| *k.borrow_mut() = None);
+            } else {
+                let needs_encode = KEEPALIVE.with(|k| match k.borrow().as_ref() {
+                    Some(s) => s.path != *path || s.revision != rev,
+                    None => true,
+                });
+                if needs_encode {
+                    let bytes = filmcraft_format::encode(&app.session.project, false);
+                    let url = project_put_url(project_id, name);
+                    KEEPALIVE.with(|k| {
+                        *k.borrow_mut() = Some(KeepaliveSnapshot { url, path: path.clone(), revision: rev, bytes });
+                    });
+                }
+            }
+        } else {
+            KEEPALIVE.with(|k| *k.borrow_mut() = None);
+        }
+
+        match self.policy.tick(now, server_path.as_deref(), app.session.revision, app.session.saved_revision) {
+            crate::server_autosave::ServerSaveAction::Nothing => {}
+            crate::server_autosave::ServerSaveAction::WakeAfter(secs) => {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(secs));
+            }
+            crate::server_autosave::ServerSaveAction::Save { revision } => {
+                let Some(path) = server_path else { return };
+                let Some((project_id, name)) = parse_server_project_path(&path) else { return };
+                let project_id = project_id.to_owned();
+                let name = name.map(str::to_owned);
+                let bytes = filmcraft_format::encode(&app.session.project, false);
+                let language = i18n::current();
+                let outcomes = self.outcomes.clone();
+                let ctx = ctx.clone();
+                spawn_local(async move {
+                    let ok = put_project_bytes(&project_id, &bytes, name.as_deref(), language).await.is_ok();
+                    if !ok {
+                        log::warn!("MAJI TV server auto-save failed for {project_id} (rev {revision}); will retry");
+                    }
+                    outcomes.borrow_mut().push(AutosaveOutcome { path, revision, bytes, ok });
+                    ctx.request_repaint();
+                });
+            }
+        }
+    }
 }
 
 /// Extract `(project_id, display_name)` from `/server-projects/<id>/<name>.fcproj`.
@@ -164,10 +331,7 @@ async fn sync_server_files_inner(language: Language) -> Result<usize, JsValue> {
 }
 
 async fn put_project_bytes(project_id: &str, bytes: &[u8], name: Option<&str>, language: Language) -> Result<ServerProject, JsValue> {
-    let url = match name {
-        Some(name) if !name.is_empty() => format!("{PROJECTS_API}/{project_id}?name={}", encode_component(name)),
-        _ => format!("{PROJECTS_API}/{project_id}"),
-    };
+    let url = project_put_url(project_id, name);
     let blob = fs::bytes_to_blob(bytes, "application/json; charset=utf-8")?;
     let body: JsValue = blob.into();
     let response = fetch_same_origin("PUT", &url, Some("application/json; charset=utf-8"), Some(&body), language).await?;
@@ -397,6 +561,8 @@ pub fn spawn_proxy_watcher(upload_id: Option<u64>, file_id: String, item_id: u64
                         crate::import::prewarm(p_path, p_bytes).await;
                         if let Err(err) = attach_proxy_to_item(item_id, p_path).await {
                             log::warn!("attach 720p proxy {p_path} to item {item_id}: {err}");
+                        } else {
+                            request_immediate_save();
                         }
                     }
                     if let Some(uid) = upload_id {

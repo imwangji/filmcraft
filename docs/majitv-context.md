@@ -161,7 +161,8 @@ py -3 .\Start-Majitv.py
 - `690ad966` `MAJI-13`: Fix large browser uploads and report file size limits
 - `ad89ec2c` `MAJI-14`: Add 720p server proxies and Original playback caching UI (Issue #1, `docs/majitv-proxy-design.md`)
 - `4c8fd2d1` `MAJI-15`: Add WebCodecs decoder LRU pool and playhead lookahead pre-warming (Issue #2, `docs/majitv-fragmented-clips-design.md`)
-- `MAJI-16`: Optimize WebCodecs real-time scrubbing, WASM foreground frame pumping, OPFS local 720p proxy cache, and 0.5s proxy GOP (Issue #3, `docs/majitv-scrub-and-local-cache-design.md`)
+- `b9a91588` `MAJI-16`: Optimize WebCodecs real-time scrubbing, WASM foreground frame pumping, OPFS local 720p proxy cache, and 0.5s proxy GOP (Issue #3, `docs/majitv-scrub-and-local-cache-design.md`)
+- `MAJI-17`: Auto-save MAJI TV server projects after edits, imports, proxy attaches, and before tab unload (Issue #4, `docs/majitv-server-autosave-design.md`)
 
 > 仓库根目录有一个用户本地测试音频文件（未跟踪），提交时务必只 `git add` 本次需求相关文件，切勿 `git add -A`。
 

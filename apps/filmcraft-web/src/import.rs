@@ -136,6 +136,7 @@ pub async fn import_files(files: Vec<web_sys::File>) -> Value {
                 items.extend(imported_items);
                 if let Some(info) = uploaded {
                     if file_errors.is_empty() {
+                        crate::server_storage::request_immediate_save();
                         let proxy_status = info.proxy.get("status").and_then(Value::as_str).unwrap_or("skipped");
                         if let Some(item_id) = first_item_id
                             && matches!(proxy_status, "queued" | "running" | "ready")

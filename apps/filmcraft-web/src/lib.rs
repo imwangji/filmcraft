@@ -34,6 +34,7 @@ mod range_ai;
 pub mod recovery;
 pub mod recovery_policy;
 pub mod scrub_policy;
+pub mod server_autosave;
 mod server_storage;
 pub mod webcodecs;
 
@@ -97,6 +98,7 @@ pub struct WebApp {
     pub app: FilmcraftApp,
     pub audio: Option<audio::Handle>,
     pub autosave: recovery::Autosave,
+    pub server_autosave: server_storage::ServerAutosave,
     pub lookahead: lookahead::Lookahead,
     /// The host bridge in host mode (`?host=parent` / `data-host="page"`): written files go to
     /// the host instead of downloads, it hears about unsaved changes, and it opens the files it
@@ -135,6 +137,7 @@ impl eframe::App for WebApp {
             self.app.server_projects.finish_original_caching();
         }
         self.lookahead.tick(&self.app);
+        self.server_autosave.tick(&mut self.app, ctx);
         self.autosave.tick(&self.app.session, ctx);
         self.app.finish_ime_reset_logic(ctx);
         filmcraft_ui_egui::framework::close_path(ctx, &mut self.app);
@@ -186,6 +189,9 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
     let recovered = if in_host_mode || query_flag("fresh") || query_flag("norecover") || (majitv && !query_flag("recover")) {
         None
     } else {
+        if majitv {
+            server_storage::sync_server_files_for_startup().await;
+        }
         recovery::load_snapshot().await
     };
     webcodecs::probe().await;
@@ -261,6 +267,7 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
                     app.session.prefs.media.enable_proxies = true;
                     app.session.media.set_use_proxies(true);
                     server_storage::install_hooks(&mut app);
+                    server_storage::install_unload_flush();
                     if !recovered_opened {
                         app.server_projects.open = true;
                     }
@@ -293,7 +300,14 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
                 }
                 set_info("audio", json!(audio.is_some()));
                 set_info("restoredMedia", json!(restored));
-                Ok(Box::new(WebApp { app, audio, autosave: recovery::Autosave::default(), lookahead: lookahead::Lookahead::default(), host: host_for_app }))
+                Ok(Box::new(WebApp {
+                    app,
+                    audio,
+                    autosave: recovery::Autosave::default(),
+                    server_autosave: server_storage::ServerAutosave::default(),
+                    lookahead: lookahead::Lookahead::default(),
+                    host: host_for_app,
+                }))
             }),
         )
         .await;
