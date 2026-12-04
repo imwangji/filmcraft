@@ -1,0 +1,166 @@
+# FilmCraft MAJI TV 定制版上下文与交接文档
+
+本文档记录 FilmCraft MAJI TV 定制版（`majitv` 分支）的产品定位、用户明确提出的交互原则、目录与存储架构、代码落点、构建部署流程以及已知坑点，供后续接手的 Agent 直接延续开发，无需重新对齐基础背景。
+
+---
+
+## 1. 项目定位与当前状态
+
+- **定位**：基于 FilmCraft 定制的 **MAJI TV Web 视频剪辑应用**（全简体中文界面，内置时间轴 AI 工具：分析包装方案、寻找相应素材、生成 AI 视频）。
+- **部署演进**：
+  - 当前把本机（Windows，**以 E 盘为主，不放 D 盘**）作为本地服务器部署运行，地址 `http://127.0.0.1:8788/`；
+  - 未来会迁移到正式服务器（如 Linux + HTTPS 反向代理），由团队或用户通过网址直接访问使用。
+- **当前已上线版本**：`20261204-104022714Z-f6ea3011`（运行于 `E:\majitv\filmcraft\app`）。
+
+---
+
+## 2. 用户明确的产品与交互原则（后续开发必须遵守）
+
+1. **极简、傻瓜化，绝不向用户暴露技术概念**
+   - 界面文案里**不要**出现“服务器工程”、“工程文件与媒体素材分开存放在服务器本地”等后端/存储术语。
+   - 去掉与 MAJI TV 无关的演示或社区入口（不显示演示素材、演示项目、彩条与音调、Discord 等）。
+2. **项目页面（启动页 / 顶部“项目”按钮进入的页面）**
+   - 首页**只显示两个主按钮**：**`新建工程`** 和 **`打开工程`**（已有打开工程时下方附带一个 **`返回编辑器`** 按钮）。
+   - 点 **`打开工程`** 时，如还没有任何工程，下面列表区保持**干净空白**（不要写一大段空状态提示）；已有工程时列出工程名、时间、大小及 **`打开`** / **`删除`**（二次确认）按钮，右上角保留 **`导入本机工程…`** 用于上传外部 `.fcproj`。
+3. **新建工程必须先起名字**
+   - 无论在项目页点 **`新建工程`**，还是在编辑器点 **`文件 ▸ 新建 ▸ 项目…`**，都必须弹出简洁的起名界面并自动聚焦输入框，用户填入名称后点击 **`创建`**（或按回车）才创建并进入剪辑；名称为空时禁止静默生成“未命名”。
+4. **导入即上传，必须有明确的上传界面与实时进度反馈**
+   - 顶部 **`导入`** 模式在 MAJI TV 版里是专门的 **`上传素材`** 页面：
+     - 大号点击/拖拽上传区 + **`选择文件上传`** 按钮 + **`去剪辑`** 按钮；
+     - 选择文件后留在上传页展示实时字节级进度条、百分比、已上传大小（如 `上传中 45%（12.3 MB / 27.4 MB）`），完整展示 `上传中 → 正在导入素材箱… → 已上传并导入`（或明确报错）；
+     - 在编辑页直接拖拽文件或通过 **`文件 ▸ 导入…`** 导入时，底部状态栏同样实时汇报上传百分比。
+
+---
+
+## 3. 目录架构与三分离原则（已定案）
+
+MAJI TV 是品牌名，未来会有多个应用；采用 **品牌总目录 + 按应用分家，应用内“部署 / 工程 / 文件”三分离**（方案 A）：
+
+```text
+E:\majitv\
+  └── filmcraft\              # 本视频剪辑应用（未来其他 MAJI TV 应用与 filmcraft 平级放置）
+        ├── app\              # 程序部署目录（仅放 releases/、current.txt、Start-Majitv.py、README.md）
+        ├── projects\         # 工程目录（FILMCRAFT_PROJECTS_DIR，仅存 .fcproj 与 meta.json）
+        └── files\            # 文件目录（FILMCRAFT_FILES_DIR，存上传的视频/音频/图片与 AI 生成素材）
+```
+
+- **物理分离约束**：
+  - `app\` 可随时重新打包、升级、回滚甚至清空重装，绝不混入任何用户数据；
+  - `projects\` 仅存轻量 JSON 工程文件，便于高频备份；
+  - `files\` 存大体积音视频素材，未来可独立挂载大容量磁盘或 NAS；
+  - `Start-Majitv.py` 在未显式配置环境变量时，默认将工程目录和文件目录指向部署目录平级的 `../projects` 与 `../files`；`storage.py` 启动时强制拒绝把工程/文件目录放在部署目录内，也拒绝两者重合或相互嵌套。
+- **迁正式 Linux 服务器对应路径**：`/srv/majitv/filmcraft/{app,projects,files}`，如需自定义路径只需配置 `FILMCRAFT_PROJECTS_DIR` 和 `FILMCRAFT_FILES_DIR`。
+- **历史旧目录说明**：早期的 `E:\filmcraft-majitv` 已停用，可由用户确认后直接删除；过渡目录名 `E:\majitv-server` 与 `E:\majitv\filmcraft-majitv-custom` 已迁入最终路径 `E:\majitv\filmcraft`。
+
+---
+
+## 4. 代码结构与关键实现地图
+
+### 4.1 服务端（Python 3.10+）
+
+| 文件 | 职责 |
+| --- | --- |
+| `tools/range-ai/storage.py` | 三目录隔离校验、`Storage` 类（项目原子读写与 `.fcproj` 校验、媒体文件流式写入与安全命名） |
+| `tools/range-ai/majitv_server.py` | 静态站点托管、同源保护（`Host` / `Origin` / `Sec-Fetch-Site`）、AI 代理接口、项目与文件存储 REST API、RFC 9110 `Range` 分段流式读取 |
+| `tools/range-ai/Start-Majitv.py` | 读取 `current.txt` 启动激活版本，自动设置默认外部 `FILMCRAFT_PROJECTS_DIR` / `FILMCRAFT_FILES_DIR` |
+| `tools/range-ai/Build-Majitv.ps1` | 构建 wasm32 发布包、绑定简体中文字体与服务端脚本、生成 SHA-256 清单并写入 `releases/<id>`（兼容 Windows PowerShell 5.1 与 PowerShell 7） |
+| `tools/range-ai/test_storage.py` | 目录分离约束、项目增删改查/上传、媒体上传与 HTTP `Range`（`206` / 后缀范围 / `416`）单元测试 |
+| `tools/range-ai/MAJITV.md` | 面向运维与部署的说明文档（构建时会同步复制到部署目录 `README.md`） |
+
+**存储 REST API 约定**：
+- `GET /api/v1/storage/projects`：列出工程（按 `updated_at` 倒序）
+- `POST /api/v1/storage/projects`：创建空工程记录（JSON `{"name": "..."}`）
+- `POST /api/v1/storage/projects/upload?name=...`：校验并导入外部 `.fcproj`
+- `GET /api/v1/storage/projects/<id>`：读取 `.fcproj`（尚未写入正文时返回 `204`，附 `X-Project-Id` / `X-Project-Name` / `X-Project-Virtual-Path` 头）
+- `PUT /api/v1/storage/projects/<id>`：原子保存 `.fcproj`
+- `DELETE /api/v1/storage/projects/<id>`：删除工程目录
+- `GET /api/v1/storage/files`：列出已上传媒体文件元数据
+- `POST /api/v1/storage/files?name=...`：流式上传媒体文件（默认上限 `2048 MB`，可通过 `FILMCRAFT_MAX_UPLOAD_MB` 调整）
+- `GET` / `HEAD /api/v1/storage/files/<id>/<filename>`：支持 `Accept-Ranges: bytes` 与 `206 Partial Content` 分段流式读取
+
+**虚拟路径映射**：
+- 服务器工程：`/server-projects/<project_id>/<DisplayName>.fcproj`（`write_file` 触发时自动 `PUT` 回服务器；`/projects/` 与 `/exports/` 仍走浏览器下载，保留“保存副本…”和导出到本机的能力）
+- 服务器媒体：`/server-files/<file_id>/<safe_name>`（上传当次会话直接绑定本地 `Blob` 零延迟读取；跨设备或刷新后通过 `GET /api/v1/storage/files` 注册为 HTTP Range 按需分块读取，不复制进 OPFS）
+
+### 4.2 前端 UI（`crates/ui-egui`）
+
+| 文件 | 职责 |
+| --- | --- |
+| `crates/ui-egui/src/server_projects.rs` | 项目页三态（`Home` / `Create` / `Open`）、上传任务队列 `UploadTask` 与进度状态管理、单元测试 |
+| `crates/ui-egui/src/panels/import_mode.rs` | MAJI TV 专属 `上传素材` 界面（大号拖拽/点击上传区、实时进度条列表、`去剪辑` 按钮） |
+| `crates/ui-egui/src/hooks.rs` | `ServerStorageHooks` / `ServerStorageDone`（跨目标可用，支持桌面端单测 mock） |
+| `crates/ui-egui/src/header.rs` | MAJI TV 模式下顶部左侧 **`项目`** 按钮、右侧工作流模式标签 |
+| `crates/ui-egui/src/menus.rs` | `file.projectHub` 命令；MAJI TV 模式下 `file.newProject` 弹起名页、`file.open` 弹工程列表、`file.closeProject` 回到项目页 |
+| `crates/ui-egui/src/app.rs` / `app/frame.rs` | `server_projects::poll` 逻辑轮询、`awaiting_project()` 判定 |
+| `crates/ui-egui/src/i18n/zh-cn.tsv` | 所有新增英文 UI key 的简体中文译文 |
+
+### 4.3 Web 宿主与传输层（`apps/filmcraft-web`）
+
+| 文件 | 职责 |
+| --- | --- |
+| `apps/filmcraft-web/src/fs.rs` | 扩展虚拟文件系统支持 `Backing::Remote { url, size }`（1 MiB 分块 LRU 缓存 + HTTP `Range` 拉取）及 `register_blob_at` / `register_remote` |
+| `apps/filmcraft-web/src/server_storage.rs` | 同源 HTTP 客户端；媒体上传使用 `XmlHttpRequest` + `upload.onprogress` 实时回传字节进度；保存失败时重置 `saved_revision = 0` 不谎报已保存 |
+| `apps/filmcraft-web/src/import.rs` | 导入与重连素材接入 `upload_media_file_tracked` / `finish_upload_task`；拖入 `.fcproj` 走服务器上传并打开 |
+| `apps/filmcraft-web/src/range_ai.rs` | AI 生成的 MP4 同步上传到服务器 `files/` 并以 `/server-files/...` 路径入库 |
+| `apps/filmcraft-web/src/lib.rs` | MAJI TV 模式下安装 `server_storage` hooks、拦截 `/server-projects/` 写入到服务器、启动默认进入项目页 |
+
+---
+
+## 5. 验证、构建与部署手册
+
+### 5.1 本地代码检查
+
+```powershell
+cargo fmt --check
+cargo clippy -p filmcraft-ui-egui --all-targets -- -D warnings
+cargo clippy -p filmcraft-web --target wasm32-unknown-unknown --no-deps -- -D warnings
+cargo test -p filmcraft-ui-egui --lib
+py -3 -m unittest discover -s tools/range-ai -p 'test_*.py' -v
+```
+
+> 注：对 `filmcraft-web` 跑 `wasm32` clippy 时带 `--no-deps`，避免上游 `crates/engine/src/proxies.rs` 在 Rust 1.99 下触发无关的 `clippy::drop_non_drop` 报错。
+
+### 5.2 构建并激活发布到 `E:\majitv\filmcraft\app`
+
+建议**先提交干净的 Git commit，再执行构建**，这样 `manifest.json` 会记录准确的 `source_commit` 且 `source_has_local_changes` 为 `false`：
+
+```powershell
+.\tools\range-ai\Build-Majitv.ps1 -DeploymentRoot 'E:\majitv\filmcraft\app' -Activate
+```
+
+### 5.3 启动与重启服务（重要排坑提醒）
+
+```powershell
+cd E:\majitv\filmcraft\app
+py -3 .\Start-Majitv.py
+```
+
+- **Windows 端口占用坑**：Windows 下 Python `ThreadingHTTPServer` 默认启用 `SO_REUSEADDR`，可能出现新旧两个 `python.exe` 同时绑定 `127.0.0.1:8788`、旧进程仍拦截请求的情况。重启前务必检查并结束所有旧的 `Start-Majitv.py` Python 进程，重启后通过 `http://127.0.0.1:8788/api/health` 核对返回的 `release` 是否为最新版本。
+- **Agent 工具后台进程注意**：通过非守护命令启动的子进程在命令退出时可能被系统回收；若需在对话期间保持本地服务存活，请使用 daemon 模式启动。
+
+---
+
+## 6. Commit 脉络（`majitv` 分支）
+
+- `7fca6367` `MAJI-1`: Add FilmCraft desktop timeline AI tools
+- `c1af03c4` `MAJI-2`: Deploy the MAJI TV web editor with timeline AI
+- `b83c6792` `MAJI-3`: Use the dedicated FilmCraft MAJI TV deployment folder
+- `7fcc602b` `MAJI-4`: Localize the MAJI TV web edition in Simplified Chinese
+- `087ea804` `MAJI-5`: Expose three direct timeline actions
+- `59bef7ce` `MAJI-6`: Record one-commit-per-request branch maintenance
+- `2013022f` `MAJI-7`: Simplify project startup and move workflow modes right
+- `3f4fa9db` `MAJI-8`: Add server project hub and separated project/file storage
+- `74d00ee3` `MAJI-9`: Update MAJI TV deployment layout to majitv/filmcraft-majitv-custom
+- `9a4457da` `MAJI-10`: Use `E:\majitv\filmcraft` as the MAJI TV deployment layout
+- `f6ea3011` `MAJI-11`: Simplify project chooser, require project name, and add upload progress UI
+
+> 仓库根目录有一个用户本地测试音频文件（未跟踪），提交时务必只 `git add` 本次需求相关文件，切勿 `git add -A`。
+
+---
+
+## 7. 后续可继续迭代的方向
+
+- **已有素材复用**：在 `上传素材` 页增加已上传素材的快速挑选/二次导入到当前工程能力（无需重复上传同一视频）。
+- **工程管理细节**：支持在项目列表中直接重命名工程、自动定时保存回服务器（减少用户忘记按 `Ctrl+S` 丢改动）。
+- **公网/多用户上线准备**：接入反向代理 HTTPS（`FILMCRAFT_WEB_ORIGIN`）以及未来如需要的多用户登录/项目隔离与孤儿媒体文件清理策略。
+- **跨设备体验优化**：目前项目列表时间显示为 UTC（`YYYY-MM-DD HH:MM`），后续可转换为浏览器本地时区显示。
