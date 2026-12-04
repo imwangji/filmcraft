@@ -1,24 +1,29 @@
 use filmcraft_ui_egui::FilmcraftApp;
+use filmcraft_ui_egui::i18n::{self, Language};
 use serde_json::Value;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 pub(crate) fn install_hooks(app: &mut FilmcraftApp) {
     app.hooks.range_ai_request = Some(Box::new(|path, body, delayed, done| {
+        let language = i18n::current();
         spawn_local(async move {
             if delayed {
                 crate::fs::sleep(6000).await;
             }
-            done(request(&path, body).await.map_err(browser_error));
+            done(request(&path, body, language).await.map_err(|error| browser_error(error, language, "Could not reach the AI server.")));
         });
     }));
     app.hooks.range_ai_media = Some(Box::new(|url, done| {
-        spawn_local(async move { done(prepare_video(&url).await.map_err(browser_error)) });
+        let language = i18n::current();
+        spawn_local(async move {
+            done(prepare_video(&url, language).await.map_err(|error| browser_error(error, language, "Could not download the generated MP4.")));
+        });
     }));
 }
 
-async fn request(path: &str, body: Option<Value>) -> Result<Value, JsValue> {
-    let window = web_sys::window().ok_or("Browser window unavailable")?;
+async fn request(path: &str, body: Option<Value>, language: Language) -> Result<Value, JsValue> {
+    let window = web_sys::window().ok_or_else(|| JsValue::from_str(language.tr("Browser window unavailable")))?;
     let init = web_sys::RequestInit::new();
     init.set_mode(web_sys::RequestMode::SameOrigin);
     let url = format!("/api{path}");
@@ -32,26 +37,31 @@ async fn request(path: &str, body: Option<Value>) -> Result<Value, JsValue> {
         request.headers().set("Content-Type", "application/json")?;
     }
     let response: web_sys::Response = JsFuture::from(window.fetch_with_request(&request)).await?.dyn_into()?;
-    let text = JsFuture::from(response.text()?).await?.as_string().ok_or("Invalid AI server response")?;
-    let result: Value = serde_json::from_str(&text).map_err(|_| format!("Invalid AI server response (HTTP {}).", response.status()))?;
+    let status = response.status().to_string();
+    let invalid = || JsValue::from_str(&i18n::fmt(language.tr("Invalid AI server response (HTTP {status})."), &[("status", &status)]));
+    let text = JsFuture::from(response.text()?).await?.as_string().ok_or_else(invalid)?;
+    let result: Value = serde_json::from_str(&text).map_err(|_| invalid())?;
     if !response.ok() && result["status"] != "error" {
-        return Err(format!("The AI server rejected the request (HTTP {}).", response.status()).into());
+        return Err(i18n::fmt(language.tr("The AI server rejected the request (HTTP {status})."), &[("status", &status)]).into());
     }
     Ok(result)
 }
 
-async fn prepare_video(url: &str) -> Result<String, JsValue> {
+async fn prepare_video(url: &str, language: Language) -> Result<String, JsValue> {
     let name = url
         .strip_prefix("/api/v1/range-ai/media/")
         .filter(|id| !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)))
-        .ok_or("Invalid generated video address")?;
-    let file = crate::api::fetch_file(url, Some(format!("ai-video-{name}-clip.mp4"))).await?;
+        .ok_or_else(|| JsValue::from_str(language.tr("Invalid generated video address")))?;
+    let file = crate::api::fetch_file(url, Some(format!("ai-video-{name}-clip.mp4"))).await.map_err(|error| {
+        log::warn!("range AI media download: {error:?}");
+        JsValue::from_str(language.tr("Could not download the generated MP4."))
+    })?;
     if !(8.0..=262_144_000.0).contains(&file.size()) {
-        return Err("The generated MP4 is outside the supported download size.".into());
+        return Err(language.tr("The generated MP4 is outside the supported download size.").into());
     }
     let header = JsFuture::from(file.slice_with_f64_and_f64(0.0, 8.0)?.array_buffer()).await?;
     if js_sys::Uint8Array::new(&header).to_vec().get(4..8) != Some(b"ftyp") {
-        return Err("The generated video is not an MP4.".into());
+        return Err(language.tr("The generated video is not an MP4.").into());
     }
     let path = crate::fs::register_blob(&file.name(), file.clone().into());
     crate::import::prewarm(&path, file.size() as u64).await;
@@ -59,6 +69,9 @@ async fn prepare_video(url: &str) -> Result<String, JsValue> {
     Ok(path)
 }
 
-fn browser_error(error: JsValue) -> String {
-    error.as_string().or_else(|| error.dyn_ref::<js_sys::Error>().map(|js| js.message().into())).unwrap_or_else(|| "Could not reach the AI server.".into())
+fn browser_error(error: JsValue, language: Language, fallback: &str) -> String {
+    error.as_string().unwrap_or_else(|| {
+        log::warn!("range AI browser request: {error:?}");
+        language.tr(fallback).to_owned()
+    })
 }

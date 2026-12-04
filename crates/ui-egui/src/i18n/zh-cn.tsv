@@ -3778,3 +3778,47 @@
 	Toggle Color Grading Section	切换色彩分级分区
 	Color Grading Section	色彩分级分区
 	Read Video Scopes	读取视频示波器
+
+# 时间轴出入点 AI
+	AI for In/Out Range…	出入点 AI 助手…
+	AI for In/Out Range	出入点 AI 助手
+	Set both an In and an Out point.	请先设置入点和出点。
+	Packaging	栏目包装
+	Stock Media	素材库
+	Web	网页
+	Find Packaging	查找包装方案
+	Search Stock Media	搜索素材库
+	Search Web	搜索网页
+	Generate Video	生成视频
+	The AI request stopped.	AI 请求已中断。
+	Dialogue, search terms, or video prompt	台词、搜索关键词或视频提示词
+	Enter a shorter request before continuing.	请输入 1 至 500 字后再继续。
+	Waiting for the AI server…	正在等待 AI 服务响应…
+	No results found.	没有找到结果。
+	Open Source	打开来源
+	Open Preview	打开预览
+	The video is being generated.	正在生成视频。
+	Check Video Status	查询生成进度
+	Video placed on the timeline.	视频已放入时间轴。
+	Place on a New Video Track	放到新视频轨
+	Save the project and keep the original In and Out points to place the video.	请先保存工程，并保留原来的入点和出点。
+	Keep the original In and Out points to place the video.	请保留原来的入点和出点。
+	Invalid response from the AI server.	AI 服务返回了无效响应。
+	This FilmCraft site does not provide an AI server.	此 FilmCraft 站点尚未配置 AI 服务。
+	The AI server URL must use HTTPS or loopback HTTP.	AI 服务地址须使用 HTTPS，或在本机使用 HTTP。
+	Could not reach the AI server. Check the server address and connection.	无法连接 AI 服务，请检查服务地址和连接。
+	The AI server rejected the request.	AI 服务拒绝了请求。
+	The AI server returned an invalid video job ID.	AI 服务返回了无效的视频任务编号。
+	Could not download the generated MP4.	无法下载生成的 MP4。
+	The generated MP4 exceeds the download limit.	生成的 MP4 超过下载大小限制。
+	The active In/Out range changed.	当前入点和出点已更改。
+	The generated video could not be imported.	无法导入生成的视频。
+	Place Generated Video	放入生成的视频
+	Browser window unavailable	浏览器窗口不可用。
+	Invalid AI server response (HTTP {status}).	AI 服务返回了无效响应（HTTP {status}）。
+	The AI server rejected the request (HTTP {status}).	AI 服务拒绝了请求（HTTP {status}）。
+	Invalid generated video address	生成的视频地址无效。
+	The generated MP4 is outside the supported download size.	生成的 MP4 超出支持的下载大小。
+	The generated video is not an MP4.	生成的视频不是 MP4。
+	Could not reach the AI server.	无法连接 AI 服务。
+	Recovered unsaved changes to {name}	已恢复 {name} 的未保存更改。

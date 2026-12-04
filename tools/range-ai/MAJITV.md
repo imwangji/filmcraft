@@ -1,6 +1,6 @@
 # FilmCraft MAJI TV
 
-本地地址是 http://127.0.0.1:8788/。打开工程后用 I 和 O 设置范围，在时间标尺右键选择 **AI for In/Out Range…**。包装、Storyblocks、公网搜索和视频生成使用同一个窗口。当前版本记录在部署目录的 current.txt。
+本地地址是 http://127.0.0.1:8788/。网页版默认使用简体中文。打开工程后用 I 和 O 设置范围，在时间标尺右键选择 **出入点 AI 助手…**。包装、Storyblocks、公网搜索和视频生成使用同一个窗口。当前版本记录在部署目录的 current.txt。
 
 ## 运行与迁移
 
@@ -27,7 +27,7 @@ py -3 .\Start-Majitv.py
 
 ## 构建和回滚
 
-每次成功构建会留下一个独立的 releases/版本号 目录。版本文件夹包含静态网站 www、Python 服务及逐文件 SHA-256 清单。current.txt 指向下一次启动使用的版本。切换或回滚时，把它改成现有版本目录的名字并重启服务。
+每次成功构建会留下一个独立的 releases/版本号 目录。版本文件夹包含静态网站 www、简体中文字体和许可证、Python 服务及逐文件 SHA-256 清单。current.txt 指向下一次启动使用的版本。切换或回滚时，把它改成现有版本目录的名字并重启服务。
 
 在 FilmCraft 源码目录用 PowerShell 7 运行构建。Rust 需要 wasm32-unknown-unknown target 和 wasm-bindgen-cli 0.2.129。省略 -Activate 只归档新版本。需要切换时带 -Activate，并重启运行中的服务。
 

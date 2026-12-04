@@ -19,9 +19,10 @@ LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 
 class Failure(Exception):
-    def __init__(self, message, status=502):
+    def __init__(self, message, status=502, *, zh=None):
         super().__init__(message)
         self.status = status
+        self.zh = zh
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -32,7 +33,7 @@ class NoRedirect(HTTPRedirectHandler):
 def configured(name):
     value = os.environ.get(name, "").strip()
     if not value:
-        raise Failure(f"AI server setting {name} is missing.", 503)
+        raise Failure(f"AI server setting {name} is missing.", 503, zh=f"AI 服务尚未配置 {name}。")
     return value
 
 
@@ -51,6 +52,7 @@ def web_url(value, *, local=False):
 
 
 def request(source, url, *, payload=None, headers=None):
+    zh_source = {"Packaging library": "栏目包装库", "Ark": "火山方舟", "Brave Search": "Brave 搜索"}.get(source, source)
     headers = {"Accept": "application/json", **(headers or {})}
     data = None
     if payload is not None:
@@ -61,18 +63,20 @@ def request(source, url, *, payload=None, headers=None):
         with build_opener(NoRedirect()).open(req, timeout=20) as response:
             raw = response.read(4_194_305)
             if len(raw) > 4_194_304:
-                raise Failure(f"{source} returned too much data.")
+                raise Failure(f"{source} returned too much data.", zh=f"{zh_source}返回的数据过大。")
             result = json.loads(raw)
     except HTTPError as exc:
         if source == "Ark" and payload is not None and exc.code >= 500:
-            raise Failure("Ark did not confirm submission. Check the provider console before submitting again.") from None
-        raise Failure(f"{source} returned HTTP {exc.code}.") from None
+            raise Failure("Ark did not confirm submission. Check the provider console before submitting again.",
+                          zh="火山方舟尚未确认提交。请先到火山方舟控制台核对，再提交。") from None
+        raise Failure(f"{source} returned HTTP {exc.code}.", zh=f"{zh_source}返回 HTTP {exc.code}。") from None
     except (URLError, OSError, ValueError):
         if source == "Ark" and payload is not None:
-            raise Failure("Ark did not confirm submission. Check the provider console before submitting again.") from None
-        raise Failure(f"{source} did not return a usable response.") from None
+            raise Failure("Ark did not confirm submission. Check the provider console before submitting again.",
+                          zh="火山方舟尚未确认提交。请先到火山方舟控制台核对，再提交。") from None
+        raise Failure(f"{source} did not return a usable response.", zh=f"{zh_source}未返回可用响应。") from None
     if not isinstance(result, dict):
-        raise Failure(f"{source} returned an unsupported response.")
+        raise Failure(f"{source} returned an unsupported response.", zh=f"{zh_source}返回了不支持的响应格式。")
     return result
 
 
@@ -95,7 +99,7 @@ def packaging(query):
     base = os.environ.get("FILMCRAFT_PACKAGING_URL", "http://127.0.0.1:8765").rstrip("/")
     preview_base = os.environ.get("FILMCRAFT_PACKAGING_PREVIEW_URL", base).rstrip("/")
     if not web_url(base, local=True) or not web_url(preview_base, local=True):
-        raise Failure("Configure a valid URL for the packaging library.", 503)
+        raise Failure("Configure a valid URL for the packaging library.", 503, zh="请配置有效的栏目包装库地址。")
     result = request("Packaging library", f"{base}/v1/match", payload={"sentence": query})
     strong = set(result.get("strong_match_ids", []))
     primary = result.get("matches", [])
@@ -130,7 +134,7 @@ def stock(query, project_id, editor_id):
     public_key = configured("STORYBLOCKS_API_KEY")
     secret_key = configured("STORYBLOCKS_API_SECRET")
     if not (project_id and editor_id):
-        raise Failure("Set FILMCRAFT_AI_PROJECT_ID and FILMCRAFT_AI_EDITOR_ID to real Storyblocks identifiers.", 400)
+        raise storyblocks_identity_error()
     path = "/api/v2/videos/search"
     expires = str(int(time.time()) + 120)
     signature = hmac.new((secret_key + expires).encode(), path.encode(), hashlib.sha256).hexdigest()
@@ -141,7 +145,7 @@ def stock(query, project_id, editor_id):
     })
     result = request("Storyblocks", f"https://api.storyblocks.com{path}?{params}")
     if not isinstance(result.get("results"), list):
-        raise Failure("Storyblocks returned an unsupported search response.")
+        raise Failure("Storyblocks returned an unsupported search response.", zh="Storyblocks 返回了不支持的搜索结果格式。")
     cards = []
     for item in result["results"]:
         preview = item.get("preview_urls", {})
@@ -164,13 +168,19 @@ def ark_headers():
     return {"Authorization": f"Bearer {configured('FILMCRAFT_ARK_API_KEY')}"}
 
 
+def storyblocks_identity_error():
+    return Failure("Set FILMCRAFT_AI_PROJECT_ID and FILMCRAFT_AI_EDITOR_ID to real Storyblocks identifiers.", 400,
+                   zh="请将 FILMCRAFT_AI_PROJECT_ID 和 FILMCRAFT_AI_EDITOR_ID 设为真实的 Storyblocks 项目和操作者标识。")
+
+
 def video(query, extent):
     headers = ark_headers()
     model = configured("FILMCRAFT_ARK_MODEL")
     seconds = math.ceil(extent["end_seconds"] - extent["in_seconds"])
     maximum = int(os.environ.get("FILMCRAFT_ARK_MAX_SECONDS", "15"))
     if seconds > maximum:
-        raise Failure(f"The selected range exceeds the configured {maximum}-second video limit.", 400)
+        raise Failure(f"The selected range exceeds the configured {maximum}-second video limit.", 400,
+                      zh=f"所选范围超过视频生成的 {maximum} 秒上限。")
     aspect = extent["width"] / extent["height"]
     ratios = {"16:9": 16 / 9, "4:3": 4 / 3, "1:1": 1, "3:4": 3 / 4, "9:16": 9 / 16, "21:9": 21 / 9}
     ratio = min(ratios, key=lambda label: abs(math.log(aspect / ratios[label])))
@@ -182,7 +192,8 @@ def video(query, extent):
     task = request("Ark", ARK_TASKS, payload=payload, headers=headers)
     job_id = task.get("id", "")
     if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
-        raise Failure("Ark returned no usable job ID. Check the provider console before submitting again.")
+        raise Failure("Ark returned no usable job ID. Check the provider console before submitting again.",
+                      zh="火山方舟未返回可用的任务编号。请先到火山方舟控制台核对，再提交。")
     return {"status": "running", "job_id": job_id}
 
 
@@ -192,34 +203,36 @@ def video_status(job_id):
     if status == "succeeded":
         url = web_url(task.get("content", {}).get("video_url"))
         if not url:
-            raise Failure("Ark completed the job without a usable MP4 URL.")
+            raise Failure("Ark completed the job without a usable MP4 URL.", zh="火山方舟已完成任务，但未返回可用的 MP4 地址。")
         return {"status": "ready", "url": url}
     if status in {"queued", "running"}:
         return {"status": "running", "job_id": job_id}
     error = task.get("error")
     code = clean(error.get("code"))[:80] if isinstance(error, dict) else ""
-    raise Failure(f"Video job {job_id} ended with status {status or 'unknown'}{f' ({code})' if code else ''}.", 422)
+    zh_status = {"failed": "失败", "cancelled": "已取消", "canceled": "已取消", "expired": "已过期"}.get(status, status or "未知")
+    raise Failure(f"Video job {job_id} ended with status {status or 'unknown'}{f' ({code})' if code else ''}.", 422,
+                  zh=f"视频任务 {job_id} 已结束，状态为{zh_status}{f'（{code}）' if code else ''}。")
 
 
 def extent_from(body):
     extent = body.get("range")
     if not isinstance(extent, dict):
-        raise Failure("The In/Out range is missing.", 400)
+        raise Failure("The In/Out range is missing.", 400, zh="请先设置入点和出点。")
     start, end = (extent.get(field) for field in ("in_seconds", "end_seconds"))
     width, height = (extent.get(field) for field in ("width", "height"))
     if (type(start) not in (int, float) or type(end) not in (int, float) or not 0 <= start < end < 10_000_000
             or type(width) is not int or type(height) is not int or not 0 < width <= 32768 or not 0 < height <= 32768):
-        raise Failure("The In/Out range is invalid.", 400)
+        raise Failure("The In/Out range is invalid.", 400, zh="入点和出点范围无效。")
     return extent
 
 
 def run_action(body):
     if not isinstance(body, dict):
-        raise Failure("Expected a JSON object.", 400)
+        raise Failure("Expected a JSON object.", 400, zh="请求须为 JSON 对象。")
     query = body.get("query")
     action = body.get("action")
     if not isinstance(query, str) or not query.strip() or len(query) > 500:
-        raise Failure("Enter a request of 1 to 500 characters.", 400)
+        raise Failure("Enter a request of 1 to 500 characters.", 400, zh="请输入 1 至 500 字。")
     query = query.strip()
     extent = extent_from(body)
     match action:
@@ -230,12 +243,12 @@ def run_action(body):
         case "stock":
             ids = [body.get(name) for name in ("project_id", "editor_id")]
             if any(not isinstance(value, str) or not 1 <= len(value.strip()) <= 128 for value in ids):
-                raise Failure("Set FILMCRAFT_AI_PROJECT_ID and FILMCRAFT_AI_EDITOR_ID to real Storyblocks identifiers.", 400)
+                raise storyblocks_identity_error()
             cards = stock(query, *(value.strip() for value in ids))
         case "video":
             return video(query, extent)
         case _:
-            raise Failure("Unknown AI action.", 400)
+            raise Failure("Unknown AI action.", 400, zh="不支持这个 AI 操作。")
     return {"status": "results", "cards": cards}
 
 

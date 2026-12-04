@@ -481,6 +481,12 @@ pub fn chinese_font_available() -> bool {
     crate::cjk::available()
 }
 
+/// Register the site's Chinese font before the web app installs its theme.
+#[cfg(target_arch = "wasm32")]
+pub fn configure_web_chinese_font(bytes: Vec<u8>) {
+    crate::cjk::configure_web_chinese(bytes);
+}
+
 /// Whether the interface can show Korean: `theme::install` adds an installed system Hangul face
 /// (Malgun Gothic, Apple SD Gothic Neo, Noto Sans CJK KR…, see `cjk.rs`) when there is one; none
 /// is bundled. False on systems (and the web) without one.

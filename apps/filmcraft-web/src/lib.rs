@@ -36,6 +36,7 @@ use std::sync::Arc;
 
 use filmcraft_engine::Session;
 use filmcraft_ui_egui::FilmcraftApp;
+use filmcraft_ui_egui::i18n::{self, Language};
 use serde_json::json;
 use wasm_bindgen::prelude::*;
 
@@ -141,6 +142,12 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
     let t0 = web_time::Instant::now();
     let doc = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
     let canvas: web_sys::HtmlCanvasElement = doc.get_element_by_id(&canvas_id).ok_or("no canvas")?.dyn_into()?;
+    let interface_language = canvas.get_attribute("data-interface-language").as_deref().and_then(Language::parse);
+    if let Some(url) = canvas.get_attribute("data-chinese-font") {
+        let file = api::fetch_file(&url, Some("Noto Sans CJK SC".to_owned())).await?;
+        let bytes = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await?;
+        filmcraft_ui_egui::i18n::configure_web_chinese_font(js_sys::Uint8Array::new(&bytes).to_vec());
+    }
 
     // Host modes (`craft-web-host`): `?host=parent`, a same-origin page framing FilmCraft in an
     // `<iframe>`, opens files in it and stores what it saves (`host`); unframed there is no parent,
@@ -203,6 +210,9 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
                 }
                 webcodecs::install();
                 let mut session = Session::new(Arc::new(fs::WebServices));
+                if let Some(language) = interface_language {
+                    session.prefs.general.interface_language = language.code().to_owned();
+                }
                 let mut toast = None;
                 if let Some((name, bytes)) = recovered {
                     let path = format!("/recovered/{name}");
@@ -211,7 +221,7 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
                         Ok(_) => {
                             // the recovered changes are unsaved
                             session.saved_revision = 0;
-                            toast = Some(format!("Recovered unsaved changes to {name}"));
+                            toast = Some(i18n::fmt(interface_language.unwrap_or_default().tr("Recovered unsaved changes to {name}"), &[("name", &name)]));
                         }
                         Err(e) => log::warn!("recovery failed: {e}"),
                     }

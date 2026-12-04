@@ -5,7 +5,9 @@ use std::sync::{Arc, OnceLock};
 
 use egui::{FontData, FontDefinitions, FontFamily};
 
+#[cfg(not(target_arch = "wasm32"))]
 const SAMPLE: &str = "中文轨道配乐音效简体汉语繁體漢語车";
+#[cfg(not(target_arch = "wasm32"))]
 const PREFERRED: &[&str] = &[
     "Microsoft YaHei UI",
     "Microsoft YaHei",
@@ -34,8 +36,21 @@ const THAI_SAMPLE: &str = "ภาพถ่ายภาษาไทย";
 const THAI_PREFERRED: &[&str] = &["Noto Sans Thai", "Thonburi", "Leelawadee UI", "Leelawadee", "Tahoma", "Sarabun", "Noto Sans Thai UI"];
 
 fn system_font() -> Option<Arc<FontData>> {
-    static FONT: OnceLock<Option<Arc<FontData>>> = OnceLock::new();
-    FONT.get_or_init(|| find_system_font(SAMPLE, PREFERRED)).clone()
+    #[cfg(target_arch = "wasm32")]
+    return WEB_CHINESE.get().cloned();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static FONT: OnceLock<Option<Arc<FontData>>> = OnceLock::new();
+        FONT.get_or_init(|| find_system_font(SAMPLE, PREFERRED)).clone()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+static WEB_CHINESE: OnceLock<Arc<FontData>> = OnceLock::new();
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn configure_web_chinese(bytes: Vec<u8>) {
+    let _ = WEB_CHINESE.set(Arc::new(FontData::from_owned(bytes)));
 }
 
 /// The font-data name of the installed Hangul face [`install`] appends to every family.

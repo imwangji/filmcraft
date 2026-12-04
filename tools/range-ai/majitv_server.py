@@ -49,11 +49,11 @@ class Handler(SimpleHTTPRequestHandler):
 
     def guard(self):
         if self.headers.get("Host", "").lower() not in self.server.allowed_hosts:
-            raise gateway.Failure("Unexpected host.", 421)
+            raise gateway.Failure("请求的主机地址与部署配置不符。", 421)
         if self.path.startswith("/api/"):
             origin = self.headers.get("Origin")
             if (origin and origin not in self.server.allowed_origins) or self.headers.get("Sec-Fetch-Site") == "cross-site":
-                raise gateway.Failure("Use the AI tools from the FilmCraft site.", 403)
+                raise gateway.Failure("请在 FilmCraft 网页内使用 AI 工具。", 403)
 
     def api(self):
         path = urlsplit(self.path).path
@@ -61,14 +61,14 @@ class Handler(SimpleHTTPRequestHandler):
             return self.json({"status": "ok", "service": "filmcraft-majitv", "release": self.server.release})
         if path == API and self.command == "POST":
             if self.headers.get_content_type() != "application/json":
-                raise gateway.Failure("Expected application/json.", 415)
+                raise gateway.Failure("请求类型须为 application/json。", 415)
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 if not 0 < length <= 12_000:
                     raise ValueError
                 body = json.loads(self.rfile.read(length))
             except (OSError, ValueError):
-                raise gateway.Failure("Invalid JSON request body.", 400) from None
+                raise gateway.Failure("请求内容不是有效的 JSON。", 400) from None
             if isinstance(body, dict) and body.get("action") == "stock":
                 body["project_id"] = os.environ.get("FILMCRAFT_AI_PROJECT_ID")
                 body["editor_id"] = os.environ.get("FILMCRAFT_AI_EDITOR_ID")
@@ -93,37 +93,37 @@ class Handler(SimpleHTTPRequestHandler):
             if path.startswith(asset_prefix) and gateway.JOB_ID.fullmatch(job_id := path.removeprefix(asset_prefix)):
                 result = gateway.video_status(job_id)
                 if result["status"] != "ready":
-                    raise gateway.Failure("The video is still being generated.", 409)
+                    raise gateway.Failure("视频还在生成中。", 409)
                 return self.stream_video(result["url"], allow_range=False)
             if path.startswith(preview_prefix) and REFERENCE.fullmatch(reference := path.removeprefix(preview_prefix)):
                 base = os.environ.get("FILMCRAFT_PACKAGING_URL", "http://127.0.0.1:8765").rstrip("/")
                 if not gateway.web_url(base, local=True):
-                    raise gateway.Failure("Configure a valid packaging library URL.", 503)
+                    raise gateway.Failure("请配置有效的栏目包装库地址。", 503)
                 return self.stream_video(base + reference, allow_range=True)
-        raise gateway.Failure("Unknown FilmCraft AI route.", 404)
+        raise gateway.Failure("找不到这个 FilmCraft AI 接口。", 404)
 
     def stream_video(self, url, *, allow_range):
         headers = {}
         if allow_range and (byte_range := self.headers.get("Range")):
             if not RANGE.fullmatch(byte_range):
-                raise gateway.Failure("Unsupported byte range.", 416)
+                raise gateway.Failure("不支持请求的字节范围。", 416)
             headers["Range"] = byte_range
         request = Request(url, method=self.command, headers=headers)
         try:
             upstream = build_opener(gateway.NoRedirect()).open(request, timeout=30)
         except HTTPError as exc:
-            raise gateway.Failure(f"The media server returned HTTP {exc.code}.", 502) from None
+            raise gateway.Failure(f"素材服务返回 HTTP {exc.code}。", 502) from None
         except (URLError, OSError):
-            raise gateway.Failure("The media server could not be reached.", 502) from None
+            raise gateway.Failure("无法连接素材服务。", 502) from None
         with upstream:
             try:
                 length = int(upstream.headers.get("Content-Length", "0"))
             except ValueError:
                 length = 0
             if not 0 < length <= LIMIT:
-                raise gateway.Failure("The media file is outside the supported size.", 502)
+                raise gateway.Failure("素材文件超出支持的大小。", 502)
             if upstream.headers.get_content_type() not in {"video/mp4", "application/octet-stream"}:
-                raise gateway.Failure("The media server did not return an MP4.", 502)
+                raise gateway.Failure("素材服务未返回 MP4。", 502)
             self.send_response(upstream.status)
             self.send_header("Content-Type", "video/mp4")
             self.send_header("Content-Length", str(length))
@@ -147,15 +147,15 @@ class Handler(SimpleHTTPRequestHandler):
             if self.path.startswith("/api/"):
                 return self.api()
             if self.command == "POST":
-                raise gateway.Failure("Unknown FilmCraft route.", 404)
+                raise gateway.Failure("找不到这个 FilmCraft 页面。", 404)
             return super().do_HEAD() if self.command == "HEAD" else super().do_GET()
         except gateway.Failure as exc:
-            payload = {"status": "error", "message": str(exc)}
+            payload = {"status": "error", "message": exc.zh or str(exc)}
             if exc.status >= 500 and self.path.startswith(f"{API}/jobs/"):
                 payload["retryable"] = True
             self.json(payload, exc.status)
         except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
-            self.json({"status": "error", "message": "The provider returned an unsupported response or has invalid settings."}, 502)
+            self.json({"status": "error", "message": "供应商返回了不支持的响应，或服务配置有误。"}, 502)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
 
@@ -181,7 +181,7 @@ def main():
     if not (www / "index.html").is_file():
         parser.error(f"missing static site at {www}")
     service = partial(Handler, directory=str(www))
-    Handler.extensions_map = {**Handler.extensions_map, ".wasm": "application/wasm", ".js": "text/javascript"}
+    Handler.extensions_map = {**Handler.extensions_map, ".wasm": "application/wasm", ".js": "text/javascript", ".otf": "font/otf"}
     with ThreadingHTTPServer(("127.0.0.1", args.port), service) as server:
         server.allowed_origins = origins
         server.allowed_hosts = {urlsplit(value).netloc.lower() for value in origins}
