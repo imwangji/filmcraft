@@ -77,3 +77,9 @@ FilmCraft is a Rust video editor (workspace edition 2024). Run it with `cargo ru
 - **Credits:** `docs/contributors.md`; `contributors/people.toml` holds names people chose.
 - **Notes and work lists:** `plan/` is an optional gitignored notebook. Public lists: `ROADMAP.md`, `docs/gaps.md`, `docs/agents.md`. Commit subjects start with a task id (`M2.4: CABAC residual decoding`).
 - **Docs:** `CONTRIBUTING.md`, `docs/contributing.md`, `docs/architecture.md`, `docs/testing.md`, `docs/agents.md`, `docs/control-protocol.md`.
+
+## MAJI TV fork maintenance
+
+- Maintain the MAJI TV edition on the `majitv` branch of `imwangji/filmcraft`.
+- Make one Git commit per user-requested change. Include the source, tests, and documentation required by that request in its commit. Stage only files related to the request.
+- Push verified commits to `origin/majitv` and report the commit hash or link. Treat changes to the default branch as a separate request.
