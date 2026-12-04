@@ -1027,14 +1027,27 @@ impl FrameServer {
 
     /// Without worker threads (wasm32): run queued jobs on the calling (UI) thread, highest
     /// priority first, until `budget` has passed (at least one job). Jobs whose media is still
-    /// loading go back to the queue. Returns the number of jobs finished. A no-op with workers.
+    /// loading go back to the queue. Once a foreground (`prio == 0`) job is waiting on async
+    /// browser decoding/fetching, background (`prio >= 10`) jobs yield for this frame so
+    /// thumbnails cannot consume the single UI thread while scrubbing. A no-op with workers.
     pub fn pump(&self, budget: Duration) -> usize {
+        self.pump_filtered(budget, false)
+    }
+
+    /// Without worker threads (wasm32): kick only foreground (`prio == 0`) jobs queued during
+    /// this UI pass so WebCodecs/fetch begins immediately instead of waiting for the next rAF.
+    pub fn pump_foreground(&self, budget: Duration) -> usize {
+        self.pump_filtered(budget, true)
+    }
+
+    fn pump_filtered(&self, budget: Duration, foreground_only: bool) -> usize {
         if cfg!(not(target_arch = "wasm32")) {
             return 0;
         }
         let t0 = Instant::now();
         let mut done = 0;
         let mut retry = Vec::new();
+        let mut pending_foreground = false;
         loop {
             let job = {
                 let mut q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1042,6 +1055,14 @@ impl FrameServer {
                     break;
                 }
                 let best = q.iter().enumerate().min_by_key(|(i, j)| (j.prio, *i)).map(|(i, _)| i).unwrap_or(0);
+                if let Some(peek) = q.get(best) {
+                    if foreground_only && peek.prio > 0 {
+                        break;
+                    }
+                    if pending_foreground && peek.prio >= 10 {
+                        break;
+                    }
+                }
                 match q.remove(best) {
                     Some(job) => job,
                     None => break,
@@ -1050,6 +1071,9 @@ impl FrameServer {
             if run_job(&self.shared, &job, &self.pool, &self.services, &self.previews) {
                 done += 1;
             } else {
+                if job.prio == 0 {
+                    pending_foreground = true;
+                }
                 retry.push(job);
             }
             if t0.elapsed() >= budget {

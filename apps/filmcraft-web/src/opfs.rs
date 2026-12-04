@@ -108,10 +108,15 @@ pub fn write_then(rel: String, data: Vec<u8>, done: Option<Done>) {
 
 /// Read a file (None when missing).
 pub async fn read(rel: &str) -> Option<Vec<u8>> {
-    let fh = file_handle(rel, false).await.ok()?;
-    let file: web_sys::File = JsFuture::from(fh.get_file()).await.ok()?.dyn_into().ok()?;
+    let file = open_file(rel).await?;
     let buf = JsFuture::from(file.array_buffer()).await.ok()?;
     Some(js_sys::Uint8Array::new(&buf).to_vec())
+}
+
+/// Open an OPFS file as a browser `File` (`Blob`) without loading its bytes into WASM memory.
+pub async fn open_file(rel: &str) -> Option<web_sys::File> {
+    let fh = file_handle(rel, false).await.ok()?;
+    JsFuture::from(fh.get_file()).await.ok()?.dyn_into().ok()
 }
 
 /// Remove a file (ignored when missing).

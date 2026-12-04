@@ -121,6 +121,29 @@ pub fn register_blob_at(path: &str, blob: web_sys::Blob) {
     });
 }
 
+/// Upgrade an already-registered remote path to a local `Blob` (such as an OPFS cached proxy)
+/// **in place**: when `size` matches, keep the existing internal `id` and all cached RAM chunks
+/// so already-open readers (`WcSource` / `Mp4Source`) transparently switch to local disk reads
+/// with zero interruption. Falls back to [`register_blob_at`] when not yet registered.
+pub fn upgrade_to_local_blob(path: &str, blob: web_sys::Blob) {
+    let size = blob.size() as u64;
+    let upgraded = FS.with(|fs| {
+        let mut fs = fs.borrow_mut();
+        if let Some(Entry::Blob { id, size: existing_size }) = fs.entries.get(path)
+            && *existing_size == size
+        {
+            let id = *id;
+            fs.sources.insert(id, Backing::Blob(blob.clone()));
+            fs.failed.retain(|(entry_id, _), _| *entry_id != id);
+            return true;
+        }
+        false
+    });
+    if !upgraded {
+        register_blob_at(path, blob);
+    }
+}
+
 /// Register a same-origin HTTP Range-backed file at an exact virtual path.
 /// If a local `Blob` of the same size is already registered at `path`, keep the faster local `Blob`.
 pub fn register_remote(path: &str, url: String, size: u64) {

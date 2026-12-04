@@ -29,9 +29,11 @@ pub mod import;
 mod lookahead;
 pub mod lookahead_policy;
 pub mod opfs;
+pub mod proxy_cache;
 mod range_ai;
 pub mod recovery;
 pub mod recovery_policy;
+pub mod scrub_policy;
 mod server_storage;
 pub mod webcodecs;
 

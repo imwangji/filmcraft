@@ -157,6 +157,11 @@ py -3 .\Start-Majitv.py
 - `74d00ee3` `MAJI-9`: Update MAJI TV deployment layout to majitv/filmcraft-majitv-custom
 - `9a4457da` `MAJI-10`: Use `E:\majitv\filmcraft` as the MAJI TV deployment layout
 - `f6ea3011` `MAJI-11`: Simplify project chooser, require project name, and add upload progress UI
+- `1216597a` `MAJI-12`: Document MAJI TV web context, UX rules, and agent handoff
+- `690ad966` `MAJI-13`: Fix large browser uploads and report file size limits
+- `ad89ec2c` `MAJI-14`: Add 720p server proxies and Original playback caching UI (Issue #1, `docs/majitv-proxy-design.md`)
+- `4c8fd2d1` `MAJI-15`: Add WebCodecs decoder LRU pool and playhead lookahead pre-warming (Issue #2, `docs/majitv-fragmented-clips-design.md`)
+- `MAJI-16`: Optimize WebCodecs real-time scrubbing, WASM foreground frame pumping, OPFS local 720p proxy cache, and 0.5s proxy GOP (Issue #3, `docs/majitv-scrub-and-local-cache-design.md`)
 
 > 仓库根目录有一个用户本地测试音频文件（未跟踪），提交时务必只 `git add` 本次需求相关文件，切勿 `git add -A`。
 

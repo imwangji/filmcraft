@@ -429,11 +429,17 @@ impl FilmcraftApp {
         if !self.synthetic.is_empty() || self.synthetic_pending_step.is_some() {
             ctx.request_repaint();
         }
-        // Only the web renders queued frames in the UI pass (`pump`): poll for them there. Native
-        // workers wake the UI when a frame is done, so a backlog (thumbnails after launch, slow
-        // effects) doesn't run empty passes at 60 Hz beside them (#1142, #1606).
-        if cfg!(target_arch = "wasm32") && self.frames.queue_len() > 0 {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        // Only the web renders queued frames in the UI pass (`pump`): kick any newly requested
+        // foreground (`prio == 0`) scrub/monitor frame immediately so WebCodecs starts decoding
+        // on this frame instead of idling for an entire 16 ms refresh, then keep polling while
+        // queued work remains (#1142, #1606).
+        if cfg!(target_arch = "wasm32") {
+            if !ctx.will_discard() && self.frames.pump_foreground(std::time::Duration::from_millis(4)) > 0 {
+                ctx.request_repaint();
+            }
+            if self.frames.queue_len() > 0 {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
         }
         if !ctx.will_discard() {
             self.drain_ui_requests(&ctx);

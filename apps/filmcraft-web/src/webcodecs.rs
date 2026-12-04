@@ -47,14 +47,10 @@ struct Transfers {
     reasons: BTreeMap<&'static str, u64>,
 }
 
-/// Samples fed past the wanted one (decoders hold pictures for reordering).
-const LOOKAHEAD: usize = 8;
 /// Decoded frames kept per source.
 const CACHE_FRAMES: usize = 40;
 /// Chunks allowed in the decoder's queue before feeding pauses.
 const MAX_QUEUE: u32 = 24;
-/// A session that delivered nothing for this long may be restarted by another request.
-const STALE_MS: f64 = 2000.0;
 /// Largest compressed sample handed to the decoder. An 8K intra frame at a high bit rate is a few
 /// megabytes; a larger `stsz` entry is damage, not a picture, and must not drive the allocation.
 const MAX_SAMPLE_BYTES: u64 = 64 << 20;
@@ -81,6 +77,8 @@ thread_local! {
     static NEXT_ID: Cell<u32> = const { Cell::new(1) };
     static CANVAS: RefCell<Option<(web_sys::OffscreenCanvas, web_sys::OffscreenCanvasRenderingContext2d)>> = const { RefCell::new(None) };
     static DECODED: Cell<u64> = const { Cell::new(0) };
+    static SKIPPED_INTERMEDIATE: Cell<u64> = const { Cell::new(0) };
+    static PREEMPTED_SEEKS: Cell<u64> = const { Cell::new(0) };
     static FALLBACKS: Cell<u64> = const { Cell::new(0) };
     static SOURCES: Cell<u64> = const { Cell::new(0) };
     static TRANSFERS: RefCell<Transfers> = RefCell::new(Transfers::default());
@@ -210,6 +208,8 @@ pub fn stats() -> serde_json::Value {
     json!({
         "sources": SOURCES.with(Cell::get),
         "framesDecoded": DECODED.with(Cell::get),
+        "skippedIntermediateFrames": SKIPPED_INTERMEDIATE.with(Cell::get),
+        "preemptedSeeks": PREEMPTED_SEEKS.with(Cell::get),
         "fallbacks": FALLBACKS.with(Cell::get),
         "activeDecoders": sessions.len(),
         "maxActiveDecoders": crate::decoder_pool::MAX_ACTIVE_DECODERS,
@@ -264,6 +264,7 @@ pub fn reader_opener(name: &str, head: &[u8], reader: &SharedReader) -> Option<R
     log::info!("{name}: video decoded with WebCodecs ({codec})");
     let color = info.video.as_ref().map(|v| v.color).unwrap_or_default();
     let par = info.video.as_ref().map(|v| v.par).unwrap_or((1, 1));
+    let has_reordering = crate::scrub_policy::has_bframe_reordering(file.tracks[track].samples.iter().map(|s| s.pts));
     Some(Ok(Arc::new(WcSource {
         inner,
         info,
@@ -271,6 +272,7 @@ pub fn reader_opener(name: &str, head: &[u8], reader: &SharedReader) -> Option<R
         file,
         track,
         id,
+        has_reordering,
         config: Config { codec, description, width: w, height: h, rotation, color, par },
         state: Arc::new(Mutex::new(Cache::default())),
     })))
@@ -306,6 +308,19 @@ struct Session {
     errored: Rc<Cell<bool>>,
     /// The frame (pts) this session was started for, and when it last delivered anything.
     target: i64,
+    /// Whether the active target belongs to a background (thumbnail) request.
+    target_is_bg: bool,
+    /// Monotonic timestamp (ms) when the current target decode started.
+    started_at: f64,
+    /// Monotonic timestamp (ms) of the latest foreground (monitor) request on this source.
+    last_fg_req_ms: f64,
+    /// Monotonic timestamp (ms) of the latest foreground seek (non-covering jump).
+    last_fg_seek_ms: f64,
+    /// Sample index of the latest foreground request (for rapid-scrub jump detection).
+    last_fg_sample: usize,
+    /// Inclusive presentation timestamp window of frames that should be copied (`copyTo`).
+    min_keep_pts: Rc<Cell<i64>>,
+    max_keep_pts: Rc<Cell<i64>>,
     last_output: Rc<Cell<f64>>,
     /// Highest presentation time output since the session (re)started.
     out_max: Rc<Cell<i64>>,
@@ -350,11 +365,30 @@ impl Session {
         let copying = Rc::new(Cell::new(0u32));
         let generation = Rc::new(Cell::new(0u64));
         let alive = Rc::new(Cell::new(true));
+        let min_keep_pts = Rc::new(Cell::new(i64::MIN));
+        let max_keep_pts = Rc::new(Cell::new(i64::MAX));
         let (o, lo, om) = (out.clone(), last_output.clone(), out_max.clone());
-        let (copies, epoch, active, config, errors) = (copying.clone(), generation.clone(), alive.clone(), cfg.clone(), errored.clone());
+        let (copies, epoch, active, config, errors, min_keep, max_keep) =
+            (copying.clone(), generation.clone(), alive.clone(), cfg.clone(), errored.clone(), min_keep_pts.clone(), max_keep_pts.clone());
         let on_output = Closure::<dyn FnMut(JsValue)>::new(move |frame: JsValue| {
             let ts = get(&frame, "timestamp").as_f64().unwrap_or(0.0) as i64;
             let expected = epoch.get();
+            // Skip GPU->CPU readback for intermediate GOP frames before the scrub target (or
+            // trailing lookahead frames during rapid scrub). Closing synchronously avoids ~1.4 MiB
+            // per-frame copyTo stalls while letting the hardware decoder sprint straight to `target`.
+            if !active.get() || !crate::scrub_policy::should_copy_output(ts, min_keep.get(), max_keep.get()) {
+                let _ = call(&frame, "close", &[]);
+                om.set(om.get().max(ts));
+                lo.set(now_ms());
+                if active.get() {
+                    SKIPPED_INTERMEDIATE.with(|c| c.set(c.get().saturating_add(1)));
+                }
+                TRANSFERS.with(|s| {
+                    let mut s = s.borrow_mut();
+                    s.closed = s.closed.saturating_add(1);
+                });
+                return;
+            }
             let (o, lo, om, copies, epoch, active, config, errors) =
                 (o.clone(), lo.clone(), om.clone(), copies.clone(), epoch.clone(), active.clone(), config.clone(), errors.clone());
             copies.set(copies.get().saturating_add(1));
@@ -423,6 +457,13 @@ impl Session {
             flushing: Rc::new(Cell::new(false)),
             errored,
             target: i64::MIN,
+            target_is_bg: false,
+            started_at: 0.0,
+            last_fg_req_ms: f64::NEG_INFINITY,
+            last_fg_seek_ms: f64::NEG_INFINITY,
+            last_fg_sample: 0,
+            min_keep_pts,
+            max_keep_pts,
             last_output,
             out_max,
             out,
@@ -437,7 +478,7 @@ impl Session {
     }
 
     fn is_busy(&self) -> bool {
-        let fresh = now_ms() - self.last_output.get() < STALE_MS;
+        let fresh = now_ms() - self.last_output.get() < crate::scrub_policy::STALE_MS;
         fresh
             && (self.flushing.get()
                 || self.copying.get() > 0
@@ -479,6 +520,7 @@ pub struct WcSource {
     file: Mp4File,
     track: usize,
     id: u32,
+    has_reordering: bool,
     config: Config,
     state: Arc<Mutex<Cache>>,
 }
@@ -541,17 +583,38 @@ impl WcSource {
             if s.flushing.get() {
                 return Drive::Waiting;
             }
+            let req_bg = filmcraft_media::cancel::background();
+            let now = now_ms();
+            if !req_bg {
+                s.last_fg_req_ms = now;
+            }
             let key = t.sync_sample_before(i);
             // The session reaches the frame by feeding on: it has not output it yet (a frame it
             // already output but the cache dropped needs a restart).
             let covers = !s.needs_key && s.start <= i && key <= s.next && (i >= s.next || want > s.out_max.get());
+            let mut restarted = false;
             if !covers {
-                // Don't interrupt a session that is still working towards its own frame, unless it
-                // has gone quiet for STALE_MS (a copyTo that never settles must not wedge it).
-                let fresh = now_ms() - s.last_output.get() < STALE_MS;
-                let busy = fresh && (s.copying.get() > 0 || (!s.needs_key && s.target != i64::MIN && s.out_max.get() < s.target));
-                if busy {
+                let decision = crate::scrub_policy::decide_non_covering_seek(crate::scrub_policy::PreemptInput {
+                    req_background: req_bg,
+                    session_background: s.target_is_bg,
+                    session_needs_key: s.needs_key,
+                    session_has_target: s.target != i64::MIN,
+                    session_reached_target: s.target != i64::MIN && s.out_max.get() >= s.target,
+                    session_copying: s.copying.get(),
+                    ms_since_started: now - s.started_at,
+                    ms_since_output: now - s.last_output.get(),
+                    ms_since_last_fg_req: now - s.last_fg_req_ms,
+                });
+                if decision == crate::scrub_policy::PreemptDecision::KeepWaiting {
                     return Drive::Waiting;
+                }
+                if !s.needs_key && s.target != i64::MIN && s.out_max.get() < s.target {
+                    PREEMPTED_SEEKS.with(|c| c.set(c.get().saturating_add(1)));
+                }
+                let rapid_scrub = !req_bg && crate::scrub_policy::is_rapid_scrub(now - s.last_fg_seek_ms, i.abs_diff(s.last_fg_sample));
+                if !req_bg {
+                    s.last_fg_seek_ms = now;
+                    s.last_fg_sample = i;
                 }
                 if !s.needs_key || s.next > 0 {
                     s.generation.set(s.generation.get().wrapping_add(1));
@@ -560,17 +623,50 @@ impl WcSource {
                         return Drive::Failed;
                     }
                 }
+                let (min_k, max_k) = crate::scrub_policy::keep_window(want, rapid_scrub);
+                s.min_keep_pts.set(min_k);
+                s.max_keep_pts.set(max_k);
                 s.out.borrow_mut().clear();
                 s.start = key;
                 s.next = key;
                 s.needs_key = false;
                 s.target = want;
+                s.target_is_bg = req_bg;
+                s.started_at = now;
                 s.out_max.set(i64::MIN);
-                s.last_output.set(now_ms());
-            } else if s.target == i64::MIN {
-                s.target = want;
+                s.last_output.set(now);
+                restarted = true;
+            } else {
+                if req_bg && !s.target_is_bg && (now - s.last_fg_req_ms) < crate::scrub_policy::FG_COOLDOWN_MS {
+                    return Drive::Waiting;
+                }
+                if !req_bg {
+                    s.target_is_bg = false;
+                    let jumped_ahead = i > s.next.saturating_add(3);
+                    if jumped_ahead {
+                        let rapid_scrub = crate::scrub_policy::is_rapid_scrub(now - s.last_fg_seek_ms, i.abs_diff(s.last_fg_sample));
+                        s.last_fg_seek_ms = now;
+                        let (min_k, max_k) = crate::scrub_policy::keep_window(want, rapid_scrub);
+                        s.min_keep_pts.set(min_k);
+                        s.max_keep_pts.set(max_k);
+                        s.target = want;
+                        s.started_at = now;
+                    } else {
+                        s.min_keep_pts.set(s.min_keep_pts.get().min(want));
+                        s.max_keep_pts.set(i64::MAX);
+                        if s.target == i64::MIN || want > s.target {
+                            s.target = want;
+                            s.started_at = now;
+                        }
+                    }
+                    s.last_fg_sample = i;
+                } else if s.target == i64::MIN {
+                    s.target = want;
+                    s.started_at = now;
+                }
             }
-            let upto = (i + LOOKAHEAD).min(n - 1);
+            let sequential = !restarted && i <= s.next.saturating_add(3);
+            let upto = crate::scrub_policy::seek_feed_limit(i, n, self.has_reordering, sequential);
             while s.next <= upto && s.queue().saturating_add(s.copying.get()) < MAX_QUEUE {
                 let smp = &t.samples[s.next];
                 // the sample table is the file's claim: check it against the bytes that exist first

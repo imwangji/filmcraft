@@ -146,6 +146,7 @@ pub fn install() -> Result<(), JsValue> {
         Closure::<dyn Fn() -> JsValue>::new(|| {
             let mut v = crate::info();
             v["webcodecsStats"] = crate::webcodecs::stats();
+            v["proxyCache"] = crate::proxy_cache::stats();
             v["fetchesInFlight"] = json!(crate::fs::inflight());
             to_js(&v)
         })

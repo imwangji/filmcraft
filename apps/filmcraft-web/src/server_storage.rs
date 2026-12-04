@@ -156,6 +156,7 @@ async fn sync_server_files_inner(language: Language) -> Result<usize, JsValue> {
                 (proxy.get("path").and_then(Value::as_str), proxy.get("url").and_then(Value::as_str), proxy.get("bytes").and_then(Value::as_u64))
         {
             fs::register_remote(p_path, p_url.to_owned(), p_bytes);
+            crate::proxy_cache::ensure_cached(p_path.to_owned(), p_url.to_owned(), p_bytes);
         }
         count += 1;
     }
@@ -392,6 +393,7 @@ pub fn spawn_proxy_watcher(upload_id: Option<u64>, file_id: String, item_id: u64
                         (proxy.get("path").and_then(Value::as_str), proxy.get("url").and_then(Value::as_str), proxy.get("bytes").and_then(Value::as_u64))
                     {
                         fs::register_remote(p_path, p_url.to_owned(), p_bytes);
+                        crate::proxy_cache::ensure_cached(p_path.to_owned(), p_url.to_owned(), p_bytes);
                         crate::import::prewarm(p_path, p_bytes).await;
                         if let Err(err) = attach_proxy_to_item(item_id, p_path).await {
                             log::warn!("attach 720p proxy {p_path} to item {item_id}: {err}");

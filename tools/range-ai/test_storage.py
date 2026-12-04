@@ -298,6 +298,21 @@ class ServerApiTests(unittest.TestCase):
         self.assertEqual(chunk[4:8], b"ftyp")
         self.assertTrue(headers["Content-Range"].startswith("bytes 0-15/"))
 
+    def test_proxy_ffmpeg_args_use_tight_scrub_gop_and_zero_bframes(self):
+        import proxies
+
+        for fps, expected_gop in ((24.0, "12"), (30.0, "15"), (60.0, "15")):
+            for use_nvenc in (False, True):
+                args = proxies.build_ffmpeg_args(
+                    "ffmpeg",
+                    Path("in.mp4"),
+                    Path("out.mp4"),
+                    {"fps": fps, "has_audio": True},
+                    use_nvenc=use_nvenc,
+                )
+                self.assertEqual(args[args.index("-g") + 1], expected_gop)
+                self.assertEqual(args[args.index("-bf") + 1], "0")
+
 
 if __name__ == "__main__":
     unittest.main()

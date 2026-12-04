@@ -168,7 +168,9 @@ def build_ffmpeg_args(
 ) -> list[str]:
     """Build FFmpeg arguments for a crisp, fast-seeking 720p H.264 editing proxy."""
     fps = float(probe.get("fps") or 30.0)
-    gop = max(12, min(60, int(round(fps))))
+    # 0.5s keyframe interval (clamped 12..15 frames) paired with `-bf 0` cuts worst-case
+    # random scrubbing decode depth in half while keeping 720p proxy files compact.
+    gop = max(12, min(15, int(round(fps * 0.5))))
     # Keep aspect ratio, cap the shorter side at 720px, never upscale, ensure even dimensions.
     scale_filter = "scale='if(gte(iw,ih),-2,min(720,iw))':'if(gte(iw,ih),min(720,ih),-2)'"
 
