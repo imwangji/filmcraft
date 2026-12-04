@@ -22,7 +22,6 @@ macro_rules! uic {
 }
 
 pub const UI_COMMANDS: &[UiCommand] = &[
-    #[cfg(not(target_arch = "wasm32"))]
     uic!("timeline.rangeAi", "AI for In/Out Range…", ["Markers"], None),
     uic!("window.dockAction", "Docking Action", [], None),
     uic!("window.dockPanel", "Dock Panel", [], None),
@@ -248,7 +247,6 @@ fn export_preview_command<'a>(app: &FilmcraftApp, id: &'a str, params: &Value) -
 
 /// Execute a UI or engine command by id.
 pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut params: Value) -> Result<Value, String> {
-    #[cfg(not(target_arch = "wasm32"))]
     if id == "timeline.rangeAi" {
         return crate::range_ai::open(app).map(|()| Value::Null);
     }
@@ -1198,9 +1196,6 @@ pub fn menu_items_for(session: &filmcraft_engine::Session) -> Vec<MenuItem> {
         if c.menu.is_empty() {
             continue;
         }
-        #[cfg(target_arch = "wasm32")]
-        let enabled = true;
-        #[cfg(not(target_arch = "wasm32"))]
         let enabled = c.id != "timeline.rangeAi" || crate::range_ai::enabled(session);
         out.push(MenuItem {
             id: c.id.into(),

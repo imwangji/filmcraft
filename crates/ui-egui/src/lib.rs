@@ -209,7 +209,6 @@ struct NativeTimelineDrop {
     viewport: egui::ViewportId,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 mod range_ai;
 
 pub struct FilmcraftApp {
@@ -233,7 +232,6 @@ pub struct FilmcraftApp {
     pub scrub: scrub::ScrubAudio,
     pub hooks: HostHooks,
     pub dialog: Option<Dialog>,
-    #[cfg(not(target_arch = "wasm32"))]
     range_ai: Option<range_ai::Draft>,
     pub(crate) updates_rt: updates_ui::Runtime,
     pub file_dialogs: panels::file_dialogs::FileDialogState,

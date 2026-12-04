@@ -98,7 +98,20 @@ pub struct HostHooks {
     pub clipboard_media: Option<Box<dyn FnMut() -> Option<ClipboardMedia>>>,
     /// Plain text for native menu Paste; web/keyboard hosts can supply Event::Paste directly.
     pub clipboard_text: Option<Box<dyn FnMut() -> Option<String>>>,
+    /// Browser transport for the same-origin range AI gateway.
+    #[cfg(target_arch = "wasm32")]
+    pub range_ai_request: Option<RangeAiRequest>,
+    /// Prepare a generated video in the web host's virtual filesystem, then return its path.
+    #[cfg(target_arch = "wasm32")]
+    pub range_ai_media: Option<RangeAiMedia>,
 }
+
+#[cfg(target_arch = "wasm32")]
+type RangeAiDone<T> = Box<dyn FnOnce(Result<T, String>)>;
+#[cfg(target_arch = "wasm32")]
+type RangeAiRequest = Box<dyn Fn(String, Option<serde_json::Value>, bool, RangeAiDone<serde_json::Value>)>;
+#[cfg(target_arch = "wasm32")]
+type RangeAiMedia = Box<dyn Fn(String, RangeAiDone<String>)>;
 
 /// What [`HostHooks::clipboard_media`] found on the system clipboard.
 pub enum ClipboardMedia {

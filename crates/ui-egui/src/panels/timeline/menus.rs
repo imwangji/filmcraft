@@ -173,7 +173,6 @@ const RULER_MENU: &[&[(&str, &str)]] = &[
 ];
 
 pub(super) fn ruler_menu(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui) {
-    #[cfg(not(target_arch = "wasm32"))]
     {
         crate::range_ai::menu_item(app, ui, "timeline.rulerMenu.rangeAi");
         ui.separator();

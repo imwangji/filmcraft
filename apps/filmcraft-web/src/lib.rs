@@ -26,6 +26,7 @@ pub mod host;
 pub mod hostmode;
 pub mod import;
 pub mod opfs;
+mod range_ai;
 pub mod recovery;
 pub mod recovery_policy;
 pub mod webcodecs;
@@ -219,6 +220,7 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
                 }
                 let mut app = FilmcraftApp::new(session);
                 import::install_hooks(&mut app);
+                range_ai::install_hooks(&mut app);
                 // Settings ▸ General ▸ Interface Language ▸ System Language (#218): the browser's languages.
                 app.hooks.system_languages =
                     Some(Box::new(|| web_sys::window().map(|w| w.navigator().languages().iter().filter_map(|v| v.as_string()).collect()).unwrap_or_default()));

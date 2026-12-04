@@ -1,12 +1,16 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use filmcraft_project::ItemId;
 use filmcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(not(target_arch = "wasm32"))]
 use ureq::http::Uri;
 
 use crate::FilmcraftApp;
@@ -108,6 +112,8 @@ enum Response {
     },
     Ready {
         url: String,
+        #[cfg(target_arch = "wasm32")]
+        media_url: Option<String>,
     },
     Error {
         message: String,
@@ -296,7 +302,7 @@ pub(crate) fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
                     }
                 }
             }
-            Some(Response::Ready { url }) => {
+            Some(Response::Ready { url, .. }) => {
                 draw_link(app, ui, Some(url), tl!("Open Preview"), "rangeAi.video.preview");
                 if draft.applied {
                     ui.label(tl!("Video placed on the timeline."));
@@ -327,6 +333,7 @@ pub(crate) fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
 }
 
 impl Draft {
+    #[cfg(not(target_arch = "wasm32"))]
     fn request(&mut self, _app: &FilmcraftApp, ctx: &egui::Context, path: String, mut body: Option<Value>, delayed: bool) {
         if let Some(body) = &mut body {
             body["project_id"] = json!(std::env::var("FILMCRAFT_AI_PROJECT_ID").ok());
@@ -341,10 +348,49 @@ impl Draft {
         });
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn load_media(&mut self, _app: &FilmcraftApp, ctx: &egui::Context, (url, folder): PlacementSource) {
         self.start(ctx, move || download(&url, &folder).map(|path| WorkerOutput::File(path.to_string_lossy().into_owned())));
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn request(&mut self, app: &FilmcraftApp, ctx: &egui::Context, path: String, body: Option<Value>, delayed: bool) {
+        if let Some(request) = &app.hooks.range_ai_request {
+            let done = self.completion(ctx);
+            request(
+                path,
+                body,
+                delayed,
+                Box::new(move |result| {
+                    let decoded = result.and_then(|value| serde_json::from_value(value).map_err(|_| tl!("Invalid response from the AI server.").to_owned()));
+                    done(decoded.and_then(validate_response).map(WorkerOutput::Response));
+                }),
+            );
+        } else {
+            self.error = Some(tl!("This FilmCraft site does not provide an AI server.").to_owned());
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn load_media(&mut self, app: &FilmcraftApp, ctx: &egui::Context, source: PlacementSource) {
+        if let Some(load) = &app.hooks.range_ai_media {
+            let done = self.completion(ctx);
+            load(source, Box::new(move |result| done(result.map(WorkerOutput::File))));
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn completion(&mut self, ctx: &egui::Context) -> impl FnOnce(Result<WorkerOutput, String>) + 'static + use<> {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.pending = Some(rx);
+        move |result| {
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn start(&mut self, ctx: &egui::Context, work: impl FnOnce() -> Result<WorkerOutput, String> + Send + 'static) {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
@@ -358,16 +404,31 @@ impl Draft {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type PlacementSource = (String, PathBuf);
+#[cfg(target_arch = "wasm32")]
+type PlacementSource = String;
 
+#[cfg(not(target_arch = "wasm32"))]
 fn placement_source(app: &FilmcraftApp, response: Option<&Response>) -> Option<PlacementSource> {
     let Response::Ready { url } = response? else { return None };
     let folder = Path::new(app.session.path.as_deref()?).parent()?.join("FilmCraft AI Media");
     Some((url.clone(), folder))
 }
 
-const PLACEMENT_HINT: &str = "Save the project and keep the original In and Out points to place the video.";
+#[cfg(target_arch = "wasm32")]
+fn placement_source(app: &FilmcraftApp, response: Option<&Response>) -> Option<PlacementSource> {
+    app.hooks.range_ai_media.as_ref()?;
+    let Response::Ready { media_url, .. } = response? else { return None };
+    media_url.clone()
+}
 
+#[cfg(not(target_arch = "wasm32"))]
+const PLACEMENT_HINT: &str = "Save the project and keep the original In and Out points to place the video.";
+#[cfg(target_arch = "wasm32")]
+const PLACEMENT_HINT: &str = "Keep the original In and Out points to place the video.";
+
+#[cfg(not(target_arch = "wasm32"))]
 fn web_uri(url: &str) -> Option<Uri> {
     let uri = url.parse::<Uri>().ok()?;
     let authority = uri.authority()?;
@@ -376,13 +437,21 @@ fn web_uri(url: &str) -> Option<Uri> {
     (!authority.as_str().contains('@')).then_some(uri)
 }
 
+fn link_allowed(url: &str) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return web_uri(url).is_some();
+    #[cfg(target_arch = "wasm32")]
+    return url.starts_with("/api/v1/range-ai/packaging/") || filmcraft_project::marker_web_url(url).is_some();
+}
+
 fn draw_link(app: &mut FilmcraftApp, ui: &mut egui::Ui, url: Option<&str>, label: &str, id: &str) {
-    if let Some(url) = url.filter(|url| web_uri(url).is_some()) {
+    if let Some(url) = url.filter(|url| link_allowed(url)) {
         let response = ui.hyperlink_to(label, url);
         app.auto.add_response(id, &response, label);
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn http() -> ureq::Agent {
     ureq::Agent::config_builder()
         .tls_config(
@@ -398,6 +467,7 @@ fn http() -> ureq::Agent {
         .into()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn gateway(method: &str, path: &str, request: Option<&Value>) -> Result<Response, String> {
     let url = std::env::var("FILMCRAFT_AI_URL").unwrap_or_else(|_| "http://127.0.0.1:8875".into());
     let uri = web_uri(&format!("{}{path}", url.trim_end_matches('/'))).ok_or_else(|| tl!("The AI server URL must use HTTPS or loopback HTTP.").to_owned())?;
@@ -437,6 +507,7 @@ fn validate_response(result: Response) -> Result<Response, String> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn download(url: &str, folder: &Path) -> Result<PathBuf, String> {
     const LIMIT: u64 = 250 * 1024 * 1024;
     let error = || tl!("Could not download the generated MP4.").to_owned();
