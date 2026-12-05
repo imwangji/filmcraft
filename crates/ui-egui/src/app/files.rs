@@ -42,6 +42,43 @@ impl FilmcraftApp {
                     r
                 })
             }
+            "file.importFolder" => {
+                if let Some(pick) = self.hooks.pick_import_folder.as_mut() {
+                    pick();
+                    return Ok(Value::Null);
+                }
+                let bin = params.get("bin").cloned();
+                self.pick(FileDialog::Folder { at: None }, move |app, paths| {
+                    let Some(folder) = paths.into_iter().next() else { return Ok(Value::Null) };
+                    let root = std::path::PathBuf::from(&folder);
+                    let base_bin = bin.as_ref().and_then(Value::as_u64).unwrap_or_else(|| app.import_bin().0);
+                    let entries = collect_native_folder(&root);
+                    if entries.is_empty() {
+                        app.ui.status = tl!("No importable media files were found in the selected folder.").to_owned();
+                        return Ok(json!({"items": [], "errors": []}));
+                    }
+                    let mut total_items = Vec::new();
+                    let mut total_errors = Vec::new();
+                    for (dirs, file_path) in entries {
+                        let target_bin = ensure_native_bin_path(app, base_bin, &dirs);
+                        match app.session.execute("file.import", json!({"paths": [file_path], "bin": target_bin})) {
+                            Ok(v) => {
+                                if let Some(items) = v.get("items").and_then(Value::as_array) {
+                                    total_items.extend(items.iter().cloned());
+                                }
+                                if let Some(errs) = v.get("errors").and_then(Value::as_array) {
+                                    total_errors.extend(errs.iter().cloned());
+                                }
+                            }
+                            Err(e) => total_errors.push(json!(e.to_string())),
+                        }
+                    }
+                    if !total_errors.is_empty() {
+                        app.ui.status = total_errors.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
+                    }
+                    Ok(json!({"items": total_items, "errors": total_errors}))
+                })
+            }
             // File ▸ Import with Image Sequence: choose the first numbered still
             "file.importImageSequence" => self.pick(FileDialog::open_files(filmcraft_media::STILL_EXTENSIONS), |app, paths| {
                 let Some(path) = paths.into_iter().next() else { return Ok(Value::Null) };
@@ -119,4 +156,93 @@ impl FilmcraftApp {
             r
         })
     }
+}
+
+fn is_ignored_folder_entry(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.starts_with('.')
+        || trimmed.eq_ignore_ascii_case("Thumbs.db")
+        || trimmed.eq_ignore_ascii_case("desktop.ini")
+        || trimmed.eq_ignore_ascii_case("__MACOSX")
+}
+
+fn is_importable_native_file(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+        return false;
+    };
+    if is_ignored_folder_entry(name) {
+        return false;
+    }
+    if filmcraft_media::is_importable(path) {
+        return true;
+    }
+    path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|ext| {
+        ["srt", "vtt", "scc", "edl", "xml", "fcpxml", "otio", "aaf", "omf", "prfpset"].iter().any(|allowed| allowed.eq_ignore_ascii_case(ext))
+    })
+}
+
+fn collect_native_folder(root: &std::path::Path) -> Vec<(Vec<String>, String)> {
+    let mut out = Vec::new();
+    let root_name = root.file_name().and_then(std::ffi::OsStr::to_str).map(str::to_owned);
+    let initial_dirs: Vec<String> = root_name.into_iter().filter(|n| !is_ignored_folder_entry(n)).collect();
+    let mut stack = vec![(initial_dirs, root.to_path_buf())];
+    while let Some((dirs, dir)) = stack.pop() {
+        if dirs.len() > 16 {
+            continue;
+        }
+        let Ok(read) = std::fs::read_dir(&dir) else { continue };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str).map(str::to_owned) else { continue };
+            if is_ignored_folder_entry(&name) {
+                continue;
+            }
+            if path.is_dir() {
+                let mut next = dirs.clone();
+                next.push(name);
+                stack.push((next, path));
+            } else if path.is_file() && is_importable_native_file(&path) {
+                out.push((dirs.clone(), path.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        let dir_cmp = a.0.iter().map(|s| s.to_lowercase()).cmp(b.0.iter().map(|s| s.to_lowercase()));
+        dir_cmp.then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+    });
+    out
+}
+
+fn ensure_native_bin_path(app: &mut FilmcraftApp, base_bin: u64, dirs: &[String]) -> u64 {
+    let mut current = filmcraft_project::BinId(base_bin);
+    for dir_name in dirs {
+        let trimmed = dir_name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let existing = app.session.project.root.find_bin(current).and_then(|bin| {
+            bin.children.iter().find_map(|entry| match entry {
+                filmcraft_project::BinEntry::Bin(child) if child.name == trimmed => Some(child.id),
+                _ => None,
+            })
+        });
+        if let Some(found) = existing {
+            if !app.ui.expanded_bins.contains(&found.0) {
+                app.ui.expanded_bins.push(found.0);
+            }
+            current = found;
+            continue;
+        }
+        let parent_param = (current != app.session.project.root.id).then_some(current.0);
+        if let Ok(v) = app.session.execute("file.newBin", json!({"name": trimmed, "parent": parent_param}))
+            && let Some(id) = v.get("bin").and_then(Value::as_u64)
+        {
+            if !app.ui.expanded_bins.contains(&id) {
+                app.ui.expanded_bins.push(id);
+            }
+            current = filmcraft_project::BinId(id);
+        }
+    }
+    current.0
 }

@@ -22,6 +22,7 @@ pub mod api;
 pub mod audio;
 pub mod decoder_pool;
 pub mod download_pacing;
+pub mod folder_import;
 pub mod fs;
 pub mod host;
 pub mod hostmode;

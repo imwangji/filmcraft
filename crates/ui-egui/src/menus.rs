@@ -23,6 +23,7 @@ macro_rules! uic {
 
 pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("file.projectHub", "Project Hub…", ["File"], None),
+    uic!("file.importFolder", "Import Folder…", ["File"], None),
     uic!("timeline.analyzePackaging", "Analyze Packaging", ["Markers"], None),
     uic!("timeline.findMatchingMedia", "Find Matching Media", ["Markers"], None),
     uic!("timeline.generateAiVideo", "Generate AI Video", ["Markers"], None),
@@ -788,6 +789,9 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
         next.general.recent_projects.clear();
         app.session.set_prefs(next).map_err(|e| e.to_string())?;
         return Ok(Value::Null);
+    }
+    if id == "file.importFolder" {
+        return app.file_dialog(id, &params);
     }
     // File dialogs for commands that need a path.
     if menu

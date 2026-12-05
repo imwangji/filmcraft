@@ -66,6 +66,8 @@ pub struct HostHooks {
     pub pick_open_file: Option<Box<dyn FnMut(&str, &[&str]) -> Option<String>>>,
     /// Folder picker (Link Media search, proxy and Project Manager destinations).
     pub pick_folder: Option<Box<dyn FnMut() -> Option<String>>>,
+    /// Asynchronous folder picker for importing an entire directory of media (used on the web).
+    pub pick_import_folder: Option<Box<dyn FnMut()>>,
     /// Folder picker starting at the current destination (Export Frame).
     pub pick_folder_at: Option<Box<dyn FnMut(&str) -> Option<String>>>,
     /// Pick one file for a command that relinks to it (Link Media ▸ Locate…, Attach Proxies,

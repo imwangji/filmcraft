@@ -137,6 +137,7 @@ fn show_majitv_upload(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let ctx = ui.ctx().clone();
 
     let mut trigger_pick = false;
+    let mut trigger_pick_folder = false;
     let mut trigger_back = false;
     let mut trigger_clear = false;
 
@@ -182,15 +183,25 @@ fn show_majitv_upload(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     child.painter().text(
         pos2(drop_rect.center().x, drop_rect.min.y + 84.0),
         Align2::CENTER_CENTER,
-        tl!("Drop media files here, or click to choose files"),
+        tl!("Drop media files or folders here, or choose below"),
         Tokens::semibold(14.5),
         t.text,
     );
-    let btn_rect = Rect::from_center_size(pos2(drop_rect.center().x, drop_rect.min.y + 124.0), vec2(156.0, 34.0));
+    let btn_w = 156.0;
+    let btn_gap = 12.0;
+    let row_y = drop_rect.min.y + 124.0;
+    let file_btn_rect = Rect::from_center_size(pos2(drop_rect.center().x - (btn_w + btn_gap) * 0.5, row_y), vec2(btn_w, 34.0));
+    let folder_btn_rect = Rect::from_center_size(pos2(drop_rect.center().x + (btn_w + btn_gap) * 0.5, row_y), vec2(btn_w, 34.0));
     let btn_label = tl!("Choose Files to Upload");
-    let pick_btn = child.put(btn_rect, egui::Button::new(egui::RichText::new(btn_label).font(Tokens::semibold(13.5)).color(Color32::WHITE)).fill(t.accent));
+    let pick_btn =
+        child.put(file_btn_rect, egui::Button::new(egui::RichText::new(btn_label).font(Tokens::semibold(13.5)).color(Color32::WHITE)).fill(t.accent));
     app.auto.add("import.file.import", pick_btn.rect, btn_label);
-    if drop_resp.clicked() || pick_btn.clicked() {
+    let folder_label = tl!("Choose Folder to Upload");
+    let folder_btn = child.put(folder_btn_rect, egui::Button::new(egui::RichText::new(folder_label).font(Tokens::semibold(13.5)).color(t.text)));
+    app.auto.add("import.file.importFolder", folder_btn.rect, folder_label);
+    if folder_btn.clicked() {
+        trigger_pick_folder = true;
+    } else if drop_resp.clicked() || pick_btn.clicked() {
         trigger_pick = true;
     }
 
@@ -252,6 +263,9 @@ fn show_majitv_upload(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     if trigger_pick {
         let _ = crate::menus::invoke(app, &ctx, "file.import", json!({}));
+    }
+    if trigger_pick_folder {
+        let _ = crate::menus::invoke(app, &ctx, "file.importFolder", json!({}));
     }
     if trigger_back {
         app.ui.mode = crate::state::Mode::Edit;

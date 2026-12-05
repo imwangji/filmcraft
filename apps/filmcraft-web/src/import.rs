@@ -103,31 +103,89 @@ async fn import_path(path: String, bin: u64) -> Result<Value, String> {
     Err(format!("{path}: timed out loading the file"))
 }
 
+/// Find or create nested bins matching `dirs` under `base_bin`, expanding each created/reused bin.
+fn ensure_bin_path(app: &mut FilmcraftApp, base_bin: u64, dirs: &[String]) -> u64 {
+    let mut current = filmcraft_engine::project::BinId(base_bin);
+    for dir_name in dirs {
+        let trimmed = dir_name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let existing = app.session.project.root.find_bin(current).and_then(|bin| {
+            bin.children.iter().find_map(|entry| match entry {
+                filmcraft_engine::project::BinEntry::Bin(child) if child.name == trimmed => Some(child.id),
+                _ => None,
+            })
+        });
+        if let Some(found) = existing {
+            if !app.ui.expanded_bins.contains(&found.0) {
+                app.ui.expanded_bins.push(found.0);
+            }
+            current = found;
+            continue;
+        }
+        let parent_param = (current != app.session.project.root.id).then_some(current.0);
+        match app.session.execute("file.newBin", json!({"name": trimmed, "parent": parent_param})) {
+            Ok(v) => {
+                if let Some(id) = v.get("bin").and_then(Value::as_u64) {
+                    if !app.ui.expanded_bins.contains(&id) {
+                        app.ui.expanded_bins.push(id);
+                    }
+                    current = filmcraft_engine::project::BinId(id);
+                }
+            }
+            Err(e) => {
+                log::warn!("create bin {trimmed}: {e}");
+                break;
+            }
+        }
+    }
+    current.0
+}
+
 /// Import browser files (no copies): returns `{items, errors, paths}`.
 ///
+/// Delegates to [`import_entries`] so single files, multi-file picks, folder picks, and folder
+/// drag-and-drop all share one identical blocking pipeline.
+pub async fn import_files(files: Vec<web_sys::File>) -> Value {
+    let entries = files.into_iter().map(|f| crate::folder_import::FolderEntry { dirs: Vec::new(), name: f.name(), payload: f }).collect();
+    import_entries(entries).await
+}
+
+/// Import browser files with optional relative folder hierarchies (`dirs` -> nested project bins).
+///
 /// In MAJI TV server-storage mode, every entry point (double-clicking the Media Bin, Upload Media
-/// page, File -> Import, or window drag-and-drop) runs through this exact blocking sequence:
+/// page, File -> Import / Import Folder, or window drag-and-drop) runs through this exact blocking
+/// sequence:
 ///   1. Queue all files up front so the full-screen blocking modal covers the entire batch.
 ///   2. Upload each file to the server with real-time byte progress.
 ///   3. Await 720p smooth-editing proxy optimization to finish BEFORE importing into the bin.
-///   4. Import the item, bind its `ItemId` to the upload task (for deletion sync), attach the 720p
-///      proxy, and flush the updated `.fcproj` back to the server.
-pub async fn import_files(files: Vec<web_sys::File>) -> Value {
+///   4. Create/reuse matching folder bins, import the item, bind its `ItemId` to the upload task
+///      (for deletion sync), attach the 720p proxy, and flush the updated `.fcproj` back to server.
+pub async fn import_entries(entries: Vec<crate::folder_import::FolderEntry<web_sys::File>>) -> Value {
     // Capture once per batch: navigation while prewarming must not redirect pending imports.
-    let bin = on_ui(|w, _| w.app.import_bin().0).await;
+    let base_bin = on_ui(|w, _| w.app.import_bin().0).await;
     let mut items = Vec::new();
     let mut errors = Vec::new();
     let mut paths = Vec::new();
     let server_mode = crate::server_storage::enabled();
     let queued_ids: Vec<Option<u64>> = if server_mode {
-        let meta: Vec<(String, u64)> = files.iter().map(|f| (f.name(), f.size().max(0.0) as u64)).collect();
+        let meta: Vec<(String, u64)> = entries
+            .iter()
+            .map(|e| {
+                let display = if e.dirs.is_empty() { e.name.clone() } else { format!("{}/{}", e.dirs.join("/"), e.name) };
+                (display, e.payload.size().max(0.0) as u64)
+            })
+            .collect();
         crate::server_storage::queue_upload_tasks(&meta).await.into_iter().map(Some).collect()
     } else {
-        vec![None; files.len()]
+        vec![None; entries.len()]
     };
 
-    for (f, queued_id) in files.into_iter().zip(queued_ids) {
-        let name = f.name();
+    for (entry, queued_id) in entries.into_iter().zip(queued_ids) {
+        let f = entry.payload;
+        let name = entry.name;
+        let dirs = entry.dirs;
         let size = f.size().max(0.0) as u64;
         let (uploaded, path, ready_proxy_path) = if let Some(upload_id) = queued_id {
             match crate::server_storage::upload_media_file_for_task(upload_id, &f).await {
@@ -151,7 +209,8 @@ pub async fn import_files(files: Vec<web_sys::File>) -> Value {
             (None, fs::register_blob(&name, f.clone().into()), None)
         };
         prewarm(&path, size).await;
-        match import_path(path.clone(), bin).await {
+        let target_bin = if dirs.is_empty() { base_bin } else { on_ui(move |w, _| ensure_bin_path(&mut w.app, base_bin, &dirs)).await };
+        match import_path(path.clone(), target_bin).await {
             Ok(v) => {
                 let file_errors = v.get("errors").and_then(Value::as_array).cloned().unwrap_or_default();
                 let imported_items = v.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -331,7 +390,185 @@ fn pick_then(exts: &[&str], multiple: bool, relink: Option<RelinkHint>) {
     input.click();
 }
 
-/// Drop files anywhere on the page to import them (or open a project).
+fn has_fsa_dir_picker() -> bool {
+    web_sys::window().is_some_and(|w| js_sys::Reflect::has(&w, &"showDirectoryPicker".into()).unwrap_or(false))
+}
+
+fn take_folder_entries(raw: Vec<crate::folder_import::FolderEntry<web_sys::File>>) {
+    wasm_bindgen_futures::spawn_local(async move {
+        if on_ui(|w, _| w.app.awaiting_project() || w.app.server_projects.blocks_editing()).await {
+            return;
+        }
+        let filtered = crate::folder_import::filter_and_sort_entries(raw);
+        if filtered.is_empty() {
+            let msg = filmcraft_ui_egui::i18n::current().tr("No importable media files were found in the selected folder.").to_owned();
+            crate::post(move |w, _| w.app.status(msg));
+            return;
+        }
+        import_entries(filtered).await;
+    });
+}
+
+async fn walk_fsa_directory(root: web_sys::FileSystemDirectoryHandle) -> Vec<crate::folder_import::FolderEntry<web_sys::File>> {
+    let mut collected = Vec::new();
+    let root_name = root.name();
+    let mut stack: Vec<(Vec<String>, web_sys::FileSystemDirectoryHandle)> = vec![(if root_name.is_empty() { Vec::new() } else { vec![root_name] }, root)];
+
+    while let Some((dirs, dir)) = stack.pop() {
+        if dirs.len() > 16 {
+            continue;
+        }
+        let it = dir.values();
+        while let Ok(next) = it.next() {
+            let Ok(r) = JsFuture::from(next).await else { break };
+            let r: js_sys::IteratorNext = r.unchecked_into();
+            if r.done() {
+                break;
+            }
+            let Ok(handle) = r.value().dyn_into::<web_sys::FileSystemHandle>() else { continue };
+            let name = handle.name();
+            if crate::folder_import::is_ignored_segment(&name) {
+                continue;
+            }
+            match handle.kind() {
+                web_sys::FileSystemHandleKind::Directory => {
+                    if let Ok(sub) = handle.dyn_into::<web_sys::FileSystemDirectoryHandle>() {
+                        let mut next_dirs = dirs.clone();
+                        next_dirs.push(name);
+                        stack.push((next_dirs, sub));
+                    }
+                }
+                web_sys::FileSystemHandleKind::File => {
+                    if !crate::folder_import::is_importable_folder_file(&name) {
+                        continue;
+                    }
+                    if let Ok(fh) = handle.dyn_into::<web_sys::FileSystemFileHandle>()
+                        && let Ok(f) = JsFuture::from(fh.get_file()).await
+                        && let Ok(f) = f.dyn_into::<web_sys::File>()
+                    {
+                        collected.push(crate::folder_import::FolderEntry { dirs: dirs.clone(), name, payload: f });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    collected
+}
+
+/// Let the user pick an entire folder: `showDirectoryPicker` when available, else `<input webkitdirectory>`.
+pub fn pick_folder() {
+    if has_fsa_dir_picker() {
+        let opts = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&opts, &"mode".into(), &"read".into());
+        wasm_bindgen_futures::spawn_local(async move {
+            if on_ui(|w, _| w.app.awaiting_project() || w.app.server_projects.blocks_editing()).await {
+                return;
+            }
+            let Some(w) = web_sys::window() else { return };
+            let Ok(f) = js_sys::Reflect::get(&w, &"showDirectoryPicker".into()).and_then(|f| f.dyn_into::<js_sys::Function>()) else { return };
+            let Ok(p) = f.call1(&w, &opts).and_then(|p| p.dyn_into::<js_sys::Promise>()) else { return };
+            let Ok(handle) = JsFuture::from(p).await else { return };
+            let Ok(dir) = handle.dyn_into::<web_sys::FileSystemDirectoryHandle>() else { return };
+            let entries = walk_fsa_directory(dir).await;
+            take_folder_entries(entries);
+        });
+        return;
+    }
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
+    let Ok(input) = doc.create_element("input").and_then(|e| e.dyn_into::<web_sys::HtmlInputElement>().map_err(Into::into)) else { return };
+    input.set_type("file");
+    input.set_multiple(true);
+    let _ = input.set_attribute("webkitdirectory", "");
+    let _ = input.set_attribute("directory", "");
+    let inp = input.clone();
+    let on_change = Closure::<dyn FnMut()>::new(move || {
+        let Some(list) = inp.files() else { return };
+        let mut entries = Vec::new();
+        for i in 0..list.length() {
+            let Some(f) = list.get(i) else { continue };
+            let rel = js_sys::Reflect::get(&f, &"webkitRelativePath".into()).ok().and_then(|v| v.as_string()).unwrap_or_default();
+            let dirs = crate::folder_import::parse_webkit_relative_dirs(&rel);
+            let name = f.name();
+            entries.push(crate::folder_import::FolderEntry { dirs, name, payload: f });
+        }
+        take_folder_entries(entries);
+    });
+    input.set_onchange(Some(on_change.as_ref().unchecked_ref()));
+    on_change.forget();
+    input.click();
+}
+
+async fn entry_to_file(entry: &JsValue) -> Option<web_sys::File> {
+    let file_fn: js_sys::Function = js_sys::Reflect::get(entry, &"file".into()).ok()?.dyn_into().ok()?;
+    let promise = js_sys::Promise::new(&mut |resolve, reject| {
+        let _ = file_fn.call2(entry, &resolve, &reject);
+    });
+    JsFuture::from(promise).await.ok()?.dyn_into::<web_sys::File>().ok()
+}
+
+async fn read_directory_entry_children(dir_entry: &JsValue) -> Vec<JsValue> {
+    let Ok(create_reader) = js_sys::Reflect::get(dir_entry, &"createReader".into()).and_then(|f| f.dyn_into::<js_sys::Function>()) else {
+        return Vec::new();
+    };
+    let Ok(reader) = create_reader.call0(dir_entry) else { return Vec::new() };
+    let Ok(read_entries) = js_sys::Reflect::get(&reader, &"readEntries".into()).and_then(|f| f.dyn_into::<js_sys::Function>()) else {
+        return Vec::new();
+    };
+    let mut all = Vec::new();
+    // Chrome returns at most 100 entries per `readEntries` call; loop until an empty batch.
+    for _ in 0..1024 {
+        let promise = js_sys::Promise::new(&mut |resolve, reject| {
+            let _ = read_entries.call2(&reader, &resolve, &reject);
+        });
+        let Ok(batch) = JsFuture::from(promise).await else { break };
+        let arr = js_sys::Array::from(&batch);
+        if arr.length() == 0 {
+            break;
+        }
+        for item in arr.iter() {
+            all.push(item);
+        }
+    }
+    all
+}
+
+async fn collect_dropped_entries(roots: Vec<JsValue>) -> (Vec<web_sys::File>, Vec<crate::folder_import::FolderEntry<web_sys::File>>, bool) {
+    let mut project_files = Vec::new();
+    let mut media_entries = Vec::new();
+    let mut saw_directory = false;
+    let mut stack: Vec<(Vec<String>, JsValue)> = roots.into_iter().map(|e| (Vec::new(), e)).collect();
+
+    while let Some((dirs, entry)) = stack.pop() {
+        if dirs.len() > 16 {
+            continue;
+        }
+        let is_dir = js_sys::Reflect::get(&entry, &"isDirectory".into()).ok().and_then(|v| v.as_bool()).unwrap_or(false);
+        let is_file = js_sys::Reflect::get(&entry, &"isFile".into()).ok().and_then(|v| v.as_bool()).unwrap_or(false);
+        let name = js_sys::Reflect::get(&entry, &"name".into()).ok().and_then(|v| v.as_string()).unwrap_or_default();
+        if crate::folder_import::is_ignored_segment(&name) {
+            continue;
+        }
+        if is_dir {
+            saw_directory = true;
+            let mut next_dirs = dirs.clone();
+            next_dirs.push(name);
+            for child in read_directory_entry_children(&entry).await {
+                stack.push((next_dirs.clone(), child));
+            }
+        } else if is_file && let Some(file) = entry_to_file(&entry).await {
+            if dirs.is_empty() && file.name().to_ascii_lowercase().ends_with(".fcproj") {
+                project_files.push(file);
+            } else {
+                let fname = file.name();
+                media_entries.push(crate::folder_import::FolderEntry { dirs, name: fname, payload: file });
+            }
+        }
+    }
+    (project_files, media_entries, saw_directory)
+}
+
+/// Drop files or folders anywhere on the page to import them (or open a `.fcproj`).
 pub fn install_drop_handlers() -> Result<(), JsValue> {
     let w = web_sys::window().ok_or("no window")?;
     let over = Closure::<dyn FnMut(web_sys::DragEvent)>::new(|e: web_sys::DragEvent| e.prevent_default());
@@ -340,7 +577,56 @@ pub fn install_drop_handlers() -> Result<(), JsValue> {
     let drop = Closure::<dyn FnMut(web_sys::DragEvent)>::new(|e: web_sys::DragEvent| {
         e.prevent_default();
         e.stop_propagation();
-        if let Some(list) = e.data_transfer().and_then(|d| d.files()) {
+        let Some(dt) = e.data_transfer() else { return };
+        // Must read `DataTransferItem.webkitGetAsEntry()` synchronously inside the drop handler.
+        let mut root_entries = Vec::new();
+        if let Ok(items) = js_sys::Reflect::get(&dt, &"items".into())
+            && !items.is_undefined()
+            && !items.is_null()
+        {
+            let len = js_sys::Reflect::get(&items, &"length".into()).ok().and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
+            for i in 0..len {
+                if let Ok(item) = js_sys::Reflect::get(&items, &JsValue::from(i))
+                    && let Ok(get_entry) = js_sys::Reflect::get(&item, &"webkitGetAsEntry".into()).and_then(|f| f.dyn_into::<js_sys::Function>())
+                    && let Ok(entry) = get_entry.call0(&item)
+                    && !entry.is_null()
+                    && !entry.is_undefined()
+                {
+                    root_entries.push(entry);
+                }
+            }
+        }
+        if !root_entries.is_empty() {
+            wasm_bindgen_futures::spawn_local(async move {
+                let (projects, media, saw_directory) = collect_dropped_entries(root_entries).await;
+                for p in projects {
+                    let outcome = if crate::server_storage::enabled() {
+                        crate::server_storage::upload_project_file(p).await.map(|_| Value::Null)
+                    } else {
+                        open_project_file(p).await
+                    };
+                    if let Err(err) = outcome {
+                        crate::post(move |w, _| w.app.status(err));
+                    }
+                }
+                if on_ui(|w, _| w.app.awaiting_project() || w.app.server_projects.blocks_editing()).await {
+                    return;
+                }
+                if saw_directory {
+                    let filtered = crate::folder_import::filter_and_sort_entries(media);
+                    if filtered.is_empty() {
+                        let msg = filmcraft_ui_egui::i18n::current().tr("No importable media files were found in the selected folder.").to_owned();
+                        crate::post(move |w, _| w.app.status(msg));
+                    } else {
+                        import_entries(filtered).await;
+                    }
+                } else if !media.is_empty() {
+                    import_entries(media).await;
+                }
+            });
+            return;
+        }
+        if let Some(list) = dt.files() {
             take_files((0..list.length()).filter_map(|i| list.get(i)).collect());
         }
     });
@@ -357,6 +643,7 @@ pub fn install_hooks(app: &mut FilmcraftApp) {
         pick(exts, true);
         Vec::new()
     }));
+    app.hooks.pick_import_folder = Some(Box::new(pick_folder));
     app.hooks.pick_open_project = Some(Box::new(|| {
         pick(&["fcproj"], false);
         None
