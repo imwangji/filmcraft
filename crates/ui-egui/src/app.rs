@@ -274,7 +274,7 @@ impl FilmcraftApp {
     /// Background queues and idempotent deadlines that are safe on every logic call.
     fn logic_background(&mut self, ctx: &egui::Context, now: f64) {
         self.frames.set_context(ctx);
-        self.frames.pump(std::time::Duration::from_millis(if self.playback.playing { 24 } else { 40 }));
+        self.frames.pump(std::time::Duration::from_millis(if self.playback.playing { 20 } else { 16 }));
         self.session.poll_persistence();
         panels::trim_monitor::advance_at(self, now);
         if self.session.trim_play.active() {

@@ -1044,10 +1044,16 @@ impl FrameServer {
         if cfg!(not(target_arch = "wasm32")) {
             return 0;
         }
+        // Cap in-flight async background jobs (e.g. Media Bin thumbnails) per pump pass.
+        // Without this bound, opening a folder of 20+ videos starts 20+ WebCodecs decoders in one
+        // frame, hitting the hardware decoder pool ceiling and evicting each other before the
+        // browser event loop can deliver a single frame (infinite thrashing livelock).
+        const MAX_PENDING_BACKGROUND_JOBS: usize = 3;
         let t0 = Instant::now();
         let mut done = 0;
         let mut retry = Vec::new();
         let mut pending_foreground = false;
+        let mut pending_background = 0usize;
         loop {
             let job = {
                 let mut q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1059,7 +1065,7 @@ impl FrameServer {
                     if foreground_only && peek.prio > 0 {
                         break;
                     }
-                    if pending_foreground && peek.prio >= 10 {
+                    if (pending_foreground || pending_background >= MAX_PENDING_BACKGROUND_JOBS) && peek.prio >= 10 {
                         break;
                     }
                 }
@@ -1073,6 +1079,8 @@ impl FrameServer {
             } else {
                 if job.prio == 0 {
                     pending_foreground = true;
+                } else if job.prio >= 10 {
+                    pending_background += 1;
                 }
                 retry.push(job);
             }

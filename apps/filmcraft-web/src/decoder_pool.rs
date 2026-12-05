@@ -14,6 +14,22 @@ pub const MAX_ACTIVE_DECODERS: usize = 10;
 /// Absolute ceiling enforced even if every other active decoder is mid-frame.
 pub const HARD_ACTIVE_DECODERS: usize = 14;
 
+/// Maximum number of concurrently busy decoders allowed before new background thumbnail requests
+/// defer instead of spawning/evicting additional hardware `VideoDecoder` sessions.
+pub const MAX_BG_CONCURRENT_DECODERS: usize = 4;
+
+/// Whether a background (thumbnail) request for a clip without an active session may spawn a new
+/// hardware `VideoDecoder`, or should wait so active decodes finish instead of thrashing the pool.
+pub fn can_spawn_background_decoder(active_total: usize, busy_count: usize) -> bool {
+    if busy_count >= MAX_BG_CONCURRENT_DECODERS {
+        return false;
+    }
+    if active_total >= MAX_ACTIVE_DECODERS && busy_count >= active_total {
+        return false;
+    }
+    true
+}
+
 /// Tracks recency of active decoder session IDs and selects eviction victims.
 #[derive(Debug, Default)]
 pub struct DecoderLru {

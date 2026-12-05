@@ -539,10 +539,17 @@ impl WcSource {
     fn drive(&self, i: usize, want: i64) -> Drive {
         let t = &self.file.tracks[self.track];
         let n = t.samples.len();
+        let req_bg = filmcraft_media::cancel::background();
         SESSIONS.with(|ss| {
             let mut ss = ss.borrow_mut();
             let created = !ss.contains_key(&self.id);
             if created {
+                if req_bg {
+                    let busy_count = ss.values().filter(|s| s.is_busy()).count();
+                    if !crate::decoder_pool::can_spawn_background_decoder(ss.len(), busy_count) {
+                        return Drive::Waiting;
+                    }
+                }
                 match Session::new(&self.config, Arc::downgrade(&self.state)) {
                     Ok(s) => {
                         ss.insert(self.id, s);
@@ -583,7 +590,6 @@ impl WcSource {
             if s.flushing.get() {
                 return Drive::Waiting;
             }
-            let req_bg = filmcraft_media::cancel::background();
             let now = now_ms();
             if !req_bg {
                 s.last_fg_req_ms = now;
@@ -623,7 +629,7 @@ impl WcSource {
                         return Drive::Failed;
                     }
                 }
-                let (min_k, max_k) = crate::scrub_policy::keep_window(want, rapid_scrub);
+                let (min_k, max_k) = crate::scrub_policy::keep_window(want, rapid_scrub || req_bg);
                 s.min_keep_pts.set(min_k);
                 s.max_keep_pts.set(max_k);
                 s.out.borrow_mut().clear();
@@ -646,7 +652,7 @@ impl WcSource {
                     if jumped_ahead {
                         let rapid_scrub = crate::scrub_policy::is_rapid_scrub(now - s.last_fg_seek_ms, i.abs_diff(s.last_fg_sample));
                         s.last_fg_seek_ms = now;
-                        let (min_k, max_k) = crate::scrub_policy::keep_window(want, rapid_scrub);
+                        let (min_k, max_k) = crate::scrub_policy::keep_window(want, rapid_scrub || req_bg);
                         s.min_keep_pts.set(min_k);
                         s.max_keep_pts.set(max_k);
                         s.target = want;

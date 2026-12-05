@@ -3,7 +3,7 @@
 #[path = "../../src/decoder_pool.rs"]
 mod pool;
 
-use pool::{DecoderLru, HARD_ACTIVE_DECODERS, MAX_ACTIVE_DECODERS};
+use pool::{DecoderLru, HARD_ACTIVE_DECODERS, MAX_ACTIVE_DECODERS, MAX_BG_CONCURRENT_DECODERS, can_spawn_background_decoder};
 
 #[test]
 fn evicts_least_recently_used_idle_decoders_down_to_soft_limit() {
@@ -51,4 +51,14 @@ fn never_evicts_the_requested_keep_id() {
     lru.remove(1);
     assert_eq!(lru.len(), 0);
     assert!(lru.is_empty());
+}
+
+#[test]
+fn background_thumbnails_defer_instead_of_thrashing_busy_decoders() {
+    assert!(can_spawn_background_decoder(0, 0));
+    assert!(can_spawn_background_decoder(3, 3));
+    assert!(!can_spawn_background_decoder(MAX_BG_CONCURRENT_DECODERS, MAX_BG_CONCURRENT_DECODERS));
+    assert!(!can_spawn_background_decoder(MAX_ACTIVE_DECODERS, MAX_ACTIVE_DECODERS));
+    // Once busy decoders finish and become idle, a new background thumbnail can reuse an idle slot.
+    assert!(can_spawn_background_decoder(MAX_ACTIVE_DECODERS, 2));
 }
