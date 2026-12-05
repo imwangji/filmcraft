@@ -126,7 +126,7 @@ fn recent(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, y: f32) -> f32 
 /// Dedicated upload page for the MAJI TV web edition: choose or drop media files, watch live upload
 /// progress, and return to the editor once ready.
 fn show_majitv_upload(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
-    use crate::server_projects::{UploadStage, format_bytes};
+    use crate::server_projects::{UploadStage, upload_task_status_and_color};
 
     let t = app.tokens;
     ui.painter().rect_filled(rect, t.radius, t.panel_bg);
@@ -216,24 +216,7 @@ fn show_majitv_upload(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut child, |ui| {
             for task in &uploads {
                 let fraction = task.fraction();
-                let (status_text, bar_color) = match &task.stage {
-                    UploadStage::Uploading => {
-                        let pct = (fraction * 100.0).round() as u32;
-                        let text = if task.total > 0 {
-                            tlf!("Uploading {pct}% ({loaded} / {total})", pct = pct, loaded = format_bytes(task.loaded), total = format_bytes(task.total))
-                        } else {
-                            tl!("Uploading…").to_owned()
-                        };
-                        (text, t.accent)
-                    }
-                    UploadStage::Importing => (tl!("Importing into project…").to_owned(), t.accent),
-                    UploadStage::Optimizing(progress) => {
-                        let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
-                        (tlf!("Optimizing smooth playback {pct}%…", pct = pct), t.accent)
-                    }
-                    UploadStage::Done => (tl!("Uploaded and imported").to_owned(), Color32::from_rgb(76, 175, 110)),
-                    UploadStage::Failed(err) => (tlf!("Upload failed: {error}", error = err), Color32::from_rgb(220, 86, 82)),
-                };
+                let (status_text, text_color, bar_color) = upload_task_status_and_color(task, t);
 
                 egui::Frame::new()
                     .fill(t.control_surface)
@@ -245,11 +228,7 @@ fn show_majitv_upload(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(&task.name).font(Tokens::semibold(13.5)).color(t.text));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(egui::RichText::new(&status_text).font(Tokens::ui(12.0)).color(match task.stage {
-                                    UploadStage::Failed(_) => Color32::from_rgb(255, 160, 154),
-                                    UploadStage::Done => Color32::from_rgb(138, 224, 164),
-                                    _ => t.text_dim,
-                                }));
+                                ui.label(egui::RichText::new(&status_text).font(Tokens::ui(12.0)).color(text_color));
                             });
                         });
                         ui.add_space(6.0);

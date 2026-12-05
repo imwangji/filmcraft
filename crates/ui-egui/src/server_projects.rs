@@ -45,15 +45,17 @@ pub enum HubView {
 /// Live stage of a media upload.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UploadStage {
+    /// Waiting in line behind earlier files in the same batch.
+    Queued,
     Uploading,
-    Importing,
     /// Generating the server-side 720p fluent editing proxy (`0.0..=1.0`).
     Optimizing(f32),
+    Importing,
     Done,
     Failed(String),
 }
 
-/// One media file upload tracked for the Upload / Import UI.
+/// One media file upload tracked for the Upload / Import UI and blocking modal.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UploadTask {
     pub id: u64,
@@ -61,16 +63,25 @@ pub struct UploadTask {
     pub loaded: u64,
     pub total: u64,
     pub stage: UploadStage,
+    /// Bound project item id once imported; used to prune entries when the user deletes the clip.
+    pub item_id: Option<filmcraft_project::ItemId>,
+    /// Bound server media path once uploaded; fallback key for project reconciliation.
+    pub media_path: Option<String>,
 }
 
 impl UploadTask {
     pub fn fraction(&self) -> f32 {
         match self.stage {
+            UploadStage::Queued => 0.0,
             UploadStage::Optimizing(progress) => progress.clamp(0.0, 1.0),
-            UploadStage::Done => 1.0,
+            UploadStage::Importing | UploadStage::Done => 1.0,
             _ if self.total == 0 => 0.0,
             _ => (self.loaded as f32 / self.total as f32).clamp(0.0, 1.0),
         }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self.stage, UploadStage::Queued | UploadStage::Uploading | UploadStage::Optimizing(_) | UploadStage::Importing)
     }
 }
 
@@ -108,6 +119,10 @@ pub struct State {
     pub initialized: bool,
     pub uploads: Vec<UploadTask>,
     pub original_cache: OriginalCacheState,
+    /// Project epoch `uploads` belong to; switching/opening another project clears stale rows.
+    uploads_project_epoch: u64,
+    /// Keeps the blocking overlay visible after a batch finishes with at least one error until dismissed.
+    upload_modal_error: bool,
     next_upload_id: u64,
     events: Arc<Mutex<Vec<Event>>>,
 }
@@ -127,6 +142,8 @@ impl Default for State {
             initialized: false,
             uploads: Vec::new(),
             original_cache: OriginalCacheState::default(),
+            uploads_project_epoch: 0,
+            upload_modal_error: false,
             next_upload_id: 1,
             events: Arc::new(Mutex::new(Vec::new())),
         }
@@ -140,15 +157,34 @@ impl State {
         }
     }
 
-    /// Start tracking a new upload task and return its id.
+    /// Start tracking a new upload task immediately in the `Uploading` stage and return its id.
     pub fn begin_upload(&mut self, name: String, total: u64) -> u64 {
+        self.begin_upload_in_stage(name, total, UploadStage::Uploading)
+    }
+
+    /// Register a batch item in `Queued` (or `Optimizing`) stage so the blocking modal shows the
+    /// full batch without flickering between files.
+    pub fn begin_upload_in_stage(&mut self, name: String, total: u64, stage: UploadStage) -> u64 {
         let id = self.next_upload_id;
         self.next_upload_id += 1;
-        self.uploads.insert(0, UploadTask { id, name, loaded: 0, total, stage: UploadStage::Uploading });
+        self.uploads.insert(0, UploadTask { id, name, loaded: 0, total, stage, item_id: None, media_path: None });
         if self.uploads.len() > 50 {
             self.uploads.truncate(50);
         }
         id
+    }
+
+    /// Bind an upload task to the imported project item and server media path so deleting that
+    /// item from the Media Bin automatically removes the corresponding entry from the Upload page.
+    pub fn bind_upload_item(&mut self, id: u64, item_id: Option<filmcraft_project::ItemId>, media_path: Option<String>) {
+        if let Some(task) = self.uploads.iter_mut().find(|t| t.id == id) {
+            if item_id.is_some() {
+                task.item_id = item_id;
+            }
+            if media_path.is_some() {
+                task.media_path = media_path;
+            }
+        }
     }
 
     /// Update byte progress for an active upload task.
@@ -157,9 +193,6 @@ impl State {
             task.loaded = loaded;
             if total > 0 {
                 task.total = total;
-            }
-            if matches!(task.stage, UploadStage::Uploading) && task.total > 0 && task.loaded >= task.total {
-                task.stage = UploadStage::Importing;
             }
         }
     }
@@ -170,18 +203,60 @@ impl State {
             if matches!(stage, UploadStage::Done) && task.total > 0 {
                 task.loaded = task.total;
             }
+            if matches!(stage, UploadStage::Failed(_)) {
+                self.upload_modal_error = true;
+            }
             task.stage = stage;
         }
     }
 
     /// Whether any upload or proxy optimization is currently in flight.
     pub fn has_active_uploads(&self) -> bool {
-        self.uploads.iter().any(|t| matches!(t.stage, UploadStage::Uploading | UploadStage::Importing | UploadStage::Optimizing(_)))
+        self.uploads.iter().any(UploadTask::is_active)
+    }
+
+    /// Whether the full-screen blocking upload/optimization overlay should block editing.
+    pub fn blocks_editing(&self) -> bool {
+        self.has_active_uploads() || self.upload_modal_error
+    }
+
+    /// Dismiss the error summary on the blocking upload modal after a failed task.
+    pub fn dismiss_upload_modal_error(&mut self) {
+        self.upload_modal_error = false;
     }
 
     /// Remove finished or failed entries from the upload list.
     pub fn clear_finished_uploads(&mut self) {
-        self.uploads.retain(|t| matches!(t.stage, UploadStage::Uploading | UploadStage::Importing | UploadStage::Optimizing(_)));
+        self.uploads.retain(UploadTask::is_active);
+        self.upload_modal_error = false;
+    }
+
+    /// Keep the upload list strictly consistent with the active project's actual media items:
+    /// - Switching/opening a different project clears non-active entries from the previous project.
+    /// - Deleting an imported media item from the Project Bin immediately removes its `Done` row.
+    pub fn reconcile_with_project(&mut self, project_epoch: u64, project: &filmcraft_project::Project) {
+        if self.uploads_project_epoch != project_epoch {
+            if self.uploads_project_epoch != 0 {
+                self.uploads.retain(UploadTask::is_active);
+                self.upload_modal_error = false;
+            }
+            self.uploads_project_epoch = project_epoch;
+        }
+        self.uploads.retain(|task| {
+            if !matches!(task.stage, UploadStage::Done) {
+                return true;
+            }
+            if let Some(item_id) = task.item_id {
+                return project.items.contains_key(&item_id);
+            }
+            if let Some(path) = &task.media_path {
+                return project
+                    .items
+                    .values()
+                    .any(|item| item.as_media().is_some_and(|m| matches!(&m.media, filmcraft_project::MediaRef::File { path: p } if p == path)));
+            }
+            true
+        });
     }
 
     /// Update the active original-media pre-caching progress.
@@ -324,6 +399,131 @@ pub fn draw_original_cache_overlay(app: &mut FilmcraftApp, ui: &mut egui::Ui, vi
 
     if switch_to_fluent {
         let _ = crate::menus::invoke(app, ctx, "media.toggleProxies", serde_json::json!({"enabled": true}));
+    }
+}
+
+/// Format a unified status label, text color, and progress bar color for an upload task so
+/// every entry point (full-screen blocking overlay and Upload Media page) stays 100% consistent.
+pub fn upload_task_status_and_color(task: &UploadTask, t: Tokens) -> (String, egui::Color32, egui::Color32) {
+    let fraction = task.fraction();
+    match &task.stage {
+        UploadStage::Queued => (tl!("Waiting in queue…").to_owned(), t.text_dim, t.accent),
+        UploadStage::Uploading => {
+            let pct = (fraction * 100.0).round() as u32;
+            let text = if task.total > 0 {
+                tlf!("Uploading {pct}% ({loaded} / {total})", pct = pct, loaded = format_bytes(task.loaded), total = format_bytes(task.total))
+            } else {
+                tl!("Uploading…").to_owned()
+            };
+            (text, t.text_dim, t.accent)
+        }
+        UploadStage::Optimizing(progress) => {
+            let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+            (tlf!("Optimizing smooth playback {pct}%…", pct = pct), t.accent, t.accent)
+        }
+        UploadStage::Importing => (tl!("Importing into project…").to_owned(), t.text_dim, t.accent),
+        UploadStage::Done => (tl!("Uploaded and optimized").to_owned(), egui::Color32::from_rgb(138, 224, 164), egui::Color32::from_rgb(76, 175, 110)),
+        UploadStage::Failed(err) => (tlf!("Upload failed: {error}", error = err), egui::Color32::from_rgb(255, 160, 154), egui::Color32::from_rgb(220, 86, 82)),
+    }
+}
+
+/// Draw a full-screen blocking modal whenever MAJI TV media is uploading or optimizing so the
+/// user cannot drag unoptimized media onto the timeline, regardless of which entry point started it.
+pub fn draw_upload_blocking_overlay(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if !app.majitv || !app.server_projects.blocks_editing() {
+        return;
+    }
+    let active = app.server_projects.has_active_uploads();
+    if active {
+        ctx.request_repaint_after(std::time::Duration::from_millis(120));
+    }
+    let t = app.tokens;
+    let screen = ctx.content_rect();
+    let tasks: Vec<UploadTask> =
+        app.server_projects.uploads.iter().filter(|task| if active { true } else { matches!(task.stage, UploadStage::Failed(_)) }).take(8).cloned().collect();
+    let mut dismiss = false;
+
+    egui::Area::new(egui::Id::unique("majitv-upload-blocking-overlay")).order(egui::Order::Foreground).fixed_pos(screen.min).interactable(true).show(
+        ctx,
+        |ui| {
+            // Full-screen scrim that absorbs all clicks, drags, and hover events underneath.
+            let (bg_rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+            ui.painter().rect_filled(bg_rect, 0.0, egui::Color32::from_rgba_unmultiplied(10, 12, 16, 195));
+
+            let card_w = (screen.width() - 48.0).clamp(340.0, 560.0);
+            let card_h = (156.0 + tasks.len() as f32 * 64.0).clamp(210.0, (screen.height() - 64.0).max(210.0));
+            let card_rect = egui::Rect::from_center_size(screen.center(), Vec2::new(card_w, card_h));
+            let mut card_ui = ui
+                .new_child(egui::UiBuilder::new().max_rect(card_rect).id_salt("majitv-upload-blocking-card").layout(egui::Layout::top_down(egui::Align::Min)));
+
+            egui::Frame::new()
+                .fill(t.panel_bg)
+                .stroke(Stroke::new(1.0, if active { t.accent } else { egui::Color32::from_rgb(200, 84, 80) }))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(22, 18))
+                .show(&mut card_ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let title = if active { tl!("Uploading and Optimizing Media") } else { tl!("Some Media Could Not Be Processed") };
+                    let subtitle = if active {
+                        tl!("Editing is paused until upload and optimization finish.")
+                    } else {
+                        tl!("Check the errors below, then continue editing.")
+                    };
+                    ui.label(RichText::new(title).font(Tokens::semibold(17.0)).color(t.text));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(subtitle).font(Tokens::ui(12.5)).color(t.text_dim));
+                    ui.add_space(14.0);
+
+                    let list_h = (ui.available_height() - if active { 6.0 } else { 46.0 }).max(72.0);
+                    egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                        for task in &tasks {
+                            let (status_text, text_color, bar_color) = upload_task_status_and_color(task, t);
+                            let fraction = task.fraction();
+                            egui::Frame::new()
+                                .fill(t.control_surface)
+                                .stroke(Stroke::new(1.0, t.separator))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&task.name).font(Tokens::semibold(13.0)).color(t.text));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.label(RichText::new(&status_text).font(Tokens::ui(12.0)).color(text_color));
+                                        });
+                                    });
+                                    ui.add_space(6.0);
+                                    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), egui::Sense::hover());
+                                    ui.painter().rect_filled(bar_rect, 3.0, t.separator);
+                                    let fill_w = match task.stage {
+                                        UploadStage::Done | UploadStage::Importing => bar_rect.width(),
+                                        _ => bar_rect.width() * fraction,
+                                    };
+                                    if fill_w > 0.0 {
+                                        ui.painter().rect_filled(egui::Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())), 3.0, bar_color);
+                                    }
+                                });
+                            ui.add_space(6.0);
+                        }
+                    });
+
+                    if !active {
+                        ui.add_space(10.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = tl!("OK");
+                            let btn = ui.add(egui::Button::new(RichText::new(label).font(Tokens::semibold(13.0)).color(egui::Color32::WHITE)).fill(t.accent));
+                            app.auto.add("uploadModal.dismiss", btn.rect, label);
+                            if btn.clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    }
+                });
+        },
+    );
+
+    if dismiss {
+        app.server_projects.dismiss_upload_modal_error();
     }
 }
 
@@ -477,6 +677,7 @@ fn start_delete(app: &mut FilmcraftApp, ctx: &egui::Context, project_id: String,
 
 /// Apply completed project storage responses during the logic pass.
 pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    app.server_projects.reconcile_with_project(app.session.document_epoch, &app.session.project);
     let drained: Vec<Event> = match app.server_projects.events.lock() {
         Ok(mut queue) => std::mem::take(&mut *queue),
         Err(_) => return,
@@ -975,5 +1176,62 @@ mod tests {
         assert!((app.server_projects.uploads[0].fraction() - 0.5).abs() < 0.001);
         app.server_projects.set_upload_stage(uid, UploadStage::Done);
         assert!(!app.server_projects.has_active_uploads());
+    }
+
+    #[test]
+    fn blocking_overlay_stays_active_through_upload_optimize_and_import_and_syncs_deletion() {
+        let mut project = filmcraft_project::Project::new("Demo");
+        let kind = filmcraft_project::ItemKind::AdjustmentLayer {
+            width: 1280,
+            height: 720,
+            rate: filmcraft_time::FrameRate::FPS_30,
+            duration: filmcraft_time::Tick::from_seconds_f64(1.0),
+        };
+        let kept_id = project.add_item("keep.mp4", filmcraft_project::Label::Iris, kind.clone(), None);
+        let removed_id = project.add_item("remove.mp4", filmcraft_project::Label::Iris, kind, None);
+
+        let mut st = State::default();
+        st.reconcile_with_project(1, &project);
+
+        let u_keep = st.begin_upload_in_stage("keep.mp4".into(), 1000, UploadStage::Queued);
+        let u_rem = st.begin_upload_in_stage("remove.mp4".into(), 2000, UploadStage::Queued);
+        assert!(st.has_active_uploads());
+        assert!(st.blocks_editing());
+
+        st.set_upload_stage(u_keep, UploadStage::Uploading);
+        st.update_upload_progress(u_keep, 1000, 1000);
+        assert!(st.blocks_editing());
+        st.set_upload_stage(u_keep, UploadStage::Optimizing(0.4));
+        assert!(st.blocks_editing());
+        st.set_upload_stage(u_keep, UploadStage::Importing);
+        assert!(st.blocks_editing());
+        st.bind_upload_item(u_keep, Some(kept_id), Some("/server-files/id-keep/keep.mp4".into()));
+        st.set_upload_stage(u_keep, UploadStage::Done);
+        // Second file is still queued, so editing remains blocked.
+        assert!(st.blocks_editing());
+
+        st.bind_upload_item(u_rem, Some(removed_id), Some("/server-files/id-rem/remove.mp4".into()));
+        st.set_upload_stage(u_rem, UploadStage::Done);
+        assert!(!st.has_active_uploads());
+        assert!(!st.blocks_editing());
+        assert_eq!(st.uploads.len(), 2);
+
+        // Deleting `removed_id` from the Media Bin immediately prunes its completed row.
+        project.items.remove(&removed_id);
+        st.reconcile_with_project(1, &project);
+        assert_eq!(st.uploads.len(), 1);
+        assert_eq!(st.uploads[0].name, "keep.mp4");
+
+        // Switching to another project clears previous project's completed rows.
+        st.reconcile_with_project(2, &project);
+        assert!(st.uploads.is_empty());
+
+        // Failed upload keeps the modal open until dismissed.
+        let u_fail = st.begin_upload("broken.mp4".into(), 100);
+        st.set_upload_stage(u_fail, UploadStage::Failed("network".into()));
+        assert!(!st.has_active_uploads());
+        assert!(st.blocks_editing());
+        st.dismiss_upload_modal_error();
+        assert!(!st.blocks_editing());
     }
 }

@@ -80,6 +80,7 @@ impl FilmcraftApp {
         panels::dialogs::show(self, &ctx);
         panels::file_dialogs::show_overwrite(self, &ctx);
         updates_ui::show(self, ui);
+        crate::server_projects::draw_upload_blocking_overlay(self, &ctx);
         if !self.ui.show_status_bar {
             return;
         }

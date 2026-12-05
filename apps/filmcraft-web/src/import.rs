@@ -104,20 +104,43 @@ async fn import_path(path: String, bin: u64) -> Result<Value, String> {
 }
 
 /// Import browser files (no copies): returns `{items, errors, paths}`.
+///
+/// In MAJI TV server-storage mode, every entry point (double-clicking the Media Bin, Upload Media
+/// page, File -> Import, or window drag-and-drop) runs through this exact blocking sequence:
+///   1. Queue all files up front so the full-screen blocking modal covers the entire batch.
+///   2. Upload each file to the server with real-time byte progress.
+///   3. Await 720p smooth-editing proxy optimization to finish BEFORE importing into the bin.
+///   4. Import the item, bind its `ItemId` to the upload task (for deletion sync), attach the 720p
+///      proxy, and flush the updated `.fcproj` back to the server.
 pub async fn import_files(files: Vec<web_sys::File>) -> Value {
     // Capture once per batch: navigation while prewarming must not redirect pending imports.
     let bin = on_ui(|w, _| w.app.import_bin().0).await;
     let mut items = Vec::new();
     let mut errors = Vec::new();
     let mut paths = Vec::new();
-    for f in files {
+    let server_mode = crate::server_storage::enabled();
+    let queued_ids: Vec<Option<u64>> = if server_mode {
+        let meta: Vec<(String, u64)> = files.iter().map(|f| (f.name(), f.size().max(0.0) as u64)).collect();
+        crate::server_storage::queue_upload_tasks(&meta).await.into_iter().map(Some).collect()
+    } else {
+        vec![None; files.len()]
+    };
+
+    for (f, queued_id) in files.into_iter().zip(queued_ids) {
         let name = f.name();
-        let size = f.size() as u64;
-        let (uploaded, path) = if crate::server_storage::enabled() {
-            match crate::server_storage::upload_media_file_tracked(&f).await {
+        let size = f.size().max(0.0) as u64;
+        let (uploaded, path, ready_proxy_path) = if let Some(upload_id) = queued_id {
+            match crate::server_storage::upload_media_file_for_task(upload_id, &f).await {
                 Ok(info) => {
                     let server_path = info.path.clone();
-                    (Some(info), server_path)
+                    let proxy_status = info.proxy.get("status").and_then(Value::as_str).unwrap_or("skipped");
+                    let ready_proxy = if matches!(proxy_status, "queued" | "running" | "ready") {
+                        crate::server_storage::wait_for_server_proxy(Some(upload_id), &info.file_id, &name, info.proxy.clone()).await
+                    } else {
+                        None
+                    };
+                    crate::server_storage::set_upload_stage(upload_id, filmcraft_ui_egui::server_projects::UploadStage::Importing);
+                    (Some(info), server_path, ready_proxy)
                 }
                 Err(error) => {
                     errors.push(json!(error));
@@ -125,7 +148,7 @@ pub async fn import_files(files: Vec<web_sys::File>) -> Value {
                 }
             }
         } else {
-            (None, fs::register_blob(&name, f.clone().into()))
+            (None, fs::register_blob(&name, f.clone().into()), None)
         };
         prewarm(&path, size).await;
         match import_path(path.clone(), bin).await {
@@ -136,15 +159,14 @@ pub async fn import_files(files: Vec<web_sys::File>) -> Value {
                 items.extend(imported_items);
                 if let Some(info) = uploaded {
                     if file_errors.is_empty() {
-                        crate::server_storage::request_immediate_save();
-                        let proxy_status = info.proxy.get("status").and_then(Value::as_str).unwrap_or("skipped");
-                        if let Some(item_id) = first_item_id
-                            && matches!(proxy_status, "queued" | "running" | "ready")
+                        crate::server_storage::bind_upload_item(info.upload_id, first_item_id, Some(info.path.clone()));
+                        if let (Some(item_id), Some(proxy_path)) = (first_item_id, ready_proxy_path)
+                            && let Err(err) = crate::server_storage::attach_proxy_to_item(item_id, &proxy_path).await
                         {
-                            crate::server_storage::spawn_proxy_watcher(Some(info.upload_id), info.file_id, item_id, name.clone(), info.proxy);
-                        } else {
-                            crate::server_storage::finish_upload_task(info.upload_id, &name, Ok(()));
+                            log::warn!("attach 720p proxy {proxy_path} to item {item_id}: {err}");
                         }
+                        crate::server_storage::request_immediate_save();
+                        crate::server_storage::finish_upload_task(info.upload_id, &name, Ok(()));
                     } else {
                         let msg = file_errors.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
                         crate::server_storage::finish_upload_task(info.upload_id, &name, Err(msg));
@@ -216,7 +238,7 @@ pub fn take_files(files: Vec<web_sys::File>) {
                 crate::post(move |w, _| w.app.status(e));
             }
         }
-        if !media.is_empty() && !on_ui(|w, _| w.app.awaiting_project()).await {
+        if !media.is_empty() && !on_ui(|w, _| w.app.awaiting_project() || w.app.server_projects.blocks_editing()).await {
             import_files(media).await;
         }
     });

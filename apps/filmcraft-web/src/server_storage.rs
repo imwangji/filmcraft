@@ -495,20 +495,47 @@ pub struct UploadedMedia {
     pub proxy: Value,
 }
 
-/// Upload a local browser `File` to the server's `files` directory with real-time XHR byte progress,
-/// returning `(upload_id, file_id, server_virtual_path, initial_proxy_status)`.
-pub async fn upload_media_file_tracked(file: &web_sys::File) -> Result<UploadedMedia, String> {
+/// Register a batch of files in `Queued` state up front so the blocking modal shows the entire
+/// batch without flickering between consecutive files.
+pub async fn queue_upload_tasks(files: &[(String, u64)]) -> Vec<u64> {
+    let entries: Vec<(String, u64)> = files.to_vec();
+    on_ui(move |w, _| {
+        // Insert in reverse order because `begin_upload_in_stage` prepends at index 0.
+        let mut ids = vec![0u64; entries.len()];
+        for (idx, (name, total)) in entries.into_iter().enumerate().rev() {
+            ids[idx] = w.app.server_projects.begin_upload_in_stage(name, total, UploadStage::Queued);
+        }
+        ids
+    })
+    .await
+}
+
+/// Bind an upload task to its imported project item id and server media path so deleting that
+/// item from the Media Bin automatically prunes its completed row from the Upload page.
+pub fn bind_upload_item(upload_id: u64, item_id: Option<u64>, media_path: Option<String>) {
+    let item_id = item_id.map(filmcraft_engine::project::ItemId);
+    crate::post(move |w, _| w.app.server_projects.bind_upload_item(upload_id, item_id, media_path));
+}
+
+/// Update an upload task's current stage.
+pub fn set_upload_stage(upload_id: u64, stage: UploadStage) {
+    crate::post(move |w, _| w.app.server_projects.set_upload_stage(upload_id, stage));
+}
+
+/// Upload a local browser `File` for an already-registered `upload_id` with real-time XHR progress.
+pub async fn upload_media_file_for_task(upload_id: u64, file: &web_sys::File) -> Result<UploadedMedia, String> {
     let language = i18n::current();
     let display_name = file.name();
     let total = file.size().max(0.0) as u64;
-    let task_name = display_name.clone();
-    let upload_id = on_ui(move |w, _| w.app.server_projects.begin_upload(task_name, total)).await;
     let uploading = i18n::fmt(language.tr("Uploading {name}…"), &[("name", &display_name)]);
-    crate::post(move |w, _| w.app.status(uploading));
+    crate::post(move |w, _| {
+        w.app.server_projects.set_upload_stage(upload_id, UploadStage::Uploading);
+        w.app.status(uploading);
+    });
     match upload_media_file_xhr(file, upload_id, &display_name, total, language).await {
         Ok((file_id, server_path, proxy)) => {
             fs::register_blob_at(&server_path, file.clone().into());
-            crate::post(move |w, _| w.app.server_projects.set_upload_stage(upload_id, UploadStage::Importing));
+            bind_upload_item(upload_id, None, Some(server_path.clone()));
             Ok(UploadedMedia { upload_id, file_id, path: server_path, proxy })
         }
         Err(error) => {
@@ -519,6 +546,15 @@ pub async fn upload_media_file_tracked(file: &web_sys::File) -> Result<UploadedM
             Err(message)
         }
     }
+}
+
+/// Upload a local browser `File` to the server's `files` directory with real-time XHR byte progress,
+/// returning `(upload_id, file_id, server_virtual_path, initial_proxy_status)`.
+pub async fn upload_media_file_tracked(file: &web_sys::File) -> Result<UploadedMedia, String> {
+    let display_name = file.name();
+    let total = file.size().max(0.0) as u64;
+    let upload_id = on_ui(move |w, _| w.app.server_projects.begin_upload(display_name, total)).await;
+    upload_media_file_for_task(upload_id, file).await
 }
 
 /// Finish an upload task after `file.import` (and optional proxy generation) completes or fails.
@@ -544,61 +580,54 @@ pub async fn upload_media_file(file: &web_sys::File) -> Result<String, String> {
     Ok(uploaded.path)
 }
 
-/// Poll a newly uploaded video's 720p proxy job and attach it to `item_id` once ready.
-pub fn spawn_proxy_watcher(upload_id: Option<u64>, file_id: String, item_id: u64, name: String, initial_proxy: Value) {
-    spawn_local(async move {
-        let language = i18n::current();
-        let mut proxy = initial_proxy;
-        for _ in 0..900 {
-            let status = proxy.get("status").and_then(Value::as_str).unwrap_or("skipped");
-            match status {
-                "ready" => {
-                    if let (Some(p_path), Some(p_url), Some(p_bytes)) =
-                        (proxy.get("path").and_then(Value::as_str), proxy.get("url").and_then(Value::as_str), proxy.get("bytes").and_then(Value::as_u64))
-                    {
-                        fs::register_remote(p_path, p_url.to_owned(), p_bytes);
-                        crate::proxy_cache::ensure_cached(p_path.to_owned(), p_url.to_owned(), p_bytes);
-                        crate::import::prewarm(p_path, p_bytes).await;
-                        if let Err(err) = attach_proxy_to_item(item_id, p_path).await {
-                            log::warn!("attach 720p proxy {p_path} to item {item_id}: {err}");
-                        } else {
-                            request_immediate_save();
-                        }
-                    }
-                    if let Some(uid) = upload_id {
-                        finish_upload_task(uid, &name, Ok(()));
-                    }
-                    return;
+/// Wait synchronously (blocking the upload batch) until the server finishes generating the 720p
+/// editing proxy for `file_id`, updating live optimization progress along the way. Returns the
+/// ready proxy virtual path once registered and prewarmed, or `None` if skipped/failed.
+pub async fn wait_for_server_proxy(upload_id: Option<u64>, file_id: &str, name: &str, initial_proxy: Value) -> Option<String> {
+    let language = i18n::current();
+    let mut proxy = initial_proxy;
+    for _ in 0..1800 {
+        let status = proxy.get("status").and_then(Value::as_str).unwrap_or("skipped");
+        match status {
+            "ready" => {
+                if let (Some(p_path), Some(p_url), Some(p_bytes)) =
+                    (proxy.get("path").and_then(Value::as_str), proxy.get("url").and_then(Value::as_str), proxy.get("bytes").and_then(Value::as_u64))
+                {
+                    fs::register_remote(p_path, p_url.to_owned(), p_bytes);
+                    crate::proxy_cache::ensure_cached(p_path.to_owned(), p_url.to_owned(), p_bytes);
+                    crate::import::prewarm(p_path, p_bytes).await;
+                    return Some(p_path.to_owned());
                 }
-                "queued" | "running" => {
-                    let progress = proxy.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                return None;
+            }
+            "queued" | "running" => {
+                let progress = proxy.get("progress").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+                let pct = (progress * 100.0).round() as u32;
+                let pct_str = pct.to_string();
+                let status_line = if pct > 0 {
+                    i18n::fmt(language.tr("Optimizing {name} ({pct}%)…"), &[("name", name), ("pct", &pct_str)])
+                } else {
+                    i18n::fmt(language.tr("Optimizing {name}…"), &[("name", name)])
+                };
+                crate::post(move |w, _| {
                     if let Some(uid) = upload_id {
-                        crate::post(move |w, _| w.app.server_projects.set_upload_stage(uid, UploadStage::Optimizing(progress)));
+                        w.app.server_projects.set_upload_stage(uid, UploadStage::Optimizing(progress));
                     }
-                    fs::sleep(800).await;
-                    match fetch_proxy_status(&file_id, language).await {
-                        Ok(next) => proxy = next,
-                        Err(err) => {
-                            log::warn!("poll proxy status {file_id}: {err:?}");
-                            if let Some(uid) = upload_id {
-                                finish_upload_task(uid, &name, Ok(()));
-                            }
-                            return;
-                        }
+                    w.app.status(status_line);
+                });
+                fs::sleep(500).await;
+                match fetch_proxy_status(file_id, language).await {
+                    Ok(next) => proxy = next,
+                    Err(err) => {
+                        log::warn!("poll proxy status {file_id}: {err:?}");
+                        return None;
                     }
-                }
-                _ => {
-                    if let Some(uid) = upload_id {
-                        finish_upload_task(uid, &name, Ok(()));
-                    }
-                    return;
                 }
             }
+            _ => return None,
         }
-        if let Some(uid) = upload_id {
-            finish_upload_task(uid, &name, Ok(()));
-        }
-    });
+    }
+    None
 }
 
 async fn fetch_proxy_status(file_id: &str, language: Language) -> Result<Value, JsValue> {
@@ -615,7 +644,7 @@ async fn ensure_server_proxy(file_id: &str, language: Language) -> Result<Value,
     Ok(payload["proxy"].clone())
 }
 
-async fn attach_proxy_to_item(item_id: u64, proxy_path: &str) -> Result<(), String> {
+pub async fn attach_proxy_to_item(item_id: u64, proxy_path: &str) -> Result<(), String> {
     for force in [false, true] {
         for _ in 0..400 {
             let path = proxy_path.to_owned();
@@ -649,7 +678,7 @@ fn server_file_id(path: &str) -> Option<&str> {
 
 async fn attach_missing_proxies_for_open_project() {
     let language = i18n::current();
-    let missing: Vec<(u64, String, String)> = on_ui(|w, _| {
+    let missing: Vec<(u64, String, String, String)> = on_ui(|w, _| {
         w.app
             .session
             .project
@@ -662,16 +691,38 @@ async fn attach_missing_proxies_for_open_project() {
                 }
                 let filmcraft_engine::project::MediaRef::File { path } = &media.media else { return None };
                 let file_id = server_file_id(path)?.to_owned();
-                Some((item.id.0, file_id, item.name.clone()))
+                Some((item.id.0, file_id, item.name.clone(), path.clone()))
             })
             .collect()
     })
     .await;
-    for (item_id, file_id, name) in missing {
+    for (item_id, file_id, name, media_path) in missing {
         if let Ok(proxy) = ensure_server_proxy(&file_id, language).await {
             let status = proxy.get("status").and_then(Value::as_str).unwrap_or("skipped");
             if matches!(status, "ready" | "queued" | "running") {
-                spawn_proxy_watcher(None, file_id, item_id, name, proxy);
+                let upload_id = if matches!(status, "queued" | "running") {
+                    let task_name = name.clone();
+                    let path_for_bind = media_path.clone();
+                    let uid = on_ui(move |w, _| {
+                        let uid = w.app.server_projects.begin_upload_in_stage(task_name, 0, UploadStage::Optimizing(0.0));
+                        w.app.server_projects.bind_upload_item(uid, Some(filmcraft_engine::project::ItemId(item_id)), Some(path_for_bind));
+                        uid
+                    })
+                    .await;
+                    Some(uid)
+                } else {
+                    None
+                };
+                if let Some(proxy_path) = wait_for_server_proxy(upload_id, &file_id, &name, proxy).await {
+                    if let Err(err) = attach_proxy_to_item(item_id, &proxy_path).await {
+                        log::warn!("attach 720p proxy {proxy_path} to item {item_id}: {err}");
+                    } else {
+                        request_immediate_save();
+                    }
+                }
+                if let Some(uid) = upload_id {
+                    finish_upload_task(uid, &name, Ok(()));
+                }
             }
         }
     }

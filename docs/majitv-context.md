@@ -24,11 +24,12 @@
    - 点 **`打开工程`** 时，如还没有任何工程，下面列表区保持**干净空白**（不要写一大段空状态提示）；已有工程时列出工程名、时间、大小及 **`打开`** / **`删除`**（二次确认）按钮，右上角保留 **`导入本机工程…`** 用于上传外部 `.fcproj`。
 3. **新建工程必须先起名字**
    - 无论在项目页点 **`新建工程`**，还是在编辑器点 **`文件 ▸ 新建 ▸ 项目…`**，都必须弹出简洁的起名界面并自动聚焦输入框，用户填入名称后点击 **`创建`**（或按回车）才创建并进入剪辑；名称为空时禁止静默生成“未命名”。
-4. **导入即上传，必须有明确的上传界面与实时进度反馈**
-   - 顶部 **`导入`** 模式在 MAJI TV 版里是专门的 **`上传素材`** 页面：
-     - 大号点击/拖拽上传区 + **`选择文件上传`** 按钮 + **`去剪辑`** 按钮；
-     - 选择文件后留在上传页展示实时字节级进度条、百分比、已上传大小（如 `上传中 45%（12.3 MB / 27.4 MB）`），完整展示 `上传中 → 正在导入素材箱… → 已上传并导入`（或明确报错）；
-     - 在编辑页直接拖拽文件或通过 **`文件 ▸ 导入…`** 导入时，底部状态栏同样实时汇报上传百分比。
+4. **上传与优化全流程阻塞剪辑，绝不允许剪未优化素材**
+   - 顶部 **`导入`** 模式在 MAJI TV 版里是专门的 **`上传素材`** 页面，同时用户也可以通过**双击资源库**、**资源库右键导入**、**菜单 `文件 ▸ 导入…`**、**拖拽文件进窗口**上传素材。
+   - 无论从哪个入口上传，都必须严格按 **`上传原片 → 等待服务器 720p 流畅代理优化完成 → 导入并挂接代理 → 自动保存到服务器`** 顺序执行，期间弹出**全屏阻塞进度遮罩**禁止一切剪辑与快捷操作，绝不允许在优化未完成时把素材拉进时间线。
+5. **同一功能多入口交互必须完全一致（核心原则）**
+   - 无论用户从哪个入口触发同一操作（如双击资源库上传、导入页上传、菜单导入、拖拽文件），其**交互流程、阻塞提示、进度文案、结果反馈和状态同步必须完全一致**，区别仅在于入口位置不同。
+   - 跨视图状态必须以真实工程数据为准：在资源库删除了某个已导入素材后，切回导入/上传页时对应的已完成记录必须同步消失，绝不允许残留已删资源的幽灵条目。
 
 ---
 
@@ -162,7 +163,8 @@ py -3 .\Start-Majitv.py
 - `ad89ec2c` `MAJI-14`: Add 720p server proxies and Original playback caching UI (Issue #1, `docs/majitv-proxy-design.md`)
 - `4c8fd2d1` `MAJI-15`: Add WebCodecs decoder LRU pool and playhead lookahead pre-warming (Issue #2, `docs/majitv-fragmented-clips-design.md`)
 - `b9a91588` `MAJI-16`: Optimize WebCodecs real-time scrubbing, WASM foreground frame pumping, OPFS local 720p proxy cache, and 0.5s proxy GOP (Issue #3, `docs/majitv-scrub-and-local-cache-design.md`)
-- `MAJI-17`: Auto-save MAJI TV server projects after edits, imports, proxy attaches, and before tab unload (Issue #4, `docs/majitv-server-autosave-design.md`)
+- `63c4f49b` `MAJI-17`: Auto-save MAJI TV server projects after edits, imports, proxy attaches, and before tab unload (Issue #4, `docs/majitv-server-autosave-design.md`)
+- `MAJI-18`: Block editing with full-screen modal during upload + 720p optimization and keep upload history synced with project media deletions across all entry points (Issue #5, `docs/majitv-upload-blocking-design.md`)
 
 > 仓库根目录有一个用户本地测试音频文件（未跟踪），提交时务必只 `git add` 本次需求相关文件，切勿 `git add -A`。
 
