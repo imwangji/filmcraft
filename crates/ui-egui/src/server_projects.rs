@@ -163,13 +163,23 @@ impl State {
     }
 
     /// Register a batch item in `Queued` (or `Optimizing`) stage so the blocking modal shows the
-    /// full batch without flickering between files.
+    /// full batch without flickering between files. Active tasks are never truncated.
     pub fn begin_upload_in_stage(&mut self, name: String, total: u64, stage: UploadStage) -> u64 {
         let id = self.next_upload_id;
         self.next_upload_id += 1;
         self.uploads.insert(0, UploadTask { id, name, loaded: 0, total, stage, item_id: None, media_path: None });
-        if self.uploads.len() > 50 {
-            self.uploads.truncate(50);
+        const MAX_HISTORY: usize = 500;
+        if self.uploads.len() > MAX_HISTORY {
+            let mut excess = self.uploads.len() - MAX_HISTORY;
+            // Drop oldest finished entries from the tail, never dropping active tasks.
+            let mut idx = self.uploads.len();
+            while excess > 0 && idx > 0 {
+                idx -= 1;
+                if !self.uploads[idx].is_active() {
+                    self.uploads.remove(idx);
+                    excess -= 1;
+                }
+            }
         }
         id
     }
@@ -427,6 +437,20 @@ pub fn upload_task_status_and_color(task: &UploadTask, t: Tokens) -> (String, eg
     }
 }
 
+/// Order all tasks shown in the blocking upload/optimization modal:
+/// currently processing (`Uploading` / `Optimizing` / `Importing`) first, then `Queued`,
+/// then `Failed`, then `Done`, preserving relative order inside each group with no item cap.
+pub fn modal_upload_tasks(uploads: &[UploadTask], active: bool) -> Vec<UploadTask> {
+    let mut tasks: Vec<UploadTask> = uploads.iter().filter(|task| if active { true } else { matches!(task.stage, UploadStage::Failed(_)) }).cloned().collect();
+    tasks.sort_by_key(|task| match task.stage {
+        UploadStage::Uploading | UploadStage::Optimizing(_) | UploadStage::Importing => 0u8,
+        UploadStage::Queued => 1u8,
+        UploadStage::Failed(_) => 2u8,
+        UploadStage::Done => 3u8,
+    });
+    tasks
+}
+
 /// Draw a full-screen blocking modal whenever MAJI TV media is uploading or optimizing so the
 /// user cannot drag unoptimized media onto the timeline, regardless of which entry point started it.
 pub fn draw_upload_blocking_overlay(app: &mut FilmcraftApp, ctx: &egui::Context) {
@@ -439,73 +463,105 @@ pub fn draw_upload_blocking_overlay(app: &mut FilmcraftApp, ctx: &egui::Context)
     }
     let t = app.tokens;
     let screen = ctx.content_rect();
-    let tasks: Vec<UploadTask> =
-        app.server_projects.uploads.iter().filter(|task| if active { true } else { matches!(task.stage, UploadStage::Failed(_)) }).take(8).cloned().collect();
+    let tasks = modal_upload_tasks(&app.server_projects.uploads, active);
+    let total_count = tasks.len();
+    let done_count = tasks.iter().filter(|task| matches!(task.stage, UploadStage::Done)).count();
     let mut dismiss = false;
 
-    egui::Area::new(egui::Id::unique("majitv-upload-blocking-overlay")).order(egui::Order::Foreground).fixed_pos(screen.min).interactable(true).show(
-        ctx,
-        |ui| {
-            // Full-screen scrim that absorbs all clicks, drags, and hover events underneath.
-            let (bg_rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
-            ui.painter().rect_filled(bg_rect, 0.0, egui::Color32::from_rgba_unmultiplied(10, 12, 16, 195));
+    // Layer 1: full-screen scrim in its own Area so it blocks background clicks/drags without
+    // interfering with ScrollArea wheel or scrollbar drag events inside the modal card.
+    egui::Area::new(egui::Id::unique("majitv-upload-blocking-scrim")).order(egui::Order::Foreground).fixed_pos(screen.min).interactable(true).show(ctx, |ui| {
+        let (bg_rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+        ui.painter().rect_filled(bg_rect, 0.0, egui::Color32::from_rgba_unmultiplied(10, 12, 16, 195));
+    });
 
-            let card_w = (screen.width() - 48.0).clamp(340.0, 560.0);
-            let card_h = (156.0 + tasks.len() as f32 * 64.0).clamp(210.0, (screen.height() - 64.0).max(210.0));
-            let card_rect = egui::Rect::from_center_size(screen.center(), Vec2::new(card_w, card_h));
-            let mut card_ui = ui
-                .new_child(egui::UiBuilder::new().max_rect(card_rect).id_salt("majitv-upload-blocking-card").layout(egui::Layout::top_down(egui::Align::Min)));
+    let card_w = (screen.width() - 48.0).clamp(360.0, 620.0);
+    let max_card_h = (screen.height() * 0.78).clamp(240.0, (screen.height() - 64.0).max(240.0));
+    let desired_h = 152.0 + tasks.len() as f32 * 64.0 + if active { 0.0 } else { 42.0 };
+    let card_h = desired_h.clamp(210.0, max_card_h);
+    let list_h = (card_h - 104.0 - if active { 0.0 } else { 42.0 }).max(96.0);
 
+    // Layer 2: centered modal card in a separate Foreground Area painted on top of the scrim.
+    egui::Area::new(egui::Id::unique("majitv-upload-blocking-card"))
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .fixed_pos(screen.center())
+        .interactable(true)
+        .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(t.panel_bg)
                 .stroke(Stroke::new(1.0, if active { t.accent } else { egui::Color32::from_rgb(200, 84, 80) }))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(22, 18))
-                .show(&mut card_ui, |ui| {
-                    ui.set_width(ui.available_width());
+                .show(ui, |ui| {
+                    ui.set_width(card_w - 44.0);
                     let title = if active { tl!("Uploading and Optimizing Media") } else { tl!("Some Media Could Not Be Processed") };
                     let subtitle = if active {
                         tl!("Editing is paused until upload and optimization finish.")
                     } else {
                         tl!("Check the errors below, then continue editing.")
                     };
-                    ui.label(RichText::new(title).font(Tokens::semibold(17.0)).color(t.text));
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(subtitle).font(Tokens::ui(12.5)).color(t.text_dim));
-                    ui.add_space(14.0);
-
-                    let list_h = (ui.available_height() - if active { 6.0 } else { 46.0 }).max(72.0);
-                    egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
-                        for task in &tasks {
-                            let (status_text, text_color, bar_color) = upload_task_status_and_color(task, t);
-                            let fraction = task.fraction();
-                            egui::Frame::new()
-                                .fill(t.control_surface)
-                                .stroke(Stroke::new(1.0, t.separator))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(12, 8))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(&task.name).font(Tokens::semibold(13.0)).color(t.text));
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            ui.label(RichText::new(&status_text).font(Tokens::ui(12.0)).color(text_color));
-                                        });
-                                    });
-                                    ui.add_space(6.0);
-                                    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), egui::Sense::hover());
-                                    ui.painter().rect_filled(bar_rect, 3.0, t.separator);
-                                    let fill_w = match task.stage {
-                                        UploadStage::Done | UploadStage::Importing => bar_rect.width(),
-                                        _ => bar_rect.width() * fraction,
-                                    };
-                                    if fill_w > 0.0 {
-                                        ui.painter().rect_filled(egui::Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())), 3.0, bar_color);
-                                    }
-                                });
-                            ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(title).font(Tokens::semibold(17.0)).color(t.text));
+                        if active && total_count > 0 {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(tlf!("Completed {done} / {total}", done = done_count, total = total_count))
+                                        .font(Tokens::semibold(13.0))
+                                        .color(t.accent),
+                                );
+                            });
                         }
                     });
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(subtitle).font(Tokens::ui(12.5)).color(t.text_dim));
+                    ui.add_space(12.0);
+
+                    let sb_vis = if tasks.len() > 5 {
+                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+                    } else {
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                    };
+                    egui::ScrollArea::vertical()
+                        .id_salt("majitv-upload-modal-scroll")
+                        .max_height(list_h)
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(sb_vis)
+                        .show(ui, |ui| {
+                            for task in &tasks {
+                                let (status_text, text_color, bar_color) = upload_task_status_and_color(task, t);
+                                let fraction = task.fraction();
+                                egui::Frame::new()
+                                    .fill(t.control_surface)
+                                    .stroke(Stroke::new(1.0, t.separator))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(&task.name).font(Tokens::semibold(13.0)).color(t.text));
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(RichText::new(&status_text).font(Tokens::ui(12.0)).color(text_color));
+                                            });
+                                        });
+                                        ui.add_space(6.0);
+                                        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), egui::Sense::hover());
+                                        ui.painter().rect_filled(bar_rect, 3.0, t.separator);
+                                        let fill_w = match task.stage {
+                                            UploadStage::Done | UploadStage::Importing => bar_rect.width(),
+                                            _ => bar_rect.width() * fraction,
+                                        };
+                                        if fill_w > 0.0 {
+                                            ui.painter().rect_filled(
+                                                egui::Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
+                                                3.0,
+                                                bar_color,
+                                            );
+                                        }
+                                    });
+                                ui.add_space(6.0);
+                            }
+                        });
 
                     if !active {
                         ui.add_space(10.0);
@@ -519,8 +575,7 @@ pub fn draw_upload_blocking_overlay(app: &mut FilmcraftApp, ctx: &egui::Context)
                         });
                     }
                 });
-        },
-    );
+        });
 
     if dismiss {
         app.server_projects.dismiss_upload_modal_error();
@@ -1233,5 +1288,27 @@ mod tests {
         assert!(st.blocks_editing());
         st.dismiss_upload_modal_error();
         assert!(!st.blocks_editing());
+    }
+
+    #[test]
+    fn large_folder_batch_is_not_truncated_and_modal_surfaces_active_tasks_first() {
+        let mut st = State::default();
+        let mut ids = Vec::new();
+        for i in (0..80).rev() {
+            ids.push(st.begin_upload_in_stage(format!("folder/clip_{i:02}.mp4"), 1000, UploadStage::Queued));
+        }
+        ids.reverse();
+        assert_eq!(st.uploads.len(), 80);
+
+        for id in &ids[..10] {
+            st.set_upload_stage(*id, UploadStage::Done);
+        }
+        st.set_upload_stage(ids[10], UploadStage::Optimizing(0.45));
+
+        let ordered = modal_upload_tasks(&st.uploads, true);
+        assert_eq!(ordered.len(), 80);
+        assert_eq!(ordered[0].id, ids[10]);
+        assert!(matches!(ordered[1].stage, UploadStage::Queued));
+        assert!(matches!(ordered[79].stage, UploadStage::Done));
     }
 }

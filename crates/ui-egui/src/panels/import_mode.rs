@@ -224,38 +224,42 @@ fn show_majitv_upload(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         child.add_space(8.0);
 
         let uploads = app.server_projects.uploads.clone();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut child, |ui| {
-            for task in &uploads {
-                let fraction = task.fraction();
-                let (status_text, text_color, bar_color) = upload_task_status_and_color(task, t);
+        egui::ScrollArea::vertical()
+            .id_salt("majitv-upload-page-scroll")
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .show(&mut child, |ui| {
+                for task in &uploads {
+                    let fraction = task.fraction();
+                    let (status_text, text_color, bar_color) = upload_task_status_and_color(task, t);
 
-                egui::Frame::new()
-                    .fill(t.control_surface)
-                    .stroke(egui::Stroke::new(1.0, t.separator))
-                    .corner_radius(egui::CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(&task.name).font(Tokens::semibold(13.5)).color(t.text));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(egui::RichText::new(&status_text).font(Tokens::ui(12.0)).color(text_color));
+                    egui::Frame::new()
+                        .fill(t.control_surface)
+                        .stroke(egui::Stroke::new(1.0, t.separator))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(&task.name).font(Tokens::semibold(13.5)).color(t.text));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(egui::RichText::new(&status_text).font(Tokens::ui(12.0)).color(text_color));
+                                });
                             });
+                            ui.add_space(6.0);
+                            let (bar_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+                            ui.painter().rect_filled(bar_rect, 3.0, t.separator);
+                            let fill_w = match task.stage {
+                                UploadStage::Done | UploadStage::Importing => bar_rect.width(),
+                                _ => bar_rect.width() * fraction,
+                            };
+                            if fill_w > 0.0 {
+                                ui.painter().rect_filled(Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_rect.height())), 3.0, bar_color);
+                            }
                         });
-                        ui.add_space(6.0);
-                        let (bar_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
-                        ui.painter().rect_filled(bar_rect, 3.0, t.separator);
-                        let fill_w = match task.stage {
-                            UploadStage::Done | UploadStage::Importing => bar_rect.width(),
-                            _ => bar_rect.width() * fraction,
-                        };
-                        if fill_w > 0.0 {
-                            ui.painter().rect_filled(Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_rect.height())), 3.0, bar_color);
-                        }
-                    });
-                ui.add_space(6.0);
-            }
-        });
+                    ui.add_space(6.0);
+                }
+            });
     }
 
     if trigger_clear {

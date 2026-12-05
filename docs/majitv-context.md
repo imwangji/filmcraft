@@ -165,7 +165,8 @@ py -3 .\Start-Majitv.py
 - `b9a91588` `MAJI-16`: Optimize WebCodecs real-time scrubbing, WASM foreground frame pumping, OPFS local 720p proxy cache, and 0.5s proxy GOP (Issue #3, `docs/majitv-scrub-and-local-cache-design.md`)
 - `63c4f49b` `MAJI-17`: Auto-save MAJI TV server projects after edits, imports, proxy attaches, and before tab unload (Issue #4, `docs/majitv-server-autosave-design.md`)
 - `b470394c` `MAJI-18`: Block editing with full-screen modal during upload + 720p optimization and keep upload history synced with project media deletions across all entry points (Issue #5, `docs/majitv-upload-blocking-design.md`)
-- `MAJI-19`: Support recursive folder import across Upload page, File menu, Media Bin context menu, and drag-and-drop with nested project bins (Issue #6, `docs/majitv-folder-import-design.md`)
+- `b7977ccd` `MAJI-19`: Support recursive folder import across Upload page, File menu, Media Bin context menu, and drag-and-drop with nested project bins (Issue #6, `docs/majitv-folder-import-design.md`)
+- `MAJI-20`: Remove upload modal 8-item/50-item truncation, separate scrim/card areas for scrollable list with visible scrollbar, and show total batch progress (Issue #7)
 
 > 仓库根目录有一个用户本地测试音频文件（未跟踪），提交时务必只 `git add` 本次需求相关文件，切勿 `git add -A`。
 
