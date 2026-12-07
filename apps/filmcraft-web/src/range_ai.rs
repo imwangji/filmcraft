@@ -20,11 +20,11 @@ pub(crate) fn install_hooks(app: &mut FilmcraftApp) {
             done(prepare_video(&url, language).await.map_err(|error| browser_error(error, language, "Could not download the generated MP4.")));
         });
     }));
-    app.hooks.packaging_analyze = Some(Box::new(|body, done| {
+    app.hooks.packaging_analyze = Some(Box::new(|endpoint, body, done| {
         let language = i18n::current();
         spawn_local(async move {
             done(
-                request_packaging_analyzer(body, language)
+                request_packaging_analyzer(&endpoint, body, language)
                     .await
                     .map_err(|error| browser_error(error, language, "Could not reach the local AI packaging analyzer.")),
             );
@@ -32,13 +32,18 @@ pub(crate) fn install_hooks(app: &mut FilmcraftApp) {
     }));
 }
 
-async fn request_packaging_analyzer(body: Value, language: Language) -> Result<Value, JsValue> {
+async fn request_packaging_analyzer(endpoint: &str, body: Value, language: Language) -> Result<Value, JsValue> {
+    let url = match endpoint {
+        "analyze" => "/api/v1/packaging-analyzer/analyze",
+        "analyze-range" => "/api/v1/packaging-analyzer/analyze-range",
+        _ => return Err(JsValue::from_str(language.tr("Invalid AI packaging analyzer endpoint."))),
+    };
     let window = web_sys::window().ok_or_else(|| JsValue::from_str(language.tr("Browser window unavailable")))?;
     let init = web_sys::RequestInit::new();
     init.set_mode(web_sys::RequestMode::SameOrigin);
     init.set_method("POST");
     init.set_body(&JsValue::from_str(&body.to_string()));
-    let request = web_sys::Request::new_with_str_and_init("/api/v1/packaging-analyzer/analyze", &init)?;
+    let request = web_sys::Request::new_with_str_and_init(url, &init)?;
     request.headers().set("Content-Type", "application/json")?;
     let response: web_sys::Response = JsFuture::from(window.fetch_with_request(&request)).await?.dyn_into()?;
     let status = response.status().to_string();
@@ -47,7 +52,8 @@ async fn request_packaging_analyzer(body: Value, language: Language) -> Result<V
     let parsed: Result<Value, _> = serde_json::from_str(&text);
     if !response.ok() {
         if let Ok(ref value) = parsed
-            && let Some(msg) = value.get("error").or_else(|| value.get("detail")).and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+            && let Some(msg) =
+                value.get("message").or_else(|| value.get("error")).or_else(|| value.get("detail")).and_then(Value::as_str).filter(|s| !s.trim().is_empty())
         {
             return Err(JsValue::from_str(msg));
         }

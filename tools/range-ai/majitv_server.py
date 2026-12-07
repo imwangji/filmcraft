@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 import gateway
+import range_transcribe
 import storage
 
 API = "/api/v1/range-ai"
@@ -392,27 +393,49 @@ class Handler(SimpleHTTPRequestHandler):
                 raise gateway.Failure("请求内容不是有效的 JSON。", 400) from None
             if not isinstance(parsed, dict) or not isinstance(parsed.get("text"), str) or not parsed["text"].strip():
                 raise gateway.Failure("缺少可分析的字幕或口播文本。", 400)
-            _ensure_analyzer_online(base)
-            req = Request(
-                f"{base}/api/analyze",
-                data=raw_body,
-                method="POST",
-                headers={"Content-Type": "application/json; charset=utf-8"},
-            )
+            status, resp_bytes = self._forward_analyzer_post(base, raw_body)
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(resp_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(resp_bytes)
+            return
+
+        if sub == "/analyze-range" and self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                raise gateway.Failure("请求类型须为 application/json。", 415)
+            length = self.read_content_length(256 * 1024)
+            raw_body = self.read_exact(length)
             try:
-                with _direct_opener().open(req, timeout=45) as resp:
-                    resp_bytes = resp.read()
-                    status = resp.status
-            except HTTPError as exc:
-                err_bytes = exc.read()
-                try:
-                    err_obj = json.loads(err_bytes.decode("utf-8"))
-                    msg = err_obj.get("error") or err_obj.get("message") or f"分析服务返回 HTTP {exc.code}。"
-                except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
-                    msg = f"分析服务返回 HTTP {exc.code}。"
-                raise gateway.Failure(str(msg), exc.code if 400 <= exc.code < 500 else 502) from None
-            except (URLError, OSError):
-                raise gateway.Failure(f"无法连接 AI 剪辑与包装分析服务（{base}）。", 502) from None
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise gateway.Failure("请求内容不是有效的 JSON。", 400) from None
+            if not isinstance(parsed, dict):
+                raise gateway.Failure("请求内容必须是 JSON 对象。", 400)
+            title = parsed.get("title") if isinstance(parsed.get("title"), str) and parsed.get("title").strip() else "FilmCraft 序列"
+            save_flag = bool(parsed.get("save", True))
+            range_start_ms = parsed.get("range_start_ms")
+            range_end_ms = parsed.get("range_end_ms")
+            segments = parsed.get("segments")
+            srt_text = range_transcribe.transcribe_range(
+                self.server.storage,
+                segments,
+                range_start_ms,
+                range_end_ms,
+            )
+            analyze_payload = json.dumps(
+                {"title": title, "text": srt_text, "is_srt": True, "save": save_flag},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            status, resp_bytes = self._forward_analyzer_post(base, analyze_payload)
+            try:
+                result_obj = json.loads(resp_bytes.decode("utf-8"))
+                if isinstance(result_obj, dict):
+                    result_obj["transcribed_srt"] = srt_text
+                    resp_bytes = json.dumps(result_obj, ensure_ascii=False).encode("utf-8")
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                pass
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(resp_bytes)))
@@ -450,6 +473,28 @@ class Handler(SimpleHTTPRequestHandler):
             return self.stream_video(f"{base}/api/clip/{case_id}.mp4", allow_range=True)
 
         raise gateway.Failure("找不到这个 AI 剪辑分析接口。", 404)
+
+    def _forward_analyzer_post(self, base: str, raw_body: bytes) -> tuple[int, bytes]:
+        _ensure_analyzer_online(base)
+        req = Request(
+            f"{base}/api/analyze",
+            data=raw_body,
+            method="POST",
+            headers={"Content-Type": "application/json; charset=utf-8"},
+        )
+        try:
+            with _direct_opener().open(req, timeout=60) as resp:
+                return resp.status, resp.read()
+        except HTTPError as exc:
+            err_bytes = exc.read()
+            try:
+                err_obj = json.loads(err_bytes.decode("utf-8"))
+                msg = err_obj.get("error") or err_obj.get("message") or f"分析服务返回 HTTP {exc.code}。"
+            except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+                msg = f"分析服务返回 HTTP {exc.code}。"
+            raise gateway.Failure(str(msg), exc.code if 400 <= exc.code < 500 else 502) from None
+        except (URLError, OSError):
+            raise gateway.Failure(f"无法连接 AI 剪辑与包装分析服务（{base}）。", 502) from None
 
     def stream_video(self, url, *, allow_range):
         headers = {}

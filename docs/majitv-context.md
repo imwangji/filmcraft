@@ -168,7 +168,8 @@ py -3 .\Start-Majitv.py
 - `b7977ccd` `MAJI-19`: Support recursive folder import across Upload page, File menu, Media Bin context menu, and drag-and-drop with nested project bins (Issue #6, `docs/majitv-folder-import-design.md`)
 - `fc85c4c8` `MAJI-20`: Remove upload modal 8-item/50-item truncation, separate scrim/card areas for scrollable list with visible scrollbar, and show total batch progress (Issue #7)
 - `e05807b3` `MAJI-21`: Cap in-flight WASM background thumbnail jobs and WebCodecs background decoders to prevent decoder-pool thrashing livelock after bulk folder uploads (Issue #8)
-- `MAJI-22`: Integrate local AI editing & packaging analyzer (`127.0.0.1:8766`) via same-origin proxy `/api/v1/packaging-analyzer/*`, unified timeline right-click `AI 剪辑建议` (`timeline.aiEditingAdvice`) entry across ruler/clip/gap + Markers menu, and dockable `PanelKind::AiAdvice` panel with SRT extraction, colored timeline markers, one-click 120% host punch-in, and editor checklists (Issue #9, `docs/majitv-ai-editing-advice-design.md`)
+- `6aa27171` `MAJI-22`: Integrate local AI editing & packaging analyzer (`127.0.0.1:8766`) via same-origin proxy `/api/v1/packaging-analyzer/*`, unified timeline right-click `AI 剪辑建议` (`timeline.aiEditingAdvice`) entry across ruler/clip/gap + Markers menu, and dockable `PanelKind::AiAdvice` panel with SRT extraction, colored timeline markers, one-click 120% host punch-in, and editor checklists (Issue #9, `docs/majitv-ai-editing-advice-design.md`)
+- `MAJI-23`: Send only timeline clip file IDs & timestamps (`POST /api/v1/packaging-analyzer/analyze-range`) when no captions/transcript exist; server cuts range audio from already-uploaded `files/` with ffmpeg, transcribes locally with GPU `faster-whisper-large-v3-turbo`, forwards timeline-aligned SRT to `127.0.0.1:8766`, and aligns all `API-CONTRACT.md` response field aliases (Issue #10)
 
 > 仓库根目录有一个用户本地测试音频文件（未跟踪），提交时务必只 `git add` 本次需求相关文件，切勿 `git add -A`。
 

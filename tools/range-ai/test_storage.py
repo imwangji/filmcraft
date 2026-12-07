@@ -431,6 +431,134 @@ class ServerApiTests(unittest.TestCase):
             mock.server_close()
             mock_thread.join(timeout=3)
 
+    def test_analyze_range_cuts_server_file_by_timestamps_and_forwards_srt(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from unittest import mock as umock
+        import range_transcribe
+
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.skipTest("ffmpeg is not available")
+
+        # Generate a 3-second synthetic MP4 with audio and upload it to server storage.
+        src = Path(self.tmp.name) / "talk.mp4"
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=3:size=320x180:rate=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=3",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                str(src),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        status, _, uploaded_raw = self.request("POST", "/api/v1/storage/files?name=talk.mp4", body=src.read_bytes())
+        self.assertEqual(status, 201)
+        file_id = json.loads(uploaded_raw)["file"]["id"]
+
+        seen_payloads = []
+
+        class MockAnalyzer(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/health":
+                    body = json.dumps({"status": "ok"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_error(404)
+
+            def do_POST(self):
+                if self.path == "/api/analyze":
+                    n = int(self.headers.get("Content-Length", "0"))
+                    payload = json.loads(self.rfile.read(n).decode("utf-8"))
+                    seen_payloads.append(payload)
+                    body = json.dumps({
+                        "analysis_id": "range-demo",
+                        "title": payload["title"],
+                        "input_format": "srt",
+                        "summary": {"total_sentences": 1, "action_sentences": 1, "breather_sentences": 0},
+                        "sentences": [{"index": 1, "start_ms": 10000, "end_ms": 12000, "text": "自动识别的口播", "needs_action": True, "primary_technique": "host_punch_in", "primary_short": "推近放大", "primary_color": "#f59e0b"}],
+                    }, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_error(404)
+
+        mock_srv = HTTPServer(("127.0.0.1", 0), MockAnalyzer)
+        mock_thread = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        mock_thread.start()
+        prev_url = os.environ.get("FILMCRAFT_PACKAGING_ANALYZER_URL")
+        os.environ["FILMCRAFT_PACKAGING_ANALYZER_URL"] = f"http://127.0.0.1:{mock_srv.server_address[1]}"
+        try:
+            # Verify timestamp-offset SRT formatting and ffmpeg audio extraction with mocked Whisper output.
+            def fake_transcribe(wav_path: Path, range_start_ms: int) -> str:
+                self.assertTrue(wav_path.is_file())
+                self.assertGreater(wav_path.stat().st_size, 1000)
+                return f"1\n{range_transcribe.format_srt_timestamp(range_start_ms)} --> {range_transcribe.format_srt_timestamp(range_start_ms + 2000)}\n自动识别的口播\n"
+
+            with umock.patch.object(range_transcribe, "transcribe_wav_to_srt", side_effect=fake_transcribe):
+                req_body = json.dumps({
+                    "title": "自动语音识别测试",
+                    "range_start_ms": 10000,
+                    "range_end_ms": 12000,
+                    "save": False,
+                    "segments": [{
+                        "file_id": file_id,
+                        "media_path": f"/server-files/{file_id}/talk.mp4",
+                        "source_in_sec": 0.5,
+                        "duration_sec": 2.0,
+                        "timeline_offset_sec": 0.0,
+                        "speed": 1.0,
+                    }],
+                }, ensure_ascii=False).encode("utf-8")
+                status, _, data = self.request("POST", "/api/v1/packaging-analyzer/analyze-range", body=req_body, headers={"Content-Type": "application/json"})
+                self.assertEqual(status, 200)
+                analyzed = json.loads(data)
+                self.assertEqual(analyzed["analysis_id"], "range-demo")
+                self.assertIn("00:00:10,000 --> 00:00:12,000", analyzed["transcribed_srt"])
+                self.assertEqual(len(seen_payloads), 1)
+                self.assertTrue(seen_payloads[0]["is_srt"])
+
+            # Invalid file_id must be rejected cleanly.
+            bad_body = json.dumps({
+                "range_start_ms": 0,
+                "range_end_ms": 2000,
+                "segments": [{"file_id": "../escape", "source_in_sec": 0.0, "duration_sec": 2.0, "timeline_offset_sec": 0.0, "speed": 1.0}],
+            }).encode("utf-8")
+            status, _, _ = self.request("POST", "/api/v1/packaging-analyzer/analyze-range", body=bad_body, headers={"Content-Type": "application/json"})
+            self.assertEqual(status, 400)
+        finally:
+            if prev_url is None:
+                os.environ.pop("FILMCRAFT_PACKAGING_ANALYZER_URL", None)
+            else:
+                os.environ["FILMCRAFT_PACKAGING_ANALYZER_URL"] = prev_url
+            mock_srv.shutdown()
+            mock_srv.server_close()
+            mock_thread.join(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main()

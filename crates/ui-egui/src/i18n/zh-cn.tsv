@@ -3957,3 +3957,7 @@
 	No active sequence.	当前没有打开的序列。
 	Invalid sentence time range for punch-in.	该句时间范围无效，无法应用推近放大。
 	No unlocked video clip found at this sentence's time range.	该句时间点上没有可编辑的视频片段。
+	Invalid AI packaging analyzer endpoint.	无效的 AI 包装分析接口地址。
+	Extracting range audio on server and transcribing speech…	正在按时间戳从服务端原片提取音频、识别口播并生成剪辑建议…
+	No clips or captions found in the selected In/Out range. Place media on the timeline or paste script / SRT below.	当前 I/O 区间内没有可分析的素材或字幕，请先将素材放到时间线上，或在下方粘贴口播稿 / SRT。
+	Server-side range audio transcription is available in the MAJI TV web server edition. Please paste script or SRT below.	按时间戳自动识别原片口播需连接 MAJI TV 服务端；桌面离线模式请先转写或直接粘贴口播稿 / SRT。

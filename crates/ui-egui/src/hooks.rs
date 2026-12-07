@@ -114,8 +114,9 @@ pub struct HostHooks {
 
 /// Callback delivered when an asynchronous packaging analysis request finishes.
 pub type PackagingAnalyzeDone = Box<dyn FnOnce(Result<serde_json::Value, String>)>;
-/// Transport hook sending a JSON payload to `/api/v1/packaging-analyzer/analyze`.
-pub type PackagingAnalyzeRequest = Box<dyn Fn(serde_json::Value, PackagingAnalyzeDone)>;
+/// Transport hook sending `(endpoint, json_body)` to `/api/v1/packaging-analyzer/<endpoint>`
+/// (`"analyze"` or `"analyze-range"`).
+pub type PackagingAnalyzeRequest = Box<dyn Fn(String, serde_json::Value, PackagingAnalyzeDone)>;
 
 /// Callback delivered when an asynchronous server storage request finishes.
 pub type ServerStorageDone<T> = Box<dyn FnOnce(Result<T, String>)>;

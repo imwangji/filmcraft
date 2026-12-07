@@ -14,9 +14,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use egui::{Align, Color32, Layout, Rect, RichText, Stroke};
-use filmcraft_project::ItemId;
+use filmcraft_project::{ItemId, ItemKind, MediaRef, Project};
 use filmcraft_time::{TICKS_PER_SECOND, Tick, TimeDisplay, format_time};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::Value;
 use serde_json::json;
@@ -32,13 +32,13 @@ const MARKER_AUTHOR: &str = "AI Packaging";
 /// The 8 packaging techniques defined by `API-CONTRACT.md`, in display order.
 const TECHNIQUES: [(&str, &str, &str); 8] = [
     ("host_punch_in", "Punch-In", "#f59e0b"),
-    ("broll_cutaway", "B-Roll", "#3b82f6"),
-    ("news_interview_clip", "Interview", "#10b981"),
-    ("documentary_film_clip", "Documentary", "#8b5cf6"),
-    ("graphic_diagram_mg", "MG / Graphic", "#ec4899"),
-    ("key_text_emphasis", "Key Text", "#06b6d4"),
-    ("social_screenshot_card", "Card", "#ef4444"),
-    ("none_breather", "Breather", "#6b7280"),
+    ("ae_kinetic_text", "Key Text", "#ec4899"),
+    ("broll_stock", "B-Roll", "#38bdf8"),
+    ("real_interview_news", "Interview", "#ef4444"),
+    ("documentary_film", "Documentary", "#a855f7"),
+    ("motion_graphics", "MG / Graphic", "#6366f1"),
+    ("pip_overlay_card", "Card", "#10b981"),
+    ("clean_host_aroll", "Breather", "#64748b"),
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,6 +82,7 @@ pub struct State {
     input_text: String,
     input_is_srt: bool,
     show_input: bool,
+    analyzing_audio: bool,
     tab: Tab,
     filter: TechniqueFilter,
     doc: Option<AnalysisDoc>,
@@ -91,7 +92,19 @@ pub struct State {
     expanded_refs: HashSet<String>,
 }
 
-/// Top-level JSON response from `POST /api/analyze`.
+/// A lightweight timeline clip slice inside `[mark_in, mark_out]` sent to the server
+/// so it can cut and transcribe already-uploaded files without re-uploading media.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RangeSegment {
+    pub file_id: String,
+    pub media_path: String,
+    pub source_in_sec: f64,
+    pub duration_sec: f64,
+    pub timeline_offset_sec: f64,
+    pub speed: f64,
+}
+
+/// Top-level JSON response from `POST /api/analyze` or `POST /api/v1/packaging-analyzer/analyze-range`.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct AnalysisDoc {
@@ -100,6 +113,7 @@ pub struct AnalysisDoc {
     pub input_format: String,
     pub total_duration_ms: u64,
     pub total_duration_tc: String,
+    pub transcribed_srt: String,
     pub summary: AnalysisSummary,
     pub editor_checklists: EditorChecklists,
     pub sentences: Vec<SentenceAdvice>,
@@ -148,6 +162,7 @@ pub struct SentenceAdvice {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct SecondaryTechnique {
+    #[serde(alias = "code")]
     pub technique: String,
     pub label: String,
     pub short: String,
@@ -157,7 +172,9 @@ pub struct SecondaryTechnique {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct AeTemplate {
+    #[serde(alias = "title")]
     pub name: String,
+    #[serde(alias = "purpose")]
     pub source: String,
     pub url: String,
 }
@@ -174,8 +191,12 @@ pub struct LocalTemplate {
 #[serde(default)]
 pub struct ReferenceExample {
     pub case_id: String,
+    #[serde(alias = "pattern_name")]
     pub title: String,
+    #[serde(alias = "clip_url")]
     pub video_url: String,
+    pub time_tc: String,
+    pub visual_chain: Vec<String>,
     pub reason: String,
 }
 
@@ -192,7 +213,9 @@ pub struct EditorChecklists {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ChecklistMediaItem {
+    #[serde(alias = "start_tc")]
     pub timecode: String,
+    #[serde(alias = "text")]
     pub sentence: String,
     pub search_terms: Vec<String>,
     pub action: String,
@@ -201,8 +224,10 @@ pub struct ChecklistMediaItem {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ChecklistAeMgItem {
+    #[serde(alias = "start_tc")]
     pub timecode: String,
     pub technique: String,
+    #[serde(alias = "text")]
     pub sentence: String,
     pub action: String,
     pub keywords: Vec<String>,
@@ -212,7 +237,9 @@ pub struct ChecklistAeMgItem {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ChecklistPunchInItem {
+    #[serde(alias = "start_tc")]
     pub timecode: String,
+    #[serde(alias = "text")]
     pub sentence: String,
     pub action: String,
     pub sfx_cue: String,
@@ -266,8 +293,19 @@ pub fn open_for_current_range(app: &mut FilmcraftApp, ctx: &egui::Context) -> Re
         app.ai_advice.show_input = false;
         submit_analysis(app, ctx);
     } else {
-        app.ai_advice.show_input = true;
-        app.ui.status = tl!("No captions or transcript in the In/Out range yet. Paste script or SRT in the AI Editing Advice panel.").to_owned();
+        let segments = collect_range_segments(&app.session, range.start, range.end);
+        let server_segments: Vec<RangeSegment> = segments.into_iter().filter(|s| !s.file_id.is_empty()).collect();
+        if !server_segments.is_empty() && app.hooks.packaging_analyze.is_some() {
+            app.ai_advice.show_input = false;
+            submit_range_analysis(app, ctx, range, server_segments);
+        } else if !server_segments.is_empty() {
+            app.ai_advice.show_input = true;
+            app.ui.status =
+                tl!("Server-side range audio transcription is available in the MAJI TV web server edition. Please paste script or SRT below.").to_owned();
+        } else {
+            app.ai_advice.show_input = true;
+            app.ui.status = tl!("No clips or captions found in the selected In/Out range. Place media on the timeline or paste script / SRT below.").to_owned();
+        }
     }
     Ok(())
 }
@@ -281,10 +319,15 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
     match rx.try_recv() {
         Ok(Ok(doc)) => {
             app.ai_advice.pending = None;
+            app.ai_advice.analyzing_audio = false;
             app.ai_advice.error = None;
             app.ai_advice.filter = TechniqueFilter::All;
             app.ai_advice.checked_tasks.clear();
             app.ai_advice.expanded_refs.clear();
+            if !doc.transcribed_srt.trim().is_empty() {
+                app.ai_advice.input_text = doc.transcribed_srt.clone();
+                app.ai_advice.input_is_srt = true;
+            }
             let count = doc.sentences.len();
             let action = doc.summary.action_sentences;
             app.ai_advice.doc = Some(doc);
@@ -293,12 +336,14 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
         }
         Ok(Err(error)) => {
             app.ai_advice.pending = None;
+            app.ai_advice.analyzing_audio = false;
             app.ai_advice.error = Some(error.clone());
             app.ui.status = error;
             ctx.request_repaint();
         }
         Err(TryRecvError::Disconnected) => {
             app.ai_advice.pending = None;
+            app.ai_advice.analyzing_audio = false;
             let error = tl!("AI packaging analyzer request stopped unexpectedly.").to_owned();
             app.ai_advice.error = Some(error.clone());
             app.ui.status = error;
@@ -335,7 +380,12 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         child.add_space(16.0);
         child.horizontal(|ui| {
             ui.spinner();
-            ui.label(RichText::new(tl!("Analyzing editing & packaging suggestions…")).font(Tokens::semibold(12.5)).color(t.text));
+            let headline = if app.ai_advice.analyzing_audio {
+                tl!("Extracting range audio on server and transcribing speech…")
+            } else {
+                tl!("Analyzing editing & packaging suggestions…")
+            };
+            ui.label(RichText::new(headline).font(Tokens::semibold(12.5)).color(t.text));
         });
         child.label(RichText::new(tl!("Calling local AI packaging analyzer (127.0.0.1:8766).")).size(11.5).color(t.text_dim));
         return;
@@ -763,7 +813,11 @@ fn draw_sentence_card(
                     ui,
                     |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(&ex.title).font(Tokens::semibold(11.5)).color(t.text));
+                            let heading = if !ex.title.is_empty() { ex.title.as_str() } else { ex.case_id.as_str() };
+                            ui.label(RichText::new(heading).font(Tokens::semibold(11.5)).color(t.text));
+                            if !ex.time_tc.is_empty() {
+                                ui.label(RichText::new(&ex.time_tc).font(Tokens::mono(10.5)).color(t.text_dim));
+                            }
                             if !ex.case_id.is_empty() {
                                 let open = ui.add(egui::Button::new(RichText::new(tl!("Open Reference Clip")).size(11.0).color(t.hot_text)).frame(false));
                                 app.auto.add_response(&format!("aiAdvice.sentence.{}.ref.{ri}.open", s.index), &open, tl!("Open Reference Clip"));
@@ -773,6 +827,9 @@ fn draw_sentence_card(
                                 }
                             }
                         });
+                        if !ex.visual_chain.is_empty() {
+                            ui.label(RichText::new(ex.visual_chain.join(" → ")).size(11.0).color(t.text_dim));
+                        }
                         if !ex.reason.is_empty() {
                             ui.label(RichText::new(&ex.reason).size(11.0).color(t.text_dim));
                         }
@@ -1004,12 +1061,14 @@ fn submit_analysis(app: &mut FilmcraftApp, ctx: &egui::Context) {
         "save": true,
     });
     app.ai_advice.error = None;
+    app.ai_advice.analyzing_audio = false;
 
     if let Some(hook) = &app.hooks.packaging_analyze {
         let (tx, rx) = mpsc::channel();
         let ctx_clone = ctx.clone();
         app.ai_advice.pending = Some(rx);
         hook(
+            "analyze".to_owned(),
             payload,
             Box::new(move |result| {
                 let parsed = result.and_then(|value| {
@@ -1039,6 +1098,129 @@ fn submit_analysis(app: &mut FilmcraftApp, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     {
         app.ai_advice.error = Some(tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned());
+    }
+}
+
+fn submit_range_analysis(app: &mut FilmcraftApp, ctx: &egui::Context, range: RangeAnchor, segments: Vec<RangeSegment>) {
+    let payload = json!({
+        "title": active_title(app),
+        "range_start_ms": tick_to_ms(range.start),
+        "range_end_ms": tick_to_ms(range.end),
+        "save": true,
+        "segments": segments,
+    });
+    app.ai_advice.error = None;
+    app.ai_advice.analyzing_audio = true;
+    if let Some(hook) = &app.hooks.packaging_analyze {
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        app.ai_advice.pending = Some(rx);
+        hook(
+            "analyze-range".to_owned(),
+            payload,
+            Box::new(move |result| {
+                let parsed = result.and_then(|value| {
+                    serde_json::from_value::<AnalysisDoc>(value).map_err(|e| tlf!("Invalid AI packaging analyzer response: {error}", error = e.to_string()))
+                });
+                let _ = tx.send(parsed);
+                ctx_clone.request_repaint();
+            }),
+        );
+    }
+}
+
+fn resolve_media_path(project: &Project, item: ItemId, depth: usize) -> Option<String> {
+    if depth > 16 {
+        return None;
+    }
+    let proj_item = project.item(item)?;
+    match &proj_item.kind {
+        ItemKind::Media(clip) => match &clip.media {
+            MediaRef::File { path } => Some(path.clone()),
+            MediaRef::Generator(_) => None,
+        },
+        ItemKind::Subclip { parent, .. } => resolve_media_path(project, *parent, depth + 1),
+        _ => None,
+    }
+}
+
+fn parse_server_file_id(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/server-files/")?;
+    let id = rest.split('/').next()?;
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+/// Collect lightweight file-ID + timestamp slices for clips overlapping `[start, end)`.
+///
+/// Prefers enabled, unmuted audio tracks; if none overlap `[start, end)`, falls back to
+/// enabled video tracks (for video clips with embedded audio). Deduplicates identical
+/// source slices across linked tracks so the server only mixes each audio slice once.
+pub fn collect_range_segments(session: &filmcraft_engine::Session, start: Tick, end: Tick) -> Vec<RangeSegment> {
+    let Some(seq) = session.active_sequence() else {
+        return Vec::new();
+    };
+    if end <= start {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, u64, u64, u64)> = HashSet::new();
+    collect_segments_from_tracks(&session.project, &seq.audio_tracks, true, start, end, &mut out, &mut seen);
+    if out.is_empty() {
+        collect_segments_from_tracks(&session.project, &seq.video_tracks, false, start, end, &mut out, &mut seen);
+    }
+    out.sort_by(|a, b| a.timeline_offset_sec.total_cmp(&b.timeline_offset_sec));
+    out
+}
+
+fn collect_segments_from_tracks(
+    project: &Project,
+    tracks: &[filmcraft_project::Track],
+    check_muted: bool,
+    start: Tick,
+    end: Tick,
+    out: &mut Vec<RangeSegment>,
+    seen: &mut HashSet<(String, u64, u64, u64)>,
+) {
+    for tr in tracks {
+        if !tr.enabled || (check_muted && tr.muted) {
+            continue;
+        }
+        for it in &tr.items {
+            if !it.enabled || it.reverse || it.frame_hold.is_some() || it.speed <= 0.0 {
+                continue;
+            }
+            let it_end = it.end();
+            if it_end <= start || it.start >= end {
+                continue;
+            }
+            let Some(media_path) = resolve_media_path(project, it.item, 0) else {
+                continue;
+            };
+            let ov_start = it.start.max(start);
+            let ov_end = it_end.min(end);
+            let dur = ov_end - ov_start;
+            if dur <= Tick::ZERO {
+                continue;
+            }
+            let offset_in_clip = ov_start - it.start;
+            let source_in = it.source_in + Tick(((offset_in_clip.0 as f64) * it.speed).round() as i64);
+            let timeline_offset = ov_start - start;
+            let file_id = parse_server_file_id(&media_path).unwrap_or_default();
+            let key =
+                (if file_id.is_empty() { media_path.clone() } else { file_id.clone() }, tick_to_ms(source_in), tick_to_ms(dur), tick_to_ms(timeline_offset));
+            if !seen.insert(key) {
+                continue;
+            }
+            out.push(RangeSegment {
+                file_id,
+                media_path,
+                source_in_sec: source_in.seconds().max(0.0),
+                duration_sec: dur.seconds(),
+                timeline_offset_sec: timeline_offset.seconds().max(0.0),
+                speed: it.speed,
+            });
+        }
     }
 }
 
@@ -1552,5 +1734,79 @@ mod tests {
         assert!(session.undo().is_some());
         let seq_after_undo = session.active_sequence().unwrap();
         assert_eq!(seq_after_undo.video_tracks[0].items.len(), 1);
+    }
+
+    #[test]
+    fn collects_timestamp_only_segments_for_server_files_in_io_range() {
+        let mut session = test_session();
+        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
+        let seq_id = session.state.active_sequence.unwrap();
+        let matte_id = session.execute("file.newColorMatte", json!({"name": "host.mp4", "color": "#223344"})).unwrap()["item"].as_u64().unwrap();
+        session
+            .execute(
+                "timeline.place",
+                json!({"item": matte_id, "track": "V1", "time": Tick::from_seconds_f64(10.0).0, "duration": Tick::from_seconds_f64(30.0).0}),
+            )
+            .unwrap();
+        {
+            let proj = std::sync::Arc::make_mut(&mut session.project);
+            if let Some(item) = proj.items.get_mut(&ItemId(matte_id))
+                && let ItemKind::Media(clip) = &mut item.kind
+            {
+                clip.media = MediaRef::File { path: "/server-files/20261207-120000-abcdef01/host.mp4".into() };
+            }
+            let seq = proj.sequence_mut(seq_id).unwrap();
+            let clip = &mut seq.video_tracks[0].items[0];
+            clip.start = Tick::from_seconds_f64(10.0);
+            clip.duration = Tick::from_seconds_f64(30.0);
+            clip.source_in = Tick::from_seconds_f64(5.0);
+        }
+
+        // Select [15s, 25s] inside the [10s, 40s] clip -> source_in = 5 + (15 - 10) = 10s, duration = 10s, offset = 0s
+        let segs = collect_range_segments(&session, Tick::from_seconds_f64(15.0), Tick::from_seconds_f64(25.0));
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].file_id, "20261207-120000-abcdef01");
+        assert!((segs[0].source_in_sec - 10.0).abs() < 1e-3);
+        assert!((segs[0].duration_sec - 10.0).abs() < 1e-3);
+        assert!((segs[0].timeline_offset_sec - 0.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn deserializes_live_api_contract_aliases() {
+        let payload = json!({
+            "analysis_id": "20261207-live",
+            "title": "Live",
+            "input_format": "srt",
+            "transcribed_srt": "1\n00:00:10,000 --> 00:00:14,000\n你好世界\n",
+            "editor_checklists": {
+                "broll_to_find": [{"sentence_id": "S0001", "start_tc": "00:00:10.000", "text": "你好世界", "search_terms": ["city skyline"]}],
+                "ae_mg_tasks": [{"sentence_id": "S0001", "start_tc": "00:00:10.000", "technique": "AE 特效字幕", "keywords": ["世界"], "action": "弹出字卡"}],
+                "punch_in_cues": [{"sentence_id": "S0002", "start_tc": "00:00:15.000", "text": "重点"}]
+            },
+            "sentences": [{
+                "index": 1,
+                "sentence_id": "S0001",
+                "start_ms": 10000,
+                "end_ms": 14000,
+                "start_tc": "00:00:10.000",
+                "end_tc": "00:00:14.000",
+                "text": "你好世界",
+                "needs_action": true,
+                "primary_technique": "ae_kinetic_text",
+                "primary_short": "AE花字",
+                "primary_color": "#ec4899",
+                "secondary_techniques": [{"code": "pip_overlay_card", "label": "侧边资料浮窗", "color": "#10b981"}],
+                "ae_templates": [{"id": "sb-1", "title": "Kinetic Type", "purpose": "大字卡", "url": "https://example.com"}],
+                "reference_examples": [{"case_id": "C01", "pattern_name": "开篇大字", "time_tc": "00:00:02–00:00:05", "clip_url": "/api/clip/C01.mp4", "visual_chain": ["中景", "大字"]}]
+            }]
+        });
+        let doc: AnalysisDoc = serde_json::from_value(payload).unwrap();
+        assert!(doc.transcribed_srt.contains("你好世界"));
+        assert_eq!(doc.editor_checklists.broll_to_find[0].timecode, "00:00:10.000");
+        assert_eq!(doc.editor_checklists.broll_to_find[0].sentence, "你好世界");
+        assert_eq!(doc.sentences[0].secondary_techniques[0].technique, "pip_overlay_card");
+        assert_eq!(doc.sentences[0].ae_templates[0].name, "Kinetic Type");
+        assert_eq!(doc.sentences[0].reference_examples[0].title, "开篇大字");
+        assert_eq!(doc.sentences[0].reference_examples[0].visual_chain.len(), 2);
     }
 }
