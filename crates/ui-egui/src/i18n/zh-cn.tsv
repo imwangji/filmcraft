@@ -3961,3 +3961,17 @@
 	Extracting range audio on server and transcribing speech…	正在按时间戳从服务端原片提取音频、识别口播并生成剪辑建议…
 	No clips or captions found in the selected In/Out range. Place media on the timeline or paste script / SRT below.	当前 I/O 区间内没有可分析的素材或字幕，请先将素材放到时间线上，或在下方粘贴口播稿 / SRT。
 	Server-side range audio transcription is available in the MAJI TV web server edition. Please paste script or SRT below.	按时间戳自动识别原片口播需连接 MAJI TV 服务端；桌面离线模式请先转写或直接粘贴口播稿 / SRT。
+	Analyze I/O	分析 I/O
+	Sync Markers	同步标记
+	Export .md	导出 .md
+	Script	口播稿
+	I/O	区间
+	Packaging {action} / {total} sentences	需包装 {action} / 共 {total} 句
+	NOW	当前
+	+ Marker	+ 标记
+	Punch-In 120%	推近 120%
+	Details ▸	详情 ▸
+	Hide Details ▾	收起详情 ▾
+	References ({count}) ▸	参考案例 ({count}) ▸
+	Hide References ({count}) ▾	收起参考 ({count}) ▾
+	Why: {reason}	思路：{reason}

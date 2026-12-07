@@ -170,7 +170,9 @@ py -3 .\Start-Majitv.py
 - `e05807b3` `MAJI-21`: Cap in-flight WASM background thumbnail jobs and WebCodecs background decoders to prevent decoder-pool thrashing livelock after bulk folder uploads (Issue #8)
 - `6aa27171` `MAJI-22`: Integrate local AI editing & packaging analyzer (`127.0.0.1:8766`) via same-origin proxy `/api/v1/packaging-analyzer/*`, unified timeline right-click `AI 剪辑建议` (`timeline.aiEditingAdvice`) entry across ruler/clip/gap + Markers menu, and dockable `PanelKind::AiAdvice` panel with SRT extraction, colored timeline markers, one-click 120% host punch-in, and editor checklists (Issue #9, `docs/majitv-ai-editing-advice-design.md`)
 - `b3efc8aa` `MAJI-23`: Send only timeline clip file IDs & timestamps (`POST /api/v1/packaging-analyzer/analyze-range`) when no captions/transcript exist; server cuts range audio from already-uploaded `files/` with ffmpeg, transcribes locally with GPU `faster-whisper-large-v3-turbo`, forwards timeline-aligned SRT to `127.0.0.1:8766`, and aligns all `API-CONTRACT.md` response field aliases (Issue #10)
-- `MAJI-24`: Upgrade MAJI TV web Chinese typography to dual-weight `NotoSansSC-Medium.otf` (body) + `NotoSansSC-Bold.otf` (semibold/medium headings & buttons) with optical `FontTweak` baseline/scale alignment and versioned font URLs (Issue #11)
+- `2e3e8fd1` `MAJI-24`: Upgrade MAJI TV web Chinese typography to dual-weight `NotoSansSC-Medium.otf` (body) + `NotoSansSC-Bold.otf` (semibold/medium headings & buttons) with optical `FontTweak` baseline/scale alignment and versioned font URLs (Issue #11)
+- `9a72e3c2` `MAJI-25`: Require GitHub Issues and regression checklists for every bug and companion-service fix (Issue #12)
+- `MAJI-26`: Redesign AI Editing Advice panel with segmented tabs, proportional technique bar, 3px color-coded cards, prominent action callouts, progressive disclosure for rationale/SFX/templates/references, slim 1-line breathers, and collapsible checklist groups with progress counters (Issue #13)
 
 > 仓库根目录有一个用户本地测试音频文件（未跟踪），提交时务必只 `git add` 本次需求相关文件，切勿 `git add -A`。
 
