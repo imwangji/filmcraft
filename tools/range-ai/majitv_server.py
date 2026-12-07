@@ -16,6 +16,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 import gateway
 import range_transcribe
+import source_planner
 import storage
 
 API = "/api/v1/range-ai"
@@ -471,6 +472,57 @@ class Handler(SimpleHTTPRequestHandler):
             if not ANALYZER_ID.fullmatch(case_id):
                 raise gateway.Failure("无效的参考片段编号。", 400)
             return self.stream_video(f"{base}/api/clip/{case_id}.mp4", allow_range=True)
+
+        if sub == "/source-plan" and self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                raise gateway.Failure("请求类型须为 application/json。", 415)
+            length = self.read_content_length(ANALYZER_BODY_LIMIT)
+            raw_body = self.read_exact(length)
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise gateway.Failure("请求内容不是有效的 JSON。", 400) from None
+            if not isinstance(parsed, dict):
+                raise gateway.Failure("请求内容必须是 JSON 对象。", 400)
+            title = parsed.get("title") if isinstance(parsed.get("title"), str) and parsed.get("title").strip() else "FilmCraft 工程"
+            text = parsed.get("text") if isinstance(parsed.get("text"), str) else ""
+            transcribed_srt = ""
+            if not text.strip():
+                segments = parsed.get("segments")
+                range_start_ms = parsed.get("range_start_ms")
+                range_end_ms = parsed.get("range_end_ms")
+                if not segments:
+                    raise gateway.Failure("缺少可分析的整片口播文本或时间线素材时间戳。", 400)
+                transcribed_srt = range_transcribe.transcribe_range(
+                    self.server.storage,
+                    segments,
+                    range_start_ms,
+                    range_end_ms,
+                )
+                text = transcribed_srt
+            plan = source_planner.generate_source_plan(title, text, transcribed_srt=transcribed_srt)
+            return self.json(plan)
+
+        if sub.startswith("/source-plan/") and sub.endswith(".md") and self.command in {"GET", "HEAD"}:
+            plan_id = sub.removeprefix("/source-plan/").removesuffix(".md")
+            if not ANALYZER_ID.fullmatch(plan_id):
+                raise gateway.Failure("无效的片单编号。", 400)
+            plan = source_planner.get_cached_plan(plan_id)
+            if plan is None:
+                raise gateway.Failure("找不到该推荐片单，请重新生成。", 404)
+            data = source_planner.render_source_plan_markdown(plan).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/markdown; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="source-download-plan-{plan_id}.md"')
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+            return
+
+        if sub == "/film-library/status" and self.command in {"GET", "HEAD"}:
+            return self.json(source_planner.fetch_local_film_library())
 
         raise gateway.Failure("找不到这个 AI 剪辑分析接口。", 404)
 

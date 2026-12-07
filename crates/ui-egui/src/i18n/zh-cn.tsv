@@ -3975,3 +3975,42 @@
 	References ({count}) ▸	参考案例 ({count}) ▸
 	Hide References ({count}) ▾	收起参考 ({count}) ▾
 	Why: {reason}	思路：{reason}
+	Whole-Film Sources	整片片单
+	Recommend movies, documentaries, YouTube videos & interviews to download for the entire sequence	分析整个工程，推荐值得提前下载存入本地电影镜头库的电影、纪录片、YouTube 视频与公开采访
+	Export List .md	导出片单 .md
+	Export Source Download List (.md)	导出整片素材下载片单 (.md)
+	Sentences ({count})	逐句 ({count})
+	Sentences	逐句建议
+	Checklists ({count})	待办 ({count})
+	Checklists	分工待办
+	Sources ({count})	片单 ({count})
+	Sources	推荐片单
+	Recommended download list ready: {total} titles ({to_dl} to download).	整片推荐片单已生成：共 {total} 部，待下载 {to_dl} 部。
+	Source list request stopped unexpectedly.	整片推荐片单请求意外中断。
+	Transcribing full sequence and recommending sources to download…	正在按整片时间戳识别全片口播并生成推荐下载片单…
+	Generating whole-project download list (movies, documentaries, YouTube & interviews)…	正在结合整片内容生成推荐下载片单（电影 / 纪录片 / YouTube / 采访）…
+	Cross-checking against your local FilmLibrary (127.0.0.1:8765).	正在自动比对本地电影镜头库（127.0.0.1:8765）已入库片源。
+	Whole-Film Download List	整片建议下载片单
+	Analyze the entire sequence to recommend real movies, documentaries, YouTube videos, and public interviews to download into your local FilmLibrary before searching shots.	针对整个工程自动分析，列出最值得提前下载并存入本地电影镜头库（Z:\FilmLibrary\Films）的真实电影、纪录片、YouTube 视频和公开采访，入库后即可直接按画面搜镜头。
+	Generate Whole-Film Source List	生成整片推荐片单
+	{total} sources · {in_lib} in library · {to_dl} to download	共推荐 {total} 部 · 已在镜头库 {in_lib} 部 · 待下载 {to_dl} 部
+	Open FilmLibrary	打开镜头库
+	Save downloads to: {dir}	下载后放入目录：{dir}
+	Click to copy folder path	点击复制目录路径
+	Copied path: {path}	已复制路径：{path}
+	Movies & Series	电影 / 剧集
+	Documentaries & Science	纪录片 / 科普片
+	YouTube & Public Videos	YouTube / 公开视频
+	Interviews, Talks & News	公开采访 / 演讲 / 新闻
+	Must Download	必下
+	Recommended	推荐
+	In FilmLibrary	已在镜头库
+	Clips to pull: {scenes}	建议剪取：{scenes}
+	Covers:	覆盖时间：
+	Copy Query	复制搜词
+	Bilibili	B站
+	FilmLibrary	镜头库
+	Open a sequence with media or captions first.	请先打开包含素材或字幕的序列。
+	No captions or server media found in this sequence. Paste script / SRT first.	当前序列没有字幕或已上传的音视频素材，请先在「口播稿」中粘贴内容。
+	Invalid source list response: {error}	推荐片单返回格式无效：{error}
+	Whole-film source recommendations require the MAJI TV web server.	整片推荐片单功能需连接 MAJI TV 服务端。

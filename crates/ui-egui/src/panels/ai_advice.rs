@@ -46,6 +46,7 @@ enum Tab {
     #[default]
     Sentences,
     Checklists,
+    Sources,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -88,10 +89,59 @@ pub struct State {
     doc: Option<AnalysisDoc>,
     pending: Option<Receiver<Result<AnalysisDoc, String>>>,
     error: Option<String>,
+    source_plan: Option<SourcePlanDoc>,
+    source_pending: Option<Receiver<Result<SourcePlanDoc, String>>>,
+    source_error: Option<String>,
+    source_transcribing: bool,
+    downloaded_sources: HashSet<String>,
     checked_tasks: HashSet<String>,
     expanded_refs: HashSet<String>,
     expanded_details: HashSet<String>,
     collapsed_groups: HashSet<String>,
+}
+
+/// Whole-project downloadable source recommendation list (`POST /api/v1/packaging-analyzer/source-plan`).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SourcePlanDoc {
+    pub plan_id: String,
+    pub title: String,
+    pub provider: String,
+    pub film_library_online: bool,
+    pub film_library_url: String,
+    pub film_library_dir: String,
+    pub film_library_count: usize,
+    pub core_themes: Vec<String>,
+    pub editor_note: String,
+    pub summary: SourcePlanSummary,
+    pub movies: Vec<SourceRecommendation>,
+    pub documentaries: Vec<SourceRecommendation>,
+    pub youtube_videos: Vec<SourceRecommendation>,
+    pub interviews_talks: Vec<SourceRecommendation>,
+    pub transcribed_srt: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SourcePlanSummary {
+    pub total_recommended: usize,
+    pub in_library_count: usize,
+    pub to_download_count: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SourceRecommendation {
+    pub category: String,
+    pub title: String,
+    pub subtitle: String,
+    pub priority: String,
+    pub covered_timecodes: Vec<String>,
+    pub scenes_to_clip: String,
+    pub why: String,
+    pub search_query: String,
+    pub in_local_library: bool,
+    pub matched_local_film: String,
 }
 
 /// A lightweight timeline clip slice inside `[mark_in, mark_out]` sent to the server
@@ -312,49 +362,87 @@ pub fn open_for_current_range(app: &mut FilmcraftApp, ctx: &egui::Context) -> Re
     Ok(())
 }
 
-/// Poll any in-flight packaging analysis request; called once per frame so
+/// Poll any in-flight packaging analysis or source-plan request; called once per frame so
 /// responses arrive even if the panel tab is currently backgrounded.
 pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    let Some(rx) = &app.ai_advice.pending else {
-        return;
-    };
-    match rx.try_recv() {
-        Ok(Ok(doc)) => {
-            app.ai_advice.pending = None;
-            app.ai_advice.analyzing_audio = false;
-            app.ai_advice.error = None;
-            app.ai_advice.filter = TechniqueFilter::All;
-            app.ai_advice.checked_tasks.clear();
-            app.ai_advice.expanded_refs.clear();
-            app.ai_advice.expanded_details.clear();
-            app.ai_advice.collapsed_groups.clear();
-            if !doc.transcribed_srt.trim().is_empty() {
-                app.ai_advice.input_text = doc.transcribed_srt.clone();
-                app.ai_advice.input_is_srt = true;
+    if let Some(rx) = &app.ai_advice.pending {
+        match rx.try_recv() {
+            Ok(Ok(doc)) => {
+                app.ai_advice.pending = None;
+                app.ai_advice.analyzing_audio = false;
+                app.ai_advice.error = None;
+                app.ai_advice.filter = TechniqueFilter::All;
+                app.ai_advice.checked_tasks.clear();
+                app.ai_advice.expanded_refs.clear();
+                app.ai_advice.expanded_details.clear();
+                app.ai_advice.collapsed_groups.clear();
+                if !doc.transcribed_srt.trim().is_empty() {
+                    app.ai_advice.input_text = doc.transcribed_srt.clone();
+                    app.ai_advice.input_is_srt = true;
+                }
+                let count = doc.sentences.len();
+                let action = doc.summary.action_sentences;
+                app.ai_advice.doc = Some(doc);
+                app.ui.status = tlf!("AI editing advice ready: {count} sentences ({action} need packaging).", count = count, action = action);
+                ctx.request_repaint();
             }
-            let count = doc.sentences.len();
-            let action = doc.summary.action_sentences;
-            app.ai_advice.doc = Some(doc);
-            app.ui.status = tlf!("AI editing advice ready: {count} sentences ({action} need packaging).", count = count, action = action);
-            ctx.request_repaint();
+            Ok(Err(error)) => {
+                app.ai_advice.pending = None;
+                app.ai_advice.analyzing_audio = false;
+                app.ai_advice.error = Some(error.clone());
+                app.ui.status = error;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                app.ai_advice.pending = None;
+                app.ai_advice.analyzing_audio = false;
+                let error = tl!("AI packaging analyzer request stopped unexpectedly.").to_owned();
+                app.ai_advice.error = Some(error.clone());
+                app.ui.status = error;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
         }
-        Ok(Err(error)) => {
-            app.ai_advice.pending = None;
-            app.ai_advice.analyzing_audio = false;
-            app.ai_advice.error = Some(error.clone());
-            app.ui.status = error;
-            ctx.request_repaint();
-        }
-        Err(TryRecvError::Disconnected) => {
-            app.ai_advice.pending = None;
-            app.ai_advice.analyzing_audio = false;
-            let error = tl!("AI packaging analyzer request stopped unexpectedly.").to_owned();
-            app.ai_advice.error = Some(error.clone());
-            app.ui.status = error;
-            ctx.request_repaint();
-        }
-        Err(TryRecvError::Empty) => {
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+    }
+
+    if let Some(rx) = &app.ai_advice.source_pending {
+        match rx.try_recv() {
+            Ok(Ok(plan)) => {
+                app.ai_advice.source_pending = None;
+                app.ai_advice.source_transcribing = false;
+                app.ai_advice.source_error = None;
+                app.ai_advice.downloaded_sources.clear();
+                if !plan.transcribed_srt.trim().is_empty() && app.ai_advice.input_text.trim().is_empty() {
+                    app.ai_advice.input_text = plan.transcribed_srt.clone();
+                    app.ai_advice.input_is_srt = true;
+                }
+                let total = plan.summary.total_recommended;
+                let to_dl = plan.summary.to_download_count;
+                app.ai_advice.source_plan = Some(plan);
+                app.ai_advice.tab = Tab::Sources;
+                app.ui.status = tlf!("Recommended download list ready: {total} titles ({to_dl} to download).", total = total, to_dl = to_dl);
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ai_advice.source_pending = None;
+                app.ai_advice.source_transcribing = false;
+                app.ai_advice.source_error = Some(error.clone());
+                app.ui.status = error;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                app.ai_advice.source_pending = None;
+                app.ai_advice.source_transcribing = false;
+                let error = tl!("Source list request stopped unexpectedly.").to_owned();
+                app.ai_advice.source_error = Some(error.clone());
+                app.ui.status = error;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
         }
     }
 }
@@ -375,6 +463,26 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
     draw_toolbar(app, &ctx, &mut child, &t);
     draw_input_drawer(app, &ctx, &mut child, &t);
+    draw_tabs_bar(app, &mut child, &t);
+
+    if app.ai_advice.tab == Tab::Sources {
+        if let Some(error) = app.ai_advice.source_error.clone() {
+            draw_source_error_banner(app, &ctx, &mut child, &t, &error);
+        }
+        if app.ai_advice.source_pending.is_some() {
+            draw_source_loading_state(&mut child, &t, app.ai_advice.source_transcribing);
+            return;
+        }
+        let Some(plan) = app.ai_advice.source_plan.clone() else {
+            draw_sources_empty_state(app, &ctx, &mut child, &t);
+            return;
+        };
+        egui::ScrollArea::vertical().id_salt("ai-advice-sources-scroll").auto_shrink([false, false]).show(&mut child, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            draw_sources_tab(app, &ctx, ui, &t, &plan);
+        });
+        return;
+    }
 
     if let Some(error) = app.ai_advice.error.clone() {
         draw_error_banner(app, &ctx, &mut child, &t, &error);
@@ -390,13 +498,14 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         return;
     };
 
-    draw_summary_and_tabs(app, &ctx, &mut child, &t, &doc);
+    draw_doc_summary_strip(&mut child, &t, &doc);
 
     egui::ScrollArea::vertical().id_salt("ai-advice-body-scroll").auto_shrink([false, false]).show(&mut child, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
         match app.ai_advice.tab {
             Tab::Sentences => draw_sentences_tab(app, &ctx, ui, &t, &doc),
             Tab::Checklists => draw_checklists_tab(app, &ctx, ui, &t, &doc),
+            Tab::Sources => {}
         }
     });
 }
@@ -447,7 +556,34 @@ fn draw_toolbar(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, 
             app.ui.status = e;
         }
 
-        if let Some(doc) = app.ai_advice.doc.clone() {
+        let can_plan = app.session.active_sequence().is_some() && app.ai_advice.source_pending.is_none();
+        let plan_btn = ui
+            .add_enabled(
+                can_plan,
+                egui::Button::new(RichText::new(tl!("Whole-Film Sources")).font(Tokens::semibold(11.5)).color(if can_plan { t.text } else { t.text_dim }))
+                    .corner_radius(4.0),
+            )
+            .on_hover_text(tl!("Recommend movies, documentaries, YouTube videos & interviews to download for the entire sequence"));
+        app.auto.add_response("aiAdvice.generateSourcePlan", &plan_btn, tl!("Whole-Film Sources"));
+        if plan_btn.clicked() {
+            app.ai_advice.tab = Tab::Sources;
+            request_whole_project_source_plan(app, ctx);
+        }
+
+        if app.ai_advice.tab == Tab::Sources {
+            if let Some(plan) = app.ai_advice.source_plan.clone()
+                && !plan.plan_id.is_empty()
+            {
+                let export = ui
+                    .add(egui::Button::new(RichText::new(tl!("Export List .md")).size(11.5)).corner_radius(4.0))
+                    .on_hover_text(tl!("Export Source Download List (.md)"));
+                app.auto.add_response("aiAdvice.exportSourcePlan", &export, tl!("Export List .md"));
+                if export.clicked() {
+                    let url = source_plan_markdown_url(&plan.plan_id);
+                    crate::links::open(app, ctx, &url);
+                }
+            }
+        } else if let Some(doc) = app.ai_advice.doc.clone() {
             let sync =
                 ui.add(egui::Button::new(RichText::new(tl!("Sync Markers")).size(11.5)).corner_radius(4.0)).on_hover_text(tl!("Sync Markers to Timeline"));
             app.auto.add_response("aiAdvice.syncMarkers", &sync, tl!("Sync Markers to Timeline"));
@@ -572,55 +708,57 @@ fn draw_empty_state(app: &mut FilmcraftApp, _ctx: &egui::Context, ui: &mut egui:
         });
 }
 
-fn draw_summary_and_tabs(app: &mut FilmcraftApp, _ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, doc: &AnalysisDoc) {
-    // Segmented two-tab switcher
+fn draw_tabs_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let avail_w = ui.available_width();
+    let sent_count = app.ai_advice.doc.as_ref().map_or(0, |d| d.sentences.len());
+    let task_count = app.ai_advice.doc.as_ref().map_or(0, |d| checklist_total(&d.editor_checklists));
+    let source_count = app.ai_advice.source_plan.as_ref().map_or(0, |p| p.summary.total_recommended);
+
     egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
-        let seg_w = ((avail_w - 12.0) * 0.5).max(80.0);
+        let seg_w = ((avail_w - 16.0) / 3.0).max(60.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let sent_active = app.ai_advice.tab == Tab::Sentences;
-            let sent_label = tlf!("Sentence Advice ({count})", count = doc.sentences.len());
-            let sent_btn = ui.add_sized(
-                egui::vec2(seg_w, 26.0),
-                egui::Button::new(RichText::new(&sent_label).font(if sent_active { Tokens::semibold(12.0) } else { Tokens::ui(12.0) }).color(if sent_active {
-                    t.text
-                } else {
-                    t.text_dim
-                }))
-                .fill(if sent_active { t.control_surface } else { Color32::TRANSPARENT })
-                .stroke(if sent_active { Stroke::new(1.0, t.field_border) } else { Stroke::NONE })
-                .corner_radius(4.0),
-            );
-            app.auto.add_response("aiAdvice.tab.sentences", &sent_btn, &sent_label);
-            if sent_btn.clicked() {
-                app.ai_advice.tab = Tab::Sentences;
-            }
-
-            let check_active = app.ai_advice.tab == Tab::Checklists;
-            let task_count = checklist_total(&doc.editor_checklists);
-            let check_label = tlf!("Editor Checklists ({count})", count = task_count);
-            let check_btn = ui.add_sized(
-                egui::vec2(seg_w, 26.0),
-                egui::Button::new(
-                    RichText::new(&check_label).font(if check_active { Tokens::semibold(12.0) } else { Tokens::ui(12.0) }).color(if check_active {
+            let tabs = [
+                (
+                    Tab::Sentences,
+                    "aiAdvice.tab.sentences",
+                    if sent_count > 0 { tlf!("Sentences ({count})", count = sent_count) } else { tl!("Sentences").to_owned() },
+                ),
+                (
+                    Tab::Checklists,
+                    "aiAdvice.tab.checklists",
+                    if task_count > 0 { tlf!("Checklists ({count})", count = task_count) } else { tl!("Checklists").to_owned() },
+                ),
+                (
+                    Tab::Sources,
+                    "aiAdvice.tab.sources",
+                    if source_count > 0 { tlf!("Sources ({count})", count = source_count) } else { tl!("Sources").to_owned() },
+                ),
+            ];
+            for (kind, auto_id, label) in tabs {
+                let active = app.ai_advice.tab == kind;
+                let btn = ui.add_sized(
+                    egui::vec2(seg_w, 26.0),
+                    egui::Button::new(RichText::new(&label).font(if active { Tokens::semibold(11.5) } else { Tokens::ui(11.5) }).color(if active {
                         t.text
                     } else {
                         t.text_dim
-                    }),
-                )
-                .fill(if check_active { t.control_surface } else { Color32::TRANSPARENT })
-                .stroke(if check_active { Stroke::new(1.0, t.field_border) } else { Stroke::NONE })
-                .corner_radius(4.0),
-            );
-            app.auto.add_response("aiAdvice.tab.checklists", &check_btn, &check_label);
-            if check_btn.clicked() {
-                app.ai_advice.tab = Tab::Checklists;
+                    }))
+                    .fill(if active { t.control_surface } else { Color32::TRANSPARENT })
+                    .stroke(if active { Stroke::new(1.0, t.field_border) } else { Stroke::NONE })
+                    .corner_radius(4.0),
+                );
+                app.auto.add_response(auto_id, &btn, &label);
+                if btn.clicked() {
+                    app.ai_advice.tab = kind;
+                }
             }
         });
     });
+}
 
-    // Proportional 4px technique distribution strip + compact stats
+fn draw_doc_summary_strip(ui: &mut egui::Ui, t: &Tokens, doc: &AnalysisDoc) {
+    // Proportional 5px technique distribution strip + compact stats
     let total = doc.summary.total_sentences.max(doc.sentences.len()).max(1);
     let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.0), egui::Sense::hover());
     ui.painter().rect_filled(bar_rect, 2.5, t.separator);
@@ -1402,6 +1540,334 @@ fn submit_range_analysis(app: &mut FilmcraftApp, ctx: &egui::Context, range: Ran
     }
 }
 
+fn draw_source_loading_state(ui: &mut egui::Ui, t: &Tokens, transcribing: bool) {
+    ui.add_space(12.0);
+    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.add_space(4.0);
+            let headline = if transcribing {
+                tl!("Transcribing full sequence and recommending sources to download…")
+            } else {
+                tl!("Generating whole-project download list (movies, documentaries, YouTube & interviews)…")
+            };
+            ui.label(RichText::new(headline).font(Tokens::semibold(12.5)).color(t.text));
+        });
+        ui.add_space(4.0);
+        ui.label(RichText::new(tl!("Cross-checking against your local FilmLibrary (127.0.0.1:8765).")).size(11.0).color(t.text_dim));
+    });
+}
+
+fn draw_source_error_banner(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, error: &str) {
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 26))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(239, 68, 68)))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.label(RichText::new(error).size(12.0).color(t.text));
+            let retry = ui.button(RichText::new(tl!("Retry")).size(11.5));
+            app.auto.add_response("aiAdvice.sourceRetry", &retry, tl!("Retry"));
+            if retry.clicked() {
+                request_whole_project_source_plan(app, ctx);
+            }
+        });
+}
+
+fn draw_sources_empty_state(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
+    ui.add_space(10.0);
+    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+        ui.label(RichText::new(tl!("Whole-Film Download List")).font(Tokens::semibold(13.5)).color(t.text));
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tl!(
+                "Analyze the entire sequence to recommend real movies, documentaries, YouTube videos, and public interviews to download into your local FilmLibrary before searching shots."
+            ))
+            .size(11.5)
+            .color(t.text_dim),
+        );
+        ui.add_space(8.0);
+        let can_plan = app.session.active_sequence().is_some() && app.ai_advice.source_pending.is_none();
+        let btn = ui.add_enabled(
+            can_plan,
+            egui::Button::new(RichText::new(tl!("Generate Whole-Film Source List")).font(Tokens::semibold(12.0)).color(Color32::WHITE))
+                .fill(t.accent)
+                .corner_radius(4.0),
+        );
+        app.auto.add_response("aiAdvice.emptyGenerateSourcePlan", &btn, tl!("Generate Whole-Film Source List"));
+        if btn.clicked() {
+            request_whole_project_source_plan(app, ctx);
+        }
+    });
+}
+
+fn draw_sources_tab(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, plan: &SourcePlanDoc) {
+    // Summary & local FilmLibrary status card
+    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            let summary = tlf!(
+                "{total} sources · {in_lib} in library · {to_dl} to download",
+                total = plan.summary.total_recommended,
+                in_lib = plan.summary.in_library_count,
+                to_dl = plan.summary.to_download_count
+            );
+            ui.label(RichText::new(summary).font(Tokens::semibold(12.0)).color(t.text));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !plan.film_library_url.is_empty() {
+                    let open_lib = ui.add(egui::Button::new(RichText::new(tl!("Open FilmLibrary")).size(10.5).color(t.hot_text)).frame(false));
+                    app.auto.add_response("aiAdvice.sources.openLibrary", &open_lib, tl!("Open FilmLibrary"));
+                    if open_lib.clicked() {
+                        crate::links::open(app, ctx, &plan.film_library_url);
+                    }
+                }
+            });
+        });
+
+        if !plan.editor_note.is_empty() {
+            ui.add_space(2.0);
+            ui.label(RichText::new(&plan.editor_note).size(11.5).color(t.text_dim));
+        }
+
+        if !plan.core_themes.is_empty() {
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                for theme in &plan.core_themes {
+                    paint_subtle_tag(ui, theme, t.accent);
+                }
+            });
+        }
+
+        if !plan.film_library_dir.is_empty() {
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                let dir_label = tlf!("Save downloads to: {dir}", dir = plan.film_library_dir);
+                let copy_dir = ui.add(egui::Button::new(RichText::new(&dir_label).font(Tokens::mono(10.5)).color(t.text_faint)).frame(false));
+                if copy_dir.on_hover_text(tl!("Click to copy folder path")).clicked() {
+                    ctx.copy_text(plan.film_library_dir.clone());
+                    app.ui.status = tlf!("Copied path: {path}", path = plan.film_library_dir);
+                }
+            });
+        }
+    });
+
+    draw_source_category_group(app, ctx, ui, t, ("src-movies", tl!("Movies & Series"), "#a855f7"), &plan.movies, &plan.film_library_url);
+    draw_source_category_group(app, ctx, ui, t, ("src-docs", tl!("Documentaries & Science"), "#38bdf8"), &plan.documentaries, &plan.film_library_url);
+    draw_source_category_group(app, ctx, ui, t, ("src-yt", tl!("YouTube & Public Videos"), "#ef4444"), &plan.youtube_videos, &plan.film_library_url);
+    draw_source_category_group(app, ctx, ui, t, ("src-talks", tl!("Interviews, Talks & News"), "#10b981"), &plan.interviews_talks, &plan.film_library_url);
+}
+
+fn draw_source_category_group(
+    app: &mut FilmcraftApp,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    (group_key, heading, hex): (&str, &str, &str),
+    items: &[SourceRecommendation],
+    library_url: &str,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let color = parse_hex_color(hex).unwrap_or(t.accent);
+    let done = items.iter().enumerate().filter(|(i, it)| it.in_local_library || app.ai_advice.downloaded_sources.contains(&format!("{group_key}-{i}"))).count();
+    if !draw_checklist_group_header(app, ui, t, group_key, heading, color, (done, items.len())) {
+        return;
+    }
+
+    for (idx, item) in items.iter().enumerate() {
+        let item_key = format!("{group_key}-{idx}");
+        let mut downloaded = item.in_local_library || app.ai_advice.downloaded_sources.contains(&item_key);
+        let fill = if downloaded { t.app_bg } else { t.control_surface };
+
+        let frame_resp = egui::Frame::NONE
+            .fill(fill)
+            .stroke(Stroke::new(1.0, t.separator))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin { left: 12, right: 10, top: 8, bottom: 8 })
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+
+                // Row 1: Checkbox + Priority + Local library badge + Title
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(!item.in_local_library, egui::Checkbox::without_text(&mut downloaded)).changed() {
+                        toggle_checked(&mut app.ai_advice.downloaded_sources, &item_key, downloaded);
+                    }
+                    if item.priority == "must" {
+                        paint_badge(ui, tl!("Must Download"), Color32::from_rgb(217, 119, 6));
+                    } else {
+                        paint_subtle_tag(ui, tl!("Recommended"), t.text_dim);
+                    }
+                    if item.in_local_library {
+                        paint_badge(ui, tl!("In FilmLibrary"), Color32::from_rgb(16, 185, 129));
+                    }
+                    let mut title_rt = RichText::new(&item.title).font(Tokens::semibold(12.0)).color(if downloaded { t.text_dim } else { t.text });
+                    if downloaded && !item.in_local_library {
+                        title_rt = title_rt.strikethrough();
+                    }
+                    ui.label(title_rt);
+                });
+
+                if !item.subtitle.is_empty() {
+                    ui.label(RichText::new(&item.subtitle).size(10.5).color(t.text_faint));
+                }
+
+                // Row 2: Specific scenes to clip (highlighted callout)
+                if !item.scenes_to_clip.is_empty() {
+                    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 5)).show(
+                        ui,
+                        |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(tlf!("Clips to pull: {scenes}", scenes = item.scenes_to_clip)).font(Tokens::semibold(11.5)).color(t.text));
+                        },
+                    );
+                }
+
+                if !item.why.is_empty() {
+                    ui.label(RichText::new(&item.why).size(11.0).color(t.text_dim));
+                }
+
+                // Row 3: Covered timeline timecodes (click to jump playhead!)
+                if !item.covered_timecodes.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        ui.label(RichText::new(tl!("Covers:")).size(10.5).color(t.text_faint));
+                        for (ti, tc) in item.covered_timecodes.iter().enumerate() {
+                            draw_timecode_seek(app, ui, t, short_tc(tc), Tick::ZERO, &format!("aiAdvice.source.{item_key}.tc.{ti}"));
+                        }
+                    });
+                }
+
+                // Row 4: Quick search / copy actions
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                    let query = if !item.search_query.is_empty() { item.search_query.as_str() } else { item.title.as_str() };
+                    let copy_btn = ui.add(egui::Button::new(RichText::new(tl!("Copy Query")).size(10.5)).corner_radius(4.0));
+                    app.auto.add_response(&format!("aiAdvice.source.{item_key}.copy"), &copy_btn, tl!("Copy Query"));
+                    if copy_btn.on_hover_text(query).clicked() {
+                        ctx.copy_text(query.to_owned());
+                        app.ui.status = tlf!("Copied search term: {term}", term = query);
+                    }
+
+                    let encoded = url_encode_query(query);
+                    let yt_btn = ui.add(egui::Button::new(RichText::new("YouTube").size(10.5).color(t.hot_text)).frame(false));
+                    app.auto.add_response(&format!("aiAdvice.source.{item_key}.yt"), &yt_btn, "YouTube");
+                    if yt_btn.clicked() {
+                        crate::links::open(app, ctx, &format!("https://www.youtube.com/results?search_query={encoded}"));
+                    }
+
+                    let bili_btn = ui.add(egui::Button::new(RichText::new(tl!("Bilibili")).size(10.5).color(t.hot_text)).frame(false));
+                    app.auto.add_response(&format!("aiAdvice.source.{item_key}.bili"), &bili_btn, tl!("Bilibili"));
+                    if bili_btn.clicked() {
+                        crate::links::open(app, ctx, &format!("https://search.bilibili.com/all?keyword={encoded}"));
+                    }
+
+                    if !library_url.is_empty() {
+                        let lib_btn = ui.add(egui::Button::new(RichText::new(tl!("FilmLibrary")).size(10.5).color(t.hot_text)).frame(false));
+                        app.auto.add_response(&format!("aiAdvice.source.{item_key}.lib"), &lib_btn, tl!("FilmLibrary"));
+                        if lib_btn.clicked() {
+                            crate::links::open(app, ctx, library_url);
+                        }
+                    }
+                });
+            });
+
+        let left_bar = Rect::from_min_size(frame_resp.response.rect.min, egui::vec2(3.5, frame_resp.response.rect.height()));
+        ui.painter().rect_filled(left_bar, 2.0, color);
+    }
+}
+
+/// Request a whole-project downloadable source list for the entire active sequence.
+pub fn request_whole_project_source_plan(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let Some(seq_end) = active_sequence_end_tick(&app.session) else {
+        app.ai_advice.source_error = Some(tl!("Open a sequence with media or captions first.").to_owned());
+        return;
+    };
+
+    let title = active_title(app);
+    // Priority 1: full-sequence captions or transcript.
+    let (payload, transcribing) = if let Some((srt, is_srt)) = extract_range_srt(&app.session, Tick::ZERO, seq_end) {
+        (json!({ "title": title, "text": srt, "is_srt": is_srt }), false)
+    } else if !app.ai_advice.input_text.trim().is_empty() && app.ai_advice.doc.as_ref().is_some_and(|d| d.total_duration_ms as f64 >= seq_end.seconds() * 800.0)
+    {
+        // Priority 2: already transcribed/analyzed full sequence script in panel memory.
+        (json!({ "title": title, "text": app.ai_advice.input_text, "is_srt": app.ai_advice.input_is_srt }), false)
+    } else {
+        // Priority 3: send whole-sequence server clip timestamps for automatic GPU transcription.
+        let server_segments: Vec<RangeSegment> =
+            collect_range_segments(&app.session, Tick::ZERO, seq_end).into_iter().filter(|s| !s.file_id.is_empty()).collect();
+        if !server_segments.is_empty() {
+            (
+                json!({
+                    "title": title,
+                    "range_start_ms": 0,
+                    "range_end_ms": tick_to_ms(seq_end),
+                    "segments": server_segments,
+                }),
+                true,
+            )
+        } else if !app.ai_advice.input_text.trim().is_empty() {
+            (json!({ "title": title, "text": app.ai_advice.input_text, "is_srt": app.ai_advice.input_is_srt }), false)
+        } else {
+            app.ai_advice.show_input = true;
+            app.ai_advice.source_error = Some(tl!("No captions or server media found in this sequence. Paste script / SRT first.").to_owned());
+            return;
+        }
+    };
+
+    app.ai_advice.source_error = None;
+    app.ai_advice.source_transcribing = transcribing;
+
+    if let Some(hook) = &app.hooks.packaging_analyze {
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        app.ai_advice.source_pending = Some(rx);
+        hook(
+            "source-plan".to_owned(),
+            payload,
+            Box::new(move |result| {
+                let parsed = result.and_then(|value| {
+                    serde_json::from_value::<SourcePlanDoc>(value).map_err(|e| tlf!("Invalid source list response: {error}", error = e.to_string()))
+                });
+                let _ = tx.send(parsed);
+                ctx_clone.request_repaint();
+            }),
+        );
+    } else {
+        app.ai_advice.source_error = Some(tl!("Whole-film source recommendations require the MAJI TV web server.").to_owned());
+    }
+}
+
+fn active_sequence_end_tick(session: &filmcraft_engine::Session) -> Option<Tick> {
+    let seq = session.active_sequence()?;
+    let end = seq
+        .video_tracks
+        .iter()
+        .chain(seq.audio_tracks.iter())
+        .flat_map(|tr| tr.items.iter().filter(|it| it.enabled).map(|it| it.end()))
+        .chain(seq.caption_tracks.iter().filter(|tr| tr.enabled).flat_map(|tr| tr.captions.iter().map(|c| c.end())))
+        .max()
+        .unwrap_or(Tick::ZERO);
+    (end > Tick::ZERO).then_some(end)
+}
+
+fn source_plan_markdown_url(plan_id: &str) -> String {
+    format!("/api/v1/packaging-analyzer/source-plan/{plan_id}.md")
+}
+
+fn url_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*byte as char),
+            b' ' => out.push('+'),
+            b => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 fn resolve_media_path(project: &Project, item: ItemId, depth: usize) -> Option<String> {
     if depth > 16 {
         return None;
@@ -2081,5 +2547,26 @@ mod tests {
         assert_eq!(doc.sentences[0].ae_templates[0].name, "Kinetic Type");
         assert_eq!(doc.sentences[0].reference_examples[0].title, "开篇大字");
         assert_eq!(doc.sentences[0].reference_examples[0].visual_chain.len(), 2);
+    }
+
+    #[test]
+    fn deserializes_source_plan_and_encodes_utf8_search_queries() {
+        let payload = json!({
+            "plan_id": "20261207-abc123",
+            "title": "AI永生",
+            "film_library_online": true,
+            "film_library_url": "http://127.0.0.1:8765",
+            "film_library_dir": "Z:\\FilmLibrary\\Films",
+            "core_themes": ["细胞衰老", "AI 医疗"],
+            "editor_note": "优先下载 BBC 纪录片",
+            "summary": {"total_recommended": 2, "in_library_count": 1, "to_download_count": 1},
+            "movies": [{"title": "《超体》(Lucy)", "priority": "must", "covered_timecodes": ["00:00:00"], "scenes_to_clip": "细胞分裂", "search_query": "Lucy 2014", "in_local_library": false}],
+            "documentaries": [{"title": "《细胞》(The Cell)", "priority": "must", "in_local_library": true, "matched_local_film": "The.Cell.mp4"}]
+        });
+        let plan: SourcePlanDoc = serde_json::from_value(payload).unwrap();
+        assert_eq!(plan.summary.total_recommended, 2);
+        assert_eq!(plan.movies.len(), 1);
+        assert!(plan.documentaries[0].in_local_library);
+        assert_eq!(url_encode_query("BBC 细胞"), "BBC+%E7%BB%86%E8%83%9E");
     }
 }

@@ -559,6 +559,91 @@ class ServerApiTests(unittest.TestCase):
             mock_srv.server_close()
             mock_thread.join(timeout=3)
 
+    def test_source_plan_matches_local_film_library_and_exports_markdown(self):
+        from unittest import mock as umock
+        import source_planner
+
+        fake_lib = {
+            "online": True,
+            "url": "http://127.0.0.1:8765",
+            "films_dir": r"Z:\FilmLibrary\Films",
+            "film_count": 2,
+            "films": ["神探伽利略2/Ep01.mp4", "BBC The Cell/The.Cell.2009.1080p.mp4"],
+        }
+        fake_llm = {
+            "core_themes": ["细胞衰老", "AI 生物计算"],
+            "editor_note": "优先下载 BBC《细胞》与《超体》，即可覆盖前 5 分钟核心视觉空镜。",
+            "movies": [
+                {
+                    "title": "《超体》(Lucy)",
+                    "subtitle": "2014 · 科幻",
+                    "priority": "must",
+                    "covered_timecodes": ["00:00:00", "00:01:20"],
+                    "scenes_to_clip": "细胞分裂加速、大脑神经网络发光",
+                    "why": "极具视觉冲击力地呈现人类进化与永生概念",
+                    "search_query": "Lucy 2014 1080p",
+                }
+            ],
+            "documentaries": [
+                {
+                    "title": "《细胞》(The Cell)",
+                    "subtitle": "BBC · 2009",
+                    "priority": "must",
+                    "covered_timecodes": ["00:00:15", "00:02:10"],
+                    "scenes_to_clip": "显微镜下细胞分裂延时摄影",
+                    "why": "权威科普画面，贴合细胞再生讲解",
+                    "search_query": "BBC The Cell documentary",
+                }
+            ],
+            "youtube_videos": [
+                {
+                    "title": "Why Age? Should We End Aging Forever? — Kurzgesagt",
+                    "subtitle": "Kurzgesagt · 科普动画",
+                    "priority": "recommended",
+                    "covered_timecodes": ["00:00:29"],
+                    "scenes_to_clip": "衰老机制信息图动画",
+                    "why": "高质量科普动画参考",
+                    "search_query": "Kurzgesagt end aging forever",
+                }
+            ],
+            "interviews_talks": [
+                {
+                    "title": "David Sinclair: Why We Age and Why We Don't Have To",
+                    "subtitle": "Harvard Medical School · 访谈",
+                    "priority": "must",
+                    "covered_timecodes": ["00:03:00"],
+                    "scenes_to_clip": "科学家讲解表观遗传重编程",
+                    "why": "直接支撑抗衰前沿研究背书",
+                    "search_query": "David Sinclair aging interview",
+                }
+            ],
+        }
+
+        with umock.patch.object(source_planner, "fetch_local_film_library", return_value=fake_lib), umock.patch.object(
+            source_planner, "_call_llm_for_plan", return_value=(fake_llm, "gemini/mock")
+        ):
+            req_body = json.dumps(
+                {"title": "AI永生", "text": "1\n00:00:00,000 --> 00:00:29,000\n人们都说衰老无可避免\n", "is_srt": True},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            status, _, data = self.request("POST", "/api/v1/packaging-analyzer/source-plan", body=req_body, headers={"Content-Type": "application/json"})
+            self.assertEqual(status, 200)
+            plan = json.loads(data)
+            self.assertEqual(plan["summary"]["total_recommended"], 4)
+            self.assertEqual(plan["summary"]["in_library_count"], 1)
+            self.assertEqual(plan["summary"]["to_download_count"], 3)
+            self.assertTrue(plan["documentaries"][0]["in_local_library"])
+            self.assertFalse(plan["movies"][0]["in_local_library"])
+
+            plan_id = plan["plan_id"]
+            status, headers, md_bytes = self.request("GET", f"/api/v1/packaging-analyzer/source-plan/{plan_id}.md")
+            self.assertEqual(status, 200)
+            self.assertIn("text/markdown", headers["Content-Type"])
+            md_text = md_bytes.decode("utf-8")
+            self.assertIn("整片素材下载片单", md_text)
+            self.assertIn("《超体》(Lucy)", md_text)
+            self.assertIn("已在镜头库", md_text)
+
 
 if __name__ == "__main__":
     unittest.main()
