@@ -44,7 +44,7 @@ def _analyzer_base_url() -> str:
     return base
 
 
-def _probe_analyzer_health(base: str, timeout: float = 1.5) -> dict | None:
+def _probe_analyzer_health(base: str, timeout: float = 5.0) -> dict | None:
     req = Request(f"{base}/health", method="GET")
     try:
         with _direct_opener().open(req, timeout=timeout) as resp:

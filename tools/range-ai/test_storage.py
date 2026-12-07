@@ -644,6 +644,43 @@ class ServerApiTests(unittest.TestCase):
             self.assertIn("《超体》(Lucy)", md_text)
             self.assertIn("已在镜头库", md_text)
 
+    def test_packaging_health_probe_tolerates_slow_upstream_health_over_1_5s(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class SlowHealthAnalyzer(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/health":
+                    time.sleep(1.7)
+                    body = json.dumps({"status": "ok", "local_8765": "offline"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_error(404)
+
+        mock = HTTPServer(("127.0.0.1", 0), SlowHealthAnalyzer)
+        mock_thread = threading.Thread(target=mock.serve_forever, daemon=True)
+        mock_thread.start()
+        prev_url = os.environ.get("FILMCRAFT_PACKAGING_ANALYZER_URL")
+        os.environ["FILMCRAFT_PACKAGING_ANALYZER_URL"] = f"http://127.0.0.1:{mock.server_address[1]}"
+        try:
+            status, _, data = self.request("GET", "/api/v1/packaging-analyzer/health")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(data)["status"], "ok")
+        finally:
+            if prev_url is None:
+                os.environ.pop("FILMCRAFT_PACKAGING_ANALYZER_URL", None)
+            else:
+                os.environ["FILMCRAFT_PACKAGING_ANALYZER_URL"] = prev_url
+            mock.shutdown()
+            mock.server_close()
+            mock_thread.join(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main()
