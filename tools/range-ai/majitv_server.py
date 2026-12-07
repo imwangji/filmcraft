@@ -14,6 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
+import clip_asset_search
 import gateway
 import media_downloader
 import range_transcribe
@@ -559,6 +560,28 @@ class Handler(SimpleHTTPRequestHandler):
             if "cookies" in parsed and isinstance(parsed.get("cookies"), str):
                 return self.json(media_downloader.save_cookies(parsed["cookies"]))
             return self.json(media_downloader.get_cookies_status())
+
+        if sub == "/search-clip-assets" and self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                raise gateway.Failure("请求类型须为 application/json。", 415)
+            length = self.read_content_length(ANALYZER_BODY_LIMIT)
+            raw_body = self.read_exact(length)
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise gateway.Failure("请求内容不是有效的 JSON。", 400) from None
+            if not isinstance(parsed, dict):
+                raise gateway.Failure("请求内容必须是 JSON 对象。", 400)
+            title = parsed.get("title") if isinstance(parsed.get("title"), str) and parsed.get("title").strip() else "FilmCraft 工程"
+            clips = parsed.get("clips")
+            shots_per_clip = parsed.get("shots_per_clip", 5)
+            result = clip_asset_search.search_assets_for_clips(
+                self.server.storage,
+                title,
+                clips,
+                shots_per_clip=shots_per_clip,
+            )
+            return self.json(result)
 
         if sub.startswith("/source-plan/") and sub.endswith(".md") and self.command in {"GET", "HEAD"}:
             plan_id = sub.removeprefix("/source-plan/").removesuffix(".md")

@@ -46,6 +46,7 @@ enum Tab {
     #[default]
     Sentences,
     Checklists,
+    Assets,
     Sources,
 }
 
@@ -113,6 +114,10 @@ pub struct State {
     cookies_count: usize,
     cookie_pending: Option<Receiver<Result<CookieStatusResponse, String>>>,
     cookie_error: Option<String>,
+    assets_doc: Option<ClipAssetSearchDoc>,
+    assets_pending: Option<Receiver<Result<ClipAssetSearchDoc, String>>>,
+    assets_error: Option<String>,
+    assets_searching_count: usize,
     checked_tasks: HashSet<String>,
     expanded_refs: HashSet<String>,
     expanded_details: HashSet<String>,
@@ -219,6 +224,66 @@ pub struct CookieStatusResponse {
     pub source: String,
     pub format: String,
     pub updated_at: u64,
+}
+
+/// One distinct logical clip fragment selected on the timeline (linked V+A pairs merged).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedClipUnit {
+    pub label: String,
+    pub start: Tick,
+    pub end: Tick,
+    pub clip_ids: Vec<ClipId>,
+    pub link_ids: Vec<u64>,
+}
+
+/// Batch multi-clip editing asset search result (`POST /api/v1/packaging-analyzer/search-clip-assets`).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ClipAssetSearchDoc {
+    pub title: String,
+    pub provider: String,
+    pub film_library_online: bool,
+    pub film_library_url: String,
+    pub film_library_count: usize,
+    pub total_clips: usize,
+    pub total_shots: usize,
+    pub clips: Vec<ClipAssetGroup>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ClipAssetGroup {
+    pub clip_index: usize,
+    pub label: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub start_tc: String,
+    pub end_tc: String,
+    pub spoken_text: String,
+    pub topic: String,
+    pub visual_direction: String,
+    pub library_queries: Vec<String>,
+    pub external_queries: Vec<String>,
+    pub shots: Vec<LibraryShotHit>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct LibraryShotHit {
+    pub shot_id: String,
+    pub film: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub duration_sec: f64,
+    pub timecode: String,
+    pub description: String,
+    pub dialogue: String,
+    pub tags: Vec<String>,
+    pub score: f64,
+    pub matched_query: String,
+    pub clip_url: String,
+    pub download_url: String,
+    pub thumbnail_url: String,
 }
 
 /// A lightweight timeline clip slice inside `[mark_in, mark_out]` sent to the server
@@ -385,35 +450,64 @@ pub fn enabled(session: &filmcraft_engine::Session) -> bool {
     start >= Tick::ZERO && out >= start
 }
 
-/// Compute the bounding timeline range `[min_start, max_end)` and display label
-/// for the currently selected clip(s) on the active sequence.
-pub fn selected_clips_range(session: &filmcraft_engine::Session) -> Option<(Tick, Tick, String)> {
-    let seq = session.active_sequence()?;
+/// Extract every distinct logical clip fragment currently selected on the active sequence.
+///
+/// Linked video/audio pairs sharing one `link` ID (or identical bounds) are collapsed into a
+/// single unit, while multiple separate or non-contiguous selected clips are preserved as
+/// individual units ordered by timeline start time so each one can be searched independently.
+pub fn selected_clip_units(session: &filmcraft_engine::Session) -> Vec<SelectedClipUnit> {
+    let Some(seq) = session.active_sequence() else {
+        return Vec::new();
+    };
     let mut picked: Vec<&TrackItem> =
         session.state.selection.iter().filter_map(|cid| seq.find_item(*cid).map(|(_, it)| it)).filter(|it| it.end() > it.start).collect();
     if picked.is_empty() {
-        return None;
+        return Vec::new();
     }
     picked.sort_by_key(|it| (it.start, it.id.0));
-    let start = picked.iter().map(|it| it.start).min()?;
-    let end = picked.iter().map(|it| it.end()).max()?;
+
+    let mut units: Vec<SelectedClipUnit> = Vec::new();
+    for it in picked {
+        let existing_idx =
+            units.iter().position(|u| (it.link.is_some() && it.link.is_some_and(|l| u.link_ids.contains(&l))) || (u.start == it.start && u.end == it.end()));
+        if let Some(idx) = existing_idx {
+            let unit = &mut units[idx];
+            unit.start = unit.start.min(it.start);
+            unit.end = unit.end.max(it.end());
+            if !unit.clip_ids.contains(&it.id) {
+                unit.clip_ids.push(it.id);
+            }
+            if let Some(link) = it.link
+                && !unit.link_ids.contains(&link)
+            {
+                unit.link_ids.push(link);
+            }
+        } else {
+            let label = if !it.name.trim().is_empty() {
+                it.name.trim().to_owned()
+            } else {
+                session.project.item(it.item).map(|p| p.name.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| tl!("Clip").to_owned())
+            };
+            units.push(SelectedClipUnit { label, start: it.start, end: it.end(), clip_ids: vec![it.id], link_ids: it.link.into_iter().collect() });
+        }
+    }
+    units.sort_by_key(|u| (u.start, u.end));
+    units
+}
+
+/// Compute the bounding timeline range `[min_start, max_end)` and display label
+/// for the currently selected clip(s) on the active sequence.
+pub fn selected_clips_range(session: &filmcraft_engine::Session) -> Option<(Tick, Tick, String)> {
+    let units = selected_clip_units(session);
+    if units.is_empty() {
+        return None;
+    }
+    let start = units.iter().map(|u| u.start).min()?;
+    let end = units.iter().map(|u| u.end).max()?;
     if end <= start {
         return None;
     }
-
-    let first = picked[0];
-    let first_name = if !first.name.trim().is_empty() {
-        first.name.trim().to_owned()
-    } else {
-        session.project.item(first.item).map(|p| p.name.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| tl!("Clip").to_owned())
-    };
-
-    // Treat linked V+A clip pairs sharing one link id or identical bounds as a single logical fragment.
-    let mut logical_units: HashSet<(Option<u64>, Tick, Tick)> = HashSet::new();
-    for it in &picked {
-        logical_units.insert((it.link, it.start, it.end()));
-    }
-    let label = if logical_units.len() > 1 { format!("{first_name} (+{})", logical_units.len() - 1) } else { first_name };
+    let label = if units.len() > 1 { format!("{} (+{})", units[0].label, units.len() - 1) } else { units[0].label.clone() };
     Some((start, end, label))
 }
 
@@ -474,6 +568,90 @@ pub fn clip_menu_items(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egu
             ui.close();
         }
     }
+
+    let unit_count = selected_clip_units(&app.session).len();
+    let search_label = if unit_count > 1 { tlf!("Search Editing Assets ({count} clips)", count = unit_count) } else { tl!("Search Editing Assets").to_owned() };
+    let mut search_btn = ui.add_enabled(has_clip, egui::Button::new(&search_label));
+    if !has_clip {
+        search_btn = search_btn.on_disabled_hover_text(tl!("Select a clip on the timeline first."));
+    }
+    app.auto.add("timeline.clipMenu.searchEditingAssets", search_btn.rect, &search_label);
+    if search_btn.clicked() {
+        if let Err(error) = search_assets_for_selected_clips(app, ctx) {
+            app.ui.status = error;
+        }
+        ui.close();
+    }
+}
+
+/// Command handler for `timeline.searchEditingAssets`.
+///
+/// Opens/activates `PanelKind::AiAdvice`, activates the `Recommended Assets` (`推荐剪辑素材`)
+/// tab, and searches matching footage for EVERY selected timeline clip fragment.
+pub fn search_assets_for_selected_clips(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<(), String> {
+    let Some(seq) = app.session.active_sequence() else {
+        return Err(tl!("No active sequence.").to_owned());
+    };
+    let units = selected_clip_units(&app.session);
+    if units.is_empty() {
+        return Err(tl!("Select a clip on the timeline first.").to_owned());
+    }
+    let rate = seq.settings.frame_rate;
+    let drop_frame = seq.settings.drop_frame;
+
+    let mut clip_payloads = Vec::with_capacity(units.len());
+    for (idx, unit) in units.iter().enumerate() {
+        let start_tc = format_time(unit.start, rate, drop_frame, TimeDisplay::Timecode, 48_000);
+        let end_tc = format_time(unit.end, rate, drop_frame, TimeDisplay::Timecode, 48_000);
+        let text = extract_range_srt(&app.session, unit.start, unit.end).map(|(s, _)| s).unwrap_or_default();
+        let segments: Vec<RangeSegment> = if text.is_empty() {
+            collect_segments_for_clip_unit(&app.session, unit).into_iter().filter(|s| !s.file_id.is_empty()).collect()
+        } else {
+            Vec::new()
+        };
+        clip_payloads.push(json!({
+            "clip_index": idx + 1,
+            "label": unit.label,
+            "start_ms": tick_to_ms(unit.start),
+            "end_ms": tick_to_ms(unit.end),
+            "start_tc": start_tc,
+            "end_tc": end_tc,
+            "text": text,
+            "segments": segments,
+        }));
+    }
+
+    app.show_panel(PanelKind::AiAdvice);
+    app.ai_advice.tab = Tab::Assets;
+    app.ai_advice.assets_error = None;
+    app.ai_advice.assets_searching_count = units.len();
+
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        app.ai_advice.assets_error = Some(tl!("Editing asset search requires the MAJI TV web server.").to_owned());
+        return Ok(());
+    };
+
+    let payload = json!({
+        "title": active_title(app),
+        "clips": clip_payloads,
+        "shots_per_clip": 5,
+    });
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.assets_pending = Some(rx);
+    app.ui.status = tlf!("Searching editing assets for {count} selected clip(s)…", count = units.len());
+    hook(
+        "search-clip-assets".to_owned(),
+        payload,
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| {
+                serde_json::from_value::<ClipAssetSearchDoc>(value).map_err(|e| tlf!("Invalid asset search response: {error}", error = e.to_string()))
+            });
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+    Ok(())
 }
 
 /// Command handler for `timeline.aiEditingAdvice`.
@@ -760,6 +938,37 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
         }
     }
 
+    if let Some(rx) = &app.ai_advice.assets_pending {
+        match rx.try_recv() {
+            Ok(Ok(doc)) => {
+                app.ai_advice.assets_pending = None;
+                app.ai_advice.assets_error = None;
+                let clips = doc.total_clips;
+                let shots = doc.total_shots;
+                app.ai_advice.assets_doc = Some(doc);
+                app.ai_advice.tab = Tab::Assets;
+                app.ui.status = tlf!("Editing assets ready: {clips} clip(s), {shots} matched shots.", clips = clips, shots = shots);
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ai_advice.assets_pending = None;
+                app.ai_advice.assets_error = Some(error.clone());
+                app.ui.status = error;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                app.ai_advice.assets_pending = None;
+                let error = tl!("Editing asset search request stopped unexpectedly.").to_owned();
+                app.ai_advice.assets_error = Some(error.clone());
+                app.ui.status = error;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
     if app.ai_advice.downloads_has_active && app.ai_advice.downloads_pending.is_none() {
         let now_sec = ctx.input(|i| i.time);
         if now_sec - app.ai_advice.last_downloads_poll_sec >= 1.2 {
@@ -787,6 +996,25 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     draw_toolbar(app, &ctx, &mut child, &t);
     draw_input_drawer(app, &ctx, &mut child, &t);
     draw_tabs_bar(app, &mut child, &t);
+
+    if app.ai_advice.tab == Tab::Assets {
+        if let Some(error) = app.ai_advice.assets_error.clone() {
+            draw_assets_error_banner(app, &ctx, &mut child, &t, &error);
+        }
+        if app.ai_advice.assets_pending.is_some() {
+            draw_assets_loading_state(&mut child, &t, app.ai_advice.assets_searching_count);
+            return;
+        }
+        let Some(assets_doc) = app.ai_advice.assets_doc.clone() else {
+            draw_assets_empty_state(app, &ctx, &mut child, &t);
+            return;
+        };
+        egui::ScrollArea::vertical().id_salt("ai-advice-assets-scroll").auto_shrink([false, false]).show(&mut child, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            draw_assets_tab(app, &ctx, ui, &t, &assets_doc);
+        });
+        return;
+    }
 
     if app.ai_advice.tab == Tab::Sources {
         if !app.ai_advice.downloads_initialized && app.hooks.packaging_analyze.is_some() {
@@ -835,7 +1063,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         match app.ai_advice.tab {
             Tab::Sentences => draw_sentences_tab(app, &ctx, ui, &t, &doc),
             Tab::Checklists => draw_checklists_tab(app, &ctx, ui, &t, &doc),
-            Tab::Sources => {}
+            Tab::Assets | Tab::Sources => {}
         }
     });
 }
@@ -1071,15 +1299,15 @@ fn draw_empty_state(app: &mut FilmcraftApp, _ctx: &egui::Context, ui: &mut egui:
 }
 
 fn draw_tabs_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
-    let avail_w = ui.available_width();
     let sent_count = app.ai_advice.doc.as_ref().map_or(0, |d| d.sentences.len());
     let task_count = app.ai_advice.doc.as_ref().map_or(0, |d| checklist_total(&d.editor_checklists));
+    let assets_count = app.ai_advice.assets_doc.as_ref().map_or(0, |d| d.total_shots);
     let source_count = app.ai_advice.source_plan.as_ref().map_or(0, |p| p.summary.total_recommended);
 
     egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
-        let seg_w = ((avail_w - 16.0) / 3.0).max(60.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
             let tabs = [
                 (
                     Tab::Sentences,
@@ -1092,6 +1320,11 @@ fn draw_tabs_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                     if task_count > 0 { tlf!("Checklists ({count})", count = task_count) } else { tl!("Checklists").to_owned() },
                 ),
                 (
+                    Tab::Assets,
+                    "aiAdvice.tab.assets",
+                    if assets_count > 0 { tlf!("Recommended Assets ({count})", count = assets_count) } else { tl!("Recommended Assets").to_owned() },
+                ),
+                (
                     Tab::Sources,
                     "aiAdvice.tab.sources",
                     if source_count > 0 { tlf!("Sources ({count})", count = source_count) } else { tl!("Sources").to_owned() },
@@ -1099,13 +1332,13 @@ fn draw_tabs_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             ];
             for (kind, auto_id, label) in tabs {
                 let active = app.ai_advice.tab == kind;
-                let btn = ui.add_sized(
-                    egui::vec2(seg_w, 26.0),
+                let btn = ui.add(
                     egui::Button::new(RichText::new(&label).font(if active { Tokens::semibold(11.5) } else { Tokens::ui(11.5) }).color(if active {
                         t.text
                     } else {
                         t.text_dim
                     }))
+                    .min_size(egui::vec2(0.0, 26.0))
                     .fill(if active { t.control_surface } else { Color32::TRANSPARENT })
                     .stroke(if active { Stroke::new(1.0, t.field_border) } else { Stroke::NONE })
                     .corner_radius(4.0),
@@ -1900,6 +2133,289 @@ fn submit_range_analysis(app: &mut FilmcraftApp, ctx: &egui::Context, range: Ran
             }),
         );
     }
+}
+
+fn draw_assets_loading_state(ui: &mut egui::Ui, t: &Tokens, count: usize) {
+    ui.add_space(12.0);
+    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.add_space(4.0);
+            let headline = tlf!("Analyzing {count} selected clip(s) and searching local FilmLibrary…", count = count.max(1));
+            ui.label(RichText::new(headline).font(Tokens::semibold(12.5)).color(t.text));
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tl!("Transcribing spoken dialogue (if needed), generating visual queries, and querying Z:\\FilmLibrary (127.0.0.1:8765)."))
+                .size(11.0)
+                .color(t.text_dim),
+        );
+    });
+}
+
+fn draw_assets_error_banner(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, error: &str) {
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 26))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(239, 68, 68)))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.label(RichText::new(error).size(12.0).color(t.text));
+            let retry = ui.button(RichText::new(tl!("Retry")).size(11.5));
+            app.auto.add_response("aiAdvice.assetsRetry", &retry, tl!("Retry"));
+            if retry.clicked()
+                && let Err(e) = search_assets_for_selected_clips(app, ctx)
+            {
+                app.ui.status = e;
+            }
+        });
+}
+
+fn draw_assets_empty_state(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
+    ui.add_space(10.0);
+    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+        ui.label(RichText::new(tl!("Recommended Assets")).font(Tokens::semibold(13.5)).color(t.text));
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tl!(
+                "Select one or more clips on the timeline, right-click and choose Search Editing Assets to find matching footage in your local FilmLibrary for every selected clip."
+            ))
+            .size(11.5)
+            .color(t.text_dim),
+        );
+        ui.add_space(8.0);
+        let can_search = clip_enabled(&app.session) && app.ai_advice.assets_pending.is_none();
+        let count = selected_clip_units(&app.session).len();
+        let label = if count > 1 {
+            tlf!("Search Editing Assets ({count} clips)", count = count)
+        } else {
+            tl!("Search Selected Clips").to_owned()
+        };
+        let btn = ui.add_enabled(
+            can_search,
+            egui::Button::new(RichText::new(&label).font(Tokens::semibold(12.0)).color(if can_search { Color32::WHITE } else { t.text_dim }))
+                .fill(if can_search { t.accent } else { t.field_bg })
+                .corner_radius(4.0),
+        );
+        app.auto.add_response("aiAdvice.emptySearchAssets", &btn, &label);
+        if btn.clicked()
+            && let Err(e) = search_assets_for_selected_clips(app, ctx)
+        {
+            app.ui.status = e;
+        }
+    });
+}
+
+fn draw_assets_tab(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, doc: &ClipAssetSearchDoc) {
+    // Summary bar
+    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            let summary = tlf!("Searched {clips} clip(s) · {shots} matched shots", clips = doc.total_clips, shots = doc.total_shots);
+            ui.label(RichText::new(summary).font(Tokens::semibold(12.0)).color(t.text));
+            if doc.film_library_online {
+                paint_badge(ui, &tlf!("FilmLibrary ({count})", count = doc.film_library_count), Color32::from_rgb(16, 185, 129));
+            } else {
+                paint_badge(ui, tl!("FilmLibrary Offline"), Color32::from_rgb(239, 68, 68));
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            let can_rescan = clip_enabled(&app.session) && app.ai_advice.assets_pending.is_none();
+            let rescan = ui.add_enabled(
+                can_rescan,
+                egui::Button::new(RichText::new(tl!("Search Selected Clips")).size(10.5).color(if can_rescan { Color32::WHITE } else { t.text_dim }))
+                    .fill(if can_rescan { t.accent } else { t.field_bg })
+                    .corner_radius(4.0),
+            );
+            app.auto.add_response("aiAdvice.assets.rescan", &rescan, tl!("Search Selected Clips"));
+            if rescan.clicked()
+                && let Err(e) = search_assets_for_selected_clips(app, ctx)
+            {
+                app.ui.status = e;
+            }
+            if !doc.film_library_url.is_empty() {
+                let open_lib = ui.add(egui::Button::new(RichText::new(tl!("Open FilmLibrary")).size(10.5).color(t.hot_text)).frame(false));
+                app.auto.add_response("aiAdvice.assets.openLibrary", &open_lib, tl!("Open FilmLibrary"));
+                if open_lib.clicked() {
+                    crate::links::open(app, ctx, &doc.film_library_url);
+                }
+            }
+        });
+    });
+
+    for (ci, clip) in doc.clips.iter().enumerate() {
+        let group_key = format!("asset-clip-{}", clip.clip_index);
+        let heading = format!("{} {}/{} · {}", tl!("Fragment"), clip.clip_index, doc.total_clips.max(1), clip.label);
+        let accent = parse_hex_color(TECHNIQUES[ci % TECHNIQUES.len()].2).unwrap_or(t.accent);
+        if !draw_checklist_group_header(app, ui, t, &group_key, &heading, accent, (clip.shots.len(), clip.shots.len())) {
+            continue;
+        }
+
+        // Clip context header card
+        let header_resp = egui::Frame::NONE
+            .fill(t.control_surface)
+            .stroke(Stroke::new(1.0, t.separator))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin { left: 12, right: 10, top: 8, bottom: 8 })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    let tc_label = format!("{} – {}", clip.start_tc, clip.end_tc);
+                    let jump = ui.add(
+                        egui::Button::new(RichText::new(&tc_label).font(Tokens::mono(10.5)).color(t.hot_text))
+                            .fill(t.app_bg)
+                            .stroke(Stroke::new(1.0, t.separator))
+                            .corner_radius(3.0),
+                    );
+                    app.auto.add_response(&format!("aiAdvice.assetClip.{ci}.jump"), &jump, &tc_label);
+                    if jump.on_hover_text(tl!("Jump playhead to this clip")).clicked() {
+                        app.session.set_playhead(ms_to_tick(clip.start_ms));
+                    }
+                    if !clip.topic.is_empty() {
+                        paint_badge(ui, &clip.topic, accent);
+                    }
+                });
+
+                if !clip.spoken_text.is_empty() {
+                    let snippet: String = clip.spoken_text.chars().take(120).collect();
+                    let shown = if clip.spoken_text.chars().count() > 120 { format!("“{snippet}…”") } else { format!("“{snippet}”") };
+                    ui.label(RichText::new(shown).size(11.0).color(t.text_dim));
+                }
+
+                if !clip.visual_direction.is_empty() {
+                    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 5)).show(
+                        ui,
+                        |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(&clip.visual_direction).font(Tokens::semibold(11.5)).color(t.text));
+                        },
+                    );
+                }
+
+                if !clip.library_queries.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        ui.label(RichText::new(tl!("Search:")).size(10.5).color(t.text_faint));
+                        for (qi, q) in clip.library_queries.iter().enumerate() {
+                            let pill = ui.add(
+                                egui::Button::new(RichText::new(q).size(10.5).color(t.text))
+                                    .fill(t.app_bg)
+                                    .stroke(Stroke::new(1.0, t.separator))
+                                    .corner_radius(3.0),
+                            );
+                            app.auto.add_response(&format!("aiAdvice.assetClip.{ci}.q.{qi}"), &pill, q);
+                            if pill.on_hover_text(tl!("Click to copy search term")).clicked() {
+                                ctx.copy_text(q.clone());
+                                app.ui.status = tlf!("Copied search term: {term}", term = q);
+                            }
+                        }
+                    });
+                }
+
+                if clip.shots.is_empty() {
+                    ui.label(
+                        RichText::new(if doc.film_library_online {
+                            tl!("No close local FilmLibrary shots matched yet. You can search public videos below to download into FilmLibrary.")
+                        } else {
+                            tl!("Local FilmLibrary (127.0.0.1:8765) is offline. Start FilmLibrary or search public videos below.")
+                        })
+                        .size(11.0)
+                        .color(t.text_dim),
+                    );
+                } else {
+                    for (si, shot) in clip.shots.iter().enumerate() {
+                        draw_library_shot_card(app, ctx, ui, t, (ci, si), clip.start_ms, shot);
+                    }
+                }
+
+                if let Some(ext_q) = clip.external_queries.first().filter(|s| !s.is_empty()) {
+                    ui.horizontal_wrapped(|ui| {
+                        let dl_more = ui.add(
+                            egui::Button::new(RichText::new(tl!("Search Public Videos to Download")).size(10.5).color(t.hot_text))
+                                .fill(t.app_bg)
+                                .stroke(Stroke::new(1.0, t.separator))
+                                .corner_radius(4.0),
+                        );
+                        app.auto.add_response(&format!("aiAdvice.assetClip.{ci}.extSearch"), &dl_more, tl!("Search Public Videos to Download"));
+                        if dl_more.on_hover_text(ext_q).clicked() {
+                            app.ai_advice.quick_media_input = ext_q.clone();
+                            app.ai_advice.tab = Tab::Sources;
+                            request_media_search(app, ctx, "__quick__", ext_q, 5);
+                        }
+                    });
+                }
+            });
+
+        let left_bar = Rect::from_min_size(header_resp.response.rect.min, egui::vec2(3.5, header_resp.response.rect.height()));
+        ui.painter().rect_filled(left_bar, 2.0, accent);
+    }
+}
+
+fn draw_library_shot_card(
+    app: &mut FilmcraftApp,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    (clip_idx, shot_idx): (usize, usize),
+    clip_start_ms: u64,
+    shot: &LibraryShotHit,
+) {
+    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(5.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+
+        ui.horizontal_wrapped(|ui| {
+            let pct = (shot.score * 100.0).round().clamp(0.0, 100.0) as u32;
+            paint_badge(ui, &format!("{pct}%"), Color32::from_rgb(16, 185, 129));
+            ui.label(RichText::new(&shot.film).font(Tokens::semibold(11.5)).color(t.text));
+            if !shot.timecode.is_empty() {
+                let dur_text = format!("{} · {:.1}s", shot.timecode, shot.duration_sec);
+                ui.label(RichText::new(dur_text).font(Tokens::mono(10.0)).color(t.text_faint));
+            }
+        });
+
+        if !shot.description.is_empty() {
+            ui.label(RichText::new(&shot.description).size(11.0).color(t.text_dim));
+        }
+        if !shot.dialogue.is_empty() {
+            ui.label(RichText::new(tlf!("Dialogue: {text}", text = shot.dialogue)).size(10.5).color(t.hot_text));
+        }
+
+        if !shot.tags.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+                for tag in &shot.tags {
+                    paint_subtle_tag(ui, tag, t.text_dim);
+                }
+            });
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            if !shot.clip_url.is_empty() {
+                let prev = ui.add(egui::Button::new(RichText::new(tl!("Preview Shot")).size(10.5).color(Color32::WHITE)).fill(t.accent).corner_radius(3.0));
+                app.auto.add_response(&format!("aiAdvice.shot.{clip_idx}.{shot_idx}.preview"), &prev, tl!("Preview Shot"));
+                if prev.clicked() {
+                    crate::links::open(app, ctx, &shot.clip_url);
+                }
+            }
+            if !shot.download_url.is_empty() {
+                let dl = ui.add(egui::Button::new(RichText::new(tl!("Download Clip")).size(10.5)).corner_radius(3.0));
+                app.auto.add_response(&format!("aiAdvice.shot.{clip_idx}.{shot_idx}.download"), &dl, tl!("Download Clip"));
+                if dl.clicked() {
+                    crate::links::open(app, ctx, &shot.download_url);
+                }
+            }
+            let jump = ui.add(egui::Button::new(RichText::new(tl!("Jump to Clip")).size(10.5).color(t.hot_text)).frame(false));
+            if jump.clicked() {
+                app.session.set_playhead(ms_to_tick(clip_start_ms));
+            }
+        });
+    });
 }
 
 fn draw_source_loading_state(ui: &mut egui::Ui, t: &Tokens, transcribing: bool) {
@@ -2730,6 +3246,46 @@ pub fn collect_range_segments(session: &filmcraft_engine::Session, start: Tick, 
     out
 }
 
+/// Collect timestamp-only segments for a single logical `SelectedClipUnit` without mixing
+/// unrelated neighboring clips.
+pub fn collect_segments_for_clip_unit(session: &filmcraft_engine::Session, unit: &SelectedClipUnit) -> Vec<RangeSegment> {
+    let Some(seq) = session.active_sequence() else {
+        return Vec::new();
+    };
+    if unit.end <= unit.start {
+        return Vec::new();
+    }
+    let selected_ids: HashSet<ClipId> = unit.clip_ids.iter().copied().collect();
+    let linked_ids: HashSet<u64> = unit.link_ids.iter().copied().collect();
+    let matches_unit = |it: &TrackItem| selected_ids.contains(&it.id) || it.link.is_some_and(|l| linked_ids.contains(&l));
+
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, u64, u64, u64)> = HashSet::new();
+    collect_filtered_segments(&session.project, &seq.audio_tracks, true, (unit.start, unit.end), &matches_unit, &mut out, &mut seen);
+    if out.is_empty() {
+        collect_filtered_segments(
+            &session.project,
+            &seq.video_tracks,
+            false,
+            (unit.start, unit.end),
+            &|it| matches_unit(it) && resolve_media_has_audio(&session.project, it.item, 0),
+            &mut out,
+            &mut seen,
+        );
+    }
+    if out.is_empty() {
+        collect_segments_from_tracks(&session.project, &seq.audio_tracks, true, (unit.start, unit.end), &mut out, &mut seen);
+    }
+    if out.is_empty() {
+        collect_filtered_segments(&session.project, &seq.video_tracks, false, (unit.start, unit.end), &matches_unit, &mut out, &mut seen);
+    }
+    if out.is_empty() {
+        collect_segments_from_tracks(&session.project, &seq.video_tracks, false, (unit.start, unit.end), &mut out, &mut seen);
+    }
+    out.sort_by(|a, b| a.timeline_offset_sec.total_cmp(&b.timeline_offset_sec));
+    out
+}
+
 /// Collect timestamp-only segments for the currently selected timeline clip fragment(s)
 /// within `[start, end)` without requiring In/Out marks.
 ///
@@ -3540,5 +4096,77 @@ mod tests {
         .unwrap();
         assert!(queue.has_active);
         assert_eq!(queue.jobs[0].status, "downloading");
+    }
+
+    #[test]
+    fn selected_clip_units_keeps_non_contiguous_multi_selection_separate() {
+        let mut session = test_session();
+        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
+        let host_id = session.execute("file.newColorMatte", json!({"name": "host.mp4", "color": "#223344"})).unwrap()["item"].as_u64().unwrap();
+        session.execute("timeline.place", json!({"item": host_id, "track": "V1", "time": 0, "duration": Tick::from_seconds_f64(30.0).0})).unwrap();
+        {
+            let proj = std::sync::Arc::make_mut(&mut session.project);
+            if let Some(item) = proj.items.get_mut(&ItemId(host_id))
+                && let ItemKind::Media(clip) = &mut item.kind
+            {
+                clip.media = MediaRef::File { path: "/server-files/20261208-000000-multi/host.mp4".into() };
+            }
+        }
+        let v1_id = session.active_sequence().unwrap().video_tracks[0].id;
+        let c0 = session.active_sequence().unwrap().video_tracks[0].items[0].id;
+        session.execute("timeline.razor", json!({"time": Tick::from_seconds_f64(10.0).0, "track": v1_id.0, "clip": c0.0})).unwrap();
+        let c1 = session.active_sequence().unwrap().video_tracks[0].items[1].id;
+        session.execute("timeline.razor", json!({"time": Tick::from_seconds_f64(20.0).0, "track": v1_id.0, "clip": c1.0})).unwrap();
+
+        let items = &session.active_sequence().unwrap().video_tracks[0].items;
+        let first_id = items[0].id;
+        let (first_start, first_end) = (items[0].start, items[0].end());
+        let third_id = items[2].id;
+        let (third_start, third_end) = (items[2].start, items[2].end());
+        // Multi-select fragment #1 [0..10s] and fragment #3 [20..end], intentionally skipping #2 [10..20s].
+        session.execute("timeline.select", json!({"clips": [third_id.0, first_id.0]})).unwrap();
+
+        let units = selected_clip_units(&session);
+        assert_eq!(units.len(), 2, "two non-contiguous selected fragments must remain separate");
+        assert_eq!((units[0].start, units[0].end), (first_start, first_end));
+        assert_eq!((units[1].start, units[1].end), (third_start, third_end));
+        assert!(units[1].start > units[0].end, "unselected middle fragment must not be merged");
+
+        let segs0 = collect_segments_for_clip_unit(&session, &units[0]);
+        let segs1 = collect_segments_for_clip_unit(&session, &units[1]);
+        assert_eq!(segs0.len(), 1);
+        assert_eq!(segs1.len(), 1);
+        assert!((segs0[0].source_in_sec - first_start.seconds()).abs() < 1e-2);
+        assert!((segs0[0].duration_sec - (first_end - first_start).seconds()).abs() < 1e-2);
+        assert!((segs1[0].source_in_sec - third_start.seconds()).abs() < 1e-2);
+        assert!((segs1[0].duration_sec - (third_end - third_start).seconds()).abs() < 1e-2);
+
+        let doc: ClipAssetSearchDoc = serde_json::from_value(json!({
+            "title": "Demo",
+            "film_library_online": true,
+            "film_library_url": "http://127.0.0.1:8765",
+            "film_library_count": 31,
+            "total_clips": 2,
+            "total_shots": 1,
+            "clips": [{
+                "clip_index": 1,
+                "label": "host.mp4",
+                "start_ms": 0,
+                "end_ms": 10000,
+                "start_tc": "00:00:00:00",
+                "end_tc": "00:00:10:00",
+                "topic": "细胞分裂",
+                "shots": [{
+                    "shot_id": "s1",
+                    "film": "BBC Cell",
+                    "timecode": "00:10 – 00:16",
+                    "duration_sec": 6.0,
+                    "score": 0.91
+                }]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(doc.total_clips, 2);
+        assert_eq!(doc.clips[0].shots[0].film, "BBC Cell");
     }
 }

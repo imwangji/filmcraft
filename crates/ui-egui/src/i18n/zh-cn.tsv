@@ -4068,3 +4068,27 @@
 	YouTube Cookie input	YouTube Cookie 输入框
 	Save Cookie	保存 Cookie
 	Clear Saved	清空已保存
+	Search Editing Assets	搜索剪辑素材
+	Search Editing Assets ({count} clips)	搜索剪辑素材（{count} 个片段）
+	Recommended Assets	推荐剪辑素材
+	Recommended Assets ({count})	推荐剪辑素材 ({count})
+	Editing asset search requires the MAJI TV web server.	搜索剪辑素材功能需连接 MAJI TV 服务端。
+	Searching editing assets for {count} selected clip(s)…	正在为选中的 {count} 个片段搜索匹配剪辑素材…
+	Invalid asset search response: {error}	剪辑素材搜索返回格式无效：{error}
+	Editing assets ready: {clips} clip(s), {shots} matched shots.	推荐剪辑素材已就绪：共检索 {clips} 个片段，命中 {shots} 个镜头。
+	Editing asset search request stopped unexpectedly.	剪辑素材搜索请求意外中断。
+	Analyzing {count} selected clip(s) and searching local FilmLibrary…	正在分析选中的 {count} 个片段并检索本地镜头库…
+	Transcribing spoken dialogue (if needed), generating visual queries, and querying Z:\FilmLibrary (127.0.0.1:8765).	正在识别各片段口播、提炼画面检索词，并逐一检索本地镜头库 Z:\FilmLibrary（127.0.0.1:8765）。
+	Select one or more clips on the timeline, right-click and choose Search Editing Assets to find matching footage in your local FilmLibrary for every selected clip.	在时间线上选中 1 个或多个片段，右键选择「搜索剪辑素材」，即可自动分析每个选中片段并在本地镜头库中逐一搜出匹配镜头。
+	Search Selected Clips	搜索选中片段素材
+	Searched {clips} clip(s) · {shots} matched shots	已搜索 {clips} 个片段 · 命中 {shots} 个镜头
+	FilmLibrary ({count})	镜头库在线（{count} 部）
+	FilmLibrary Offline	镜头库离线
+	Jump playhead to this clip	点击跳转播放头到该片段起点
+	No close local FilmLibrary shots matched yet. You can search public videos below to download into FilmLibrary.	本地镜头库暂未命中高相关镜头，可点击下方按钮搜公开视频补充入库。
+	Local FilmLibrary (127.0.0.1:8765) is offline. Start FilmLibrary or search public videos below.	本地镜头库（127.0.0.1:8765）未启动，请先启动镜头库或点击下方搜公开视频补充。
+	Search Public Videos to Download	用 yt-dlp 搜公开视频补充
+	Dialogue: {text}	台词：{text}
+	Preview Shot	预览片段
+	Download Clip	下载原片
+	Jump to Clip	跳到此片段

@@ -824,6 +824,87 @@ class ServerApiTests(unittest.TestCase):
             else:
                 os.environ["FILMCRAFT_FILM_LIBRARY_ROOT"] = prev_root
 
+    def test_search_clip_assets_searches_every_selected_clip_and_deduplicates_shots(self):
+        from unittest import mock as umock
+        import clip_asset_search
+        import source_planner
+
+        fake_lib = {"online": True, "url": "http://127.0.0.1:8765", "film_count": 31, "films": []}
+        fake_llm = {
+            "clips": [
+                {
+                    "clip_index": 1,
+                    "topic": "细胞衰老与显微镜观察",
+                    "visual_direction": "实验室显微镜细胞分裂特写",
+                    "library_queries": ["实验室 显微镜 细胞", "科学家 研究 特写"],
+                    "external_queries": ["cell division microscope 4k"],
+                },
+                {
+                    "clip_index": 2,
+                    "topic": "城市夜景与时间流逝",
+                    "visual_direction": "霓虹城市夜景车流延时镜头",
+                    "library_queries": ["夜晚城市 街道 霓虹"],
+                    "external_queries": ["cyberpunk city night timelapse"],
+                },
+            ]
+        }
+
+        def fake_shot_search(base_url: str, query: str, limit: int = 5):
+            if "显微镜" in query:
+                return [
+                    {
+                        "id": "shot-lab-1",
+                        "film": "BBC 细胞",
+                        "start": 10.0,
+                        "end": 16.5,
+                        "duration": 6.5,
+                        "description": "实验室显微镜下的细胞分裂特写画面",
+                        "dialogue": "",
+                        "tags": ["实验室", "显微镜", "细胞"],
+                        "score": 0.91,
+                        "clip_url": "http://127.0.0.1:8765/media/shot-lab-1/clip.mp4",
+                        "download_url": "http://127.0.0.1:8765/media/shot-lab-1/clip.mp4?download=1",
+                    }
+                ]
+            if "科学家" in query:
+                # Duplicate shot-lab-1 with lower score must deduplicate and keep 0.91
+                return [
+                    {"id": "shot-lab-1", "film": "BBC 细胞", "start": 10.0, "end": 16.5, "score": 0.72, "description": "dup"},
+                    {"id": "shot-lab-2", "film": "科学探索", "start": 22.0, "end": 27.0, "score": 0.84, "description": "穿白大褂科学家操作仪器"},
+                ]
+            if "夜晚城市" in query:
+                return [
+                    {"id": "shot-city-1", "film": "银翼杀手", "start": 45.0, "end": 52.0, "score": 0.88, "description": "霓虹雨夜城市街道全景"}
+                ]
+            return []
+
+        with (
+            umock.patch.object(source_planner, "fetch_local_film_library", return_value=fake_lib),
+            umock.patch.object(source_planner, "_call_openai", return_value=(fake_llm, "openai/mock")),
+            umock.patch.object(clip_asset_search, "search_film_library_shots", side_effect=fake_shot_search),
+        ):
+            payload = {
+                "title": "AI永生",
+                "clips": [
+                    {"clip_index": 1, "label": "clip_a.mp4", "start_ms": 5000, "end_ms": 12000, "start_tc": "00:05", "end_tc": "00:12", "text": "细胞每次分裂都会缩短端粒"},
+                    {"clip_index": 2, "label": "clip_c.mp4", "start_ms": 45000, "end_ms": 54000, "start_tc": "00:45", "end_tc": "00:54", "text": "当夜幕降临整座城市依然灯火通明"},
+                ],
+            }
+            status, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/search-clip-assets",
+                body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200)
+            doc = json.loads(data)
+            self.assertEqual(doc["total_clips"], 2)
+            self.assertEqual(doc["total_shots"], 3)
+            self.assertEqual(len(doc["clips"][0]["shots"]), 2)
+            self.assertEqual(doc["clips"][0]["shots"][0]["shot_id"], "shot-lab-1")
+            self.assertAlmostEqual(doc["clips"][0]["shots"][0]["score"], 0.91)
+            self.assertEqual(doc["clips"][1]["shots"][0]["shot_id"], "shot-city-1")
+
 
 if __name__ == "__main__":
     unittest.main()
