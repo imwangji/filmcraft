@@ -37,6 +37,9 @@ async fn request_packaging_analyzer(endpoint: &str, body: Value, language: Langu
         "analyze" => "/api/v1/packaging-analyzer/analyze",
         "analyze-range" => "/api/v1/packaging-analyzer/analyze-range",
         "source-plan" => "/api/v1/packaging-analyzer/source-plan",
+        "media-search" => "/api/v1/packaging-analyzer/media-search",
+        "media-download" => "/api/v1/packaging-analyzer/media-download",
+        "media-downloads" => "/api/v1/packaging-analyzer/media-downloads",
         _ => return Err(JsValue::from_str(language.tr("Invalid AI packaging analyzer endpoint."))),
     };
     let window = web_sys::window().ok_or_else(|| JsValue::from_str(language.tr("Browser window unavailable")))?;

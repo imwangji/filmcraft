@@ -4023,3 +4023,36 @@
 	Mark In/Out (I / O) or select a clip on the timeline first.	请先按 I / O 标记入出点，或在时间线上选中任意片段。
 	Right-click any clip on the timeline (or mark In / Out with I / O) and choose AI Editing Advice. You can also paste spoken script or SRT captions directly.	右键点击时间线上的任意片段（或按 I / O 标记入出点后右键时间线），选择「AI 剪辑建议」即可分析；也可以直接粘贴口播稿或 SRT 字幕。
 	Fragment	片段
+	Found {count} downloadable public videos.	已找到 {count} 条可下载的公开视频候选。
+	Video search request stopped unexpectedly.	视频搜索请求意外中断。
+	Queued download into FilmLibrary: {title}	已加入镜头库下载队列：{title}
+	Download request stopped unexpectedly.	视频下载请求意外中断。
+	Search Trailer / Clips	搜官方预告/片段
+	Search & Download	搜候选并下载
+	Searching…	搜索中…
+	Quick Download to FilmLibrary (YouTube / Talks / Official Trailers / Bilibili)	快捷搜索或粘贴链接下载入镜头库（YouTube / 访谈 / 官方预告 / B站）
+	Paste public video URL or enter keywords to search…	粘贴 YouTube / B站 / TED 公开链接，或输入关键词搜索…
+	Public video URL or search keywords	公开视频链接或搜索关键词
+	Download URL to Library	直接下载入库
+	Search Public Videos	搜公开视频
+	Auto-saves MP4 + SRT to Z:\FilmLibrary\Films	自动下载 MP4 + 字幕并落盘至 Z:\FilmLibrary\Films
+	Searching public videos via yt-dlp…	正在通过 yt-dlp 搜索公开视频候选…
+	Candidates ({count})	候选视频（{count}）
+	Hide	收起
+	No matching public videos found.	未找到匹配的公开视频候选。
+	Downloading…	下载中…
+	Saved ✓	已入库 ✓
+	Download to Library	下载入库
+	Preview	预览
+	FilmLibrary Downloads ({active} active)	镜头库下载队列（{active} 项进行中）
+	Recent FilmLibrary Downloads ({count})	近期镜头库下载记录（{count}）
+	Refresh	刷新
+	Queued	排队中
+	Downloading	下载中
+	Indexing	入库中
+	In Films/	已入库
+	Failed	失败
+	Saved to {path} (auto-indexing in FilmLibrary)	已保存至 {path}（镜头库 8 秒后自动切镜索引）
+	Public video download requires the MAJI TV web server.	公开视频搜下入库功能需连接 MAJI TV 服务端。
+	Invalid video search response: {error}	视频搜索返回格式无效：{error}
+	Invalid download response: {error}	下载任务返回格式无效：{error}

@@ -681,6 +681,66 @@ class ServerApiTests(unittest.TestCase):
             mock.server_close()
             mock_thread.join(timeout=3)
 
+    def test_media_search_download_url_validation_and_atomic_move(self):
+        from unittest import mock as umock
+        import media_downloader
+
+        # 1. Reject local / non-HTTP / flag-like URLs
+        for bad in ("file:///C:/secret.mp4", "http://127.0.0.1:8788/a.mp4", "http://192.168.1.5/v.mp4", "--exec=calc"):
+            status, _, _ = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/media-download",
+                body=json.dumps({"url": bad}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 400, f"expected 400 for {bad}")
+
+        # 2. Mocked yt-dlp search returns structured candidates
+        fake_search_json = json.dumps({
+            "entries": [
+                {
+                    "id": "abc123XYZ",
+                    "title": "Why Age? Kurzgesagt",
+                    "channel": "Kurzgesagt",
+                    "duration": 408,
+                    "view_count": 5000000,
+                    "url": "https://www.youtube.com/watch?v=abc123XYZ",
+                }
+            ]
+        })
+        fake_proc = subprocess.CompletedProcess(["yt-dlp"], 0, stdout=fake_search_json, stderr="")
+        with umock.patch.object(media_downloader.subprocess, "run", return_value=fake_proc):
+            status, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/media-search",
+                body=json.dumps({"query": "Kurzgesagt aging", "limit": 3}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200)
+            body = json.loads(data)
+            self.assertEqual(body["count"], 1)
+            self.assertEqual(body["results"][0]["duration_tc"], "06:48")
+            self.assertEqual(body["results"][0]["url"], "https://www.youtube.com/watch?v=abc123XYZ")
+
+        # 3. Atomic move from staging dir into FilmLibrary/Films/YouTube preserves matching .srt
+        lib_root = Path(self.tmp.name) / "mock_filmlib"
+        stage = lib_root / "Data" / "Downloads" / "job-1"
+        dest = lib_root / "Films" / "YouTube"
+        stage.mkdir(parents=True, exist_ok=True)
+        (stage / "Demo_[abc123].mp4").write_bytes(b"fake-mp4-video-content")
+        (stage / "Demo_[abc123].zh.srt").write_text("1\n00:00:00,000 --> 00:00:02,000\n你好\n", encoding="utf-8")
+        moved = media_downloader._move_downloaded_files(stage, dest)
+        self.assertTrue(moved.is_file())
+        self.assertEqual(moved.parent, dest)
+        self.assertTrue((dest / "Demo_[abc123].zh.srt").is_file())
+
+        # 4. Friendly Chinese error when YouTube requests login cookies
+        err = media_downloader._friendly_download_error(
+            ["ERROR: [youtube] xyz: Sign in to confirm you're not a bot."],
+            1,
+        )
+        self.assertIn("cookies.txt", err)
+
 
 if __name__ == "__main__":
     unittest.main()

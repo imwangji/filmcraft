@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 import gateway
+import media_downloader
 import range_transcribe
 import source_planner
 import storage
@@ -502,6 +503,44 @@ class Handler(SimpleHTTPRequestHandler):
                 text = transcribed_srt
             plan = source_planner.generate_source_plan(title, text, transcribed_srt=transcribed_srt)
             return self.json(plan)
+
+        if sub == "/media-search" and self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                raise gateway.Failure("请求类型须为 application/json。", 415)
+            length = self.read_content_length(64 * 1024)
+            raw_body = self.read_exact(length)
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise gateway.Failure("请求内容不是有效的 JSON。", 400) from None
+            if not isinstance(parsed, dict):
+                raise gateway.Failure("请求内容必须是 JSON 对象。", 400)
+            query = parsed.get("query") if isinstance(parsed.get("query"), str) else ""
+            limit = parsed.get("limit", 5)
+            return self.json(media_downloader.search_videos(query, limit=limit))
+
+        if sub == "/media-download" and self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                raise gateway.Failure("请求类型须为 application/json。", 415)
+            length = self.read_content_length(64 * 1024)
+            raw_body = self.read_exact(length)
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise gateway.Failure("请求内容不是有效的 JSON。", 400) from None
+            if not isinstance(parsed, dict):
+                raise gateway.Failure("请求内容必须是 JSON 对象。", 400)
+            url = parsed.get("url") if isinstance(parsed.get("url"), str) else ""
+            title = parsed.get("title") if isinstance(parsed.get("title"), str) else ""
+            category = parsed.get("category") if isinstance(parsed.get("category"), str) else ""
+            return self.json(media_downloader.enqueue_download(url, title=title, category=category), 202)
+
+        if sub == "/media-downloads" and self.command in {"GET", "POST"}:
+            if self.command == "POST":
+                length = int(self.headers.get("Content-Length") or "0")
+                if length > 0:
+                    self.read_exact(min(length, 16 * 1024))
+            return self.json(media_downloader.list_downloads())
 
         if sub.startswith("/source-plan/") and sub.endswith(".md") and self.command in {"GET", "HEAD"}:
             plan_id = sub.removeprefix("/source-plan/").removesuffix(".md")
