@@ -3,6 +3,8 @@
 
 use std::sync::{Arc, OnceLock};
 
+#[cfg(target_arch = "wasm32")]
+use egui::FontTweak;
 use egui::{FontData, FontDefinitions, FontFamily};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -45,12 +47,35 @@ fn system_font() -> Option<Arc<FontData>> {
     }
 }
 
+fn system_font_bold() -> Option<Arc<FontData>> {
+    #[cfg(target_arch = "wasm32")]
+    return WEB_CHINESE_BOLD.get().cloned();
+    #[cfg(not(target_arch = "wasm32"))]
+    return None;
+}
+
 #[cfg(target_arch = "wasm32")]
 static WEB_CHINESE: OnceLock<Arc<FontData>> = OnceLock::new();
+#[cfg(target_arch = "wasm32")]
+static WEB_CHINESE_BOLD: OnceLock<Arc<FontData>> = OnceLock::new();
+
+#[cfg(target_arch = "wasm32")]
+fn web_chinese_tweak() -> FontTweak {
+    FontTweak { scale: 1.06, y_offset_factor: -0.025, ..Default::default() }
+}
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn configure_web_chinese(bytes: Vec<u8>) {
-    let _ = WEB_CHINESE.set(Arc::new(FontData::from_owned(bytes)));
+    let mut data = FontData::from_owned(bytes);
+    data.tweak = web_chinese_tweak();
+    let _ = WEB_CHINESE.set(Arc::new(data));
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn configure_web_chinese_bold(bytes: Vec<u8>) {
+    let mut data = FontData::from_owned(bytes);
+    data.tweak = web_chinese_tweak();
+    let _ = WEB_CHINESE_BOLD.set(Arc::new(data));
 }
 
 /// The font-data name of the installed Hangul face [`install`] appends to every family.
@@ -145,15 +170,35 @@ fn install_thai(fonts: &mut FontDefinitions) {
     }
 }
 
+fn install_system_chinese(fonts: &mut FontDefinitions, regular: Option<Arc<FontData>>, bold: Option<Arc<FontData>>) {
+    let has_regular = regular.is_some();
+    let has_bold = bold.is_some();
+    if let Some(font) = regular {
+        fonts.font_data.insert("system-chinese".into(), font);
+    }
+    if let Some(font) = bold {
+        fonts.font_data.insert("system-chinese-bold".into(), font);
+    }
+    if !has_regular && !has_bold {
+        return;
+    }
+    for (family, stack) in &mut fonts.families {
+        let heavy = matches!(family, FontFamily::Name(n) if matches!(n.as_ref(), "semibold" | "medium"));
+        if heavy && has_bold {
+            stack.push("system-chinese-bold".into());
+        }
+        if has_regular {
+            stack.push("system-chinese".into());
+        } else if !heavy && has_bold {
+            stack.push("system-chinese-bold".into());
+        }
+    }
+}
+
 fn install_chinese(fonts: &mut FontDefinitions) {
     let chinese: Vec<_> = craft_fonts().collect();
     if chinese.is_empty() {
-        if let Some(font) = system_font() {
-            fonts.font_data.insert("system-chinese".into(), font);
-            for stack in fonts.families.values_mut() {
-                stack.push("system-chinese".into());
-            }
-        }
+        install_system_chinese(fonts, system_font(), system_font_bold());
         return;
     }
     let name = |f: &filmcraft_text::fonts::CraftFont| format!("craft:{} {}", f.family, f.style);
@@ -192,6 +237,25 @@ mod font_blob_tests {
         for (family, stack) in &fonts.families {
             let thai = stack.iter().filter(|n| n.starts_with("craft:Noto Sans Thai") || n.as_str() == THAI_FACE).count();
             assert_eq!(thai, 1, "{family:?}: {stack:?}");
+        }
+    }
+
+    #[test]
+    fn dual_weight_system_chinese_maps_heavy_families_to_bold_first() {
+        let mut fonts = FontDefinitions::default();
+        fonts.families.insert(FontFamily::Name("semibold".into()), vec!["inter-semibold".into()]);
+        fonts.families.insert(FontFamily::Name("medium".into()), vec!["inter-medium".into()]);
+        let reg = Arc::new(FontData::from_owned(vec![0u8; 4]));
+        let bold = Arc::new(FontData::from_owned(vec![1u8; 4]));
+        install_system_chinese(&mut fonts, Some(reg), Some(bold));
+        let prop = &fonts.families[&FontFamily::Proportional];
+        assert!(prop.iter().any(|f| f == "system-chinese"));
+        assert!(!prop.iter().any(|f| f == "system-chinese-bold"));
+        for heavy in ["semibold", "medium"] {
+            let stack = &fonts.families[&FontFamily::Name(heavy.into())];
+            let bold_pos = stack.iter().position(|f| f == "system-chinese-bold");
+            let reg_pos = stack.iter().position(|f| f == "system-chinese");
+            assert!(bold_pos < reg_pos, "{heavy} should prefer bold Chinese before regular: {stack:?}");
         }
     }
 }

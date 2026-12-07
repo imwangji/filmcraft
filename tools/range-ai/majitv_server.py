@@ -592,7 +592,14 @@ def build_server(
             raise ValueError("--origin must be an HTTPS origin without credentials, query, or path")
         origins.add(origin.rstrip("/"))
     service = partial(Handler, directory=str(www))
-    Handler.extensions_map = {**Handler.extensions_map, ".wasm": "application/wasm", ".js": "text/javascript", ".otf": "font/otf"}
+    Handler.extensions_map = {
+        **Handler.extensions_map,
+        ".wasm": "application/wasm",
+        ".js": "text/javascript",
+        ".otf": "font/otf",
+        ".ttf": "font/ttf",
+        ".woff2": "font/woff2",
+    }
     server = MajitvHTTPServer((host, port), service)
     actual_port = server.server_address[1]
     if port == 0:

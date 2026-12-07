@@ -163,9 +163,14 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
     let majitv = canvas.get_attribute("data-filmcraft-edition").as_deref() == Some("majitv");
     let interface_language = canvas.get_attribute("data-interface-language").as_deref().and_then(Language::parse);
     if let Some(url) = canvas.get_attribute("data-chinese-font") {
-        let file = api::fetch_file(&url, Some("Noto Sans CJK SC".to_owned())).await?;
+        let file = api::fetch_file(&url, Some("Noto Sans SC Medium".to_owned())).await?;
         let bytes = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await?;
         filmcraft_ui_egui::i18n::configure_web_chinese_font(js_sys::Uint8Array::new(&bytes).to_vec());
+    }
+    if let Some(url) = canvas.get_attribute("data-chinese-font-bold") {
+        let file = api::fetch_file(&url, Some("Noto Sans SC Bold".to_owned())).await?;
+        let bytes = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await?;
+        filmcraft_ui_egui::i18n::configure_web_chinese_bold_font(js_sys::Uint8Array::new(&bytes).to_vec());
     }
 
     // Host modes (`craft-web-host`): `?host=parent`, a same-origin page framing FilmCraft in an
