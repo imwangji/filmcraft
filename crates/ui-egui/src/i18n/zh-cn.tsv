@@ -4014,3 +4014,12 @@
 	No captions or server media found in this sequence. Paste script / SRT first.	当前序列没有字幕或已上传的音视频素材，请先在「口播稿」中粘贴内容。
 	Invalid source list response: {error}	推荐片单返回格式无效：{error}
 	Whole-film source recommendations require the MAJI TV web server.	整片推荐片单功能需连接 MAJI TV 服务端。
+	AI Editing Advice (Selected Clip)	AI 剪辑建议（选中片段）
+	AI Editing Advice (This Clip)	AI 剪辑建议（当前片段）
+	AI Editing Advice (I/O Range)	AI 剪辑建议（I/O 区间）
+	Select a clip on the timeline first.	请先在时间线上选中一个视频或音频片段。
+	No captions or server media found in the selected clip. Paste script or SRT below.	当前选中片段没有可分析的字幕或服务端原片，请在下方粘贴口播稿 / SRT。
+	Analyze Clip	分析当前片段
+	Mark In/Out (I / O) or select a clip on the timeline first.	请先按 I / O 标记入出点，或在时间线上选中任意片段。
+	Right-click any clip on the timeline (or mark In / Out with I / O) and choose AI Editing Advice. You can also paste spoken script or SRT captions directly.	右键点击时间线上的任意片段（或按 I / O 标记入出点后右键时间线），选择「AI 剪辑建议」即可分析；也可以直接粘贴口播稿或 SRT 字幕。
+	Fragment	片段

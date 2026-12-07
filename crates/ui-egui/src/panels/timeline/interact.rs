@@ -1429,7 +1429,7 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
             let picked: Vec<&filmcraft_project::TrackItem> = sel.iter().filter_map(|c| seq.find_item(*c).map(|(_, it)| it)).collect();
             let all_enabled = !picked.is_empty() && picked.iter().all(|it| it.enabled);
             let linked = picked.iter().any(|it| it.link.is_some());
-            crate::panels::ai_advice::menu_item(app, &ctx, ui, "timeline.clipMenu.aiEditingAdvice");
+            crate::panels::ai_advice::clip_menu_items(app, &ctx, ui);
             ui.separator();
             let mut first = true;
             for group in CLIP_MENU {

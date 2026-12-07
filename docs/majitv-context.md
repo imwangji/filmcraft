@@ -173,7 +173,8 @@ py -3 .\Start-Majitv.py
 - `2e3e8fd1` `MAJI-24`: Upgrade MAJI TV web Chinese typography to dual-weight `NotoSansSC-Medium.otf` (body) + `NotoSansSC-Bold.otf` (semibold/medium headings & buttons) with optical `FontTweak` baseline/scale alignment and versioned font URLs (Issue #11)
 - `9a72e3c2` `MAJI-25`: Require GitHub Issues and regression checklists for every bug and companion-service fix (Issue #12)
 - `6e905b0d` `MAJI-26`: Redesign AI Editing Advice panel with segmented tabs, proportional technique bar, 3px color-coded cards, prominent action callouts, progressive disclosure for rationale/SFX/templates/references, slim 1-line breathers, and collapsible checklist groups with progress counters (Issue #13)
-- `MAJI-27`: Add whole-project downloadable media source recommendation list (`POST /api/v1/packaging-analyzer/source-plan` + `.md` export), cross-checking local `FilmLibrary` (`127.0.0.1:8765`), and 3rd `推荐片单` tab in AI Editing Advice panel with Movies/Documentaries/YouTube/Interviews cards, playhead timecode jumps, and YouTube/Bilibili/FilmLibrary search shortcuts (Issue #14)
+- `5b281922` / `094ded4f` `MAJI-27`: Add whole-project downloadable media source recommendation list (`POST /api/v1/packaging-analyzer/source-plan` + `.md` export), cross-checking local `FilmLibrary` (`127.0.0.1:8765`), and 3rd `推荐片单` tab in AI Editing Advice panel with Movies/Documentaries/YouTube/Interviews cards, playhead timecode jumps, and YouTube/Bilibili/FilmLibrary search shortcuts (Issue #14)
+- `MAJI-28`: Allow right-clicking any cut clip fragment on the timeline to run AI Editing Advice (`timeline.aiEditingAdviceClip`) directly without marking In/Out points, isolating the selected fragment's (and linked audio partner's) server timestamps or falling back to underlying dialogue audio, with smart toolbar & clip menu labeling (Issue #15)
 
 > 仓库根目录有一个用户本地测试音频文件（未跟踪），提交时务必只 `git add` 本次需求相关文件，切勿 `git add -A`。
 

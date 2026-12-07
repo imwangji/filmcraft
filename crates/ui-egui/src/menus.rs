@@ -25,6 +25,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("file.projectHub", "Project Hub…", ["File"], None),
     uic!("file.importFolder", "Import Folder…", ["File"], None),
     uic!("timeline.aiEditingAdvice", "AI Editing Advice", ["Markers"], None),
+    uic!("timeline.aiEditingAdviceClip", "AI Editing Advice (Selected Clip)", ["Markers"], None),
     uic!("timeline.analyzePackaging", "Analyze Packaging", ["Markers"], None),
     uic!("timeline.findMatchingMedia", "Find Matching Media", ["Markers"], None),
     uic!("timeline.generateAiVideo", "Generate AI Video", ["Markers"], None),
@@ -260,6 +261,9 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
     }
     if id == "timeline.aiEditingAdvice" {
         return crate::panels::ai_advice::open_for_current_range(app, ctx).map(|()| Value::Null);
+    }
+    if id == "timeline.aiEditingAdviceClip" {
+        return crate::panels::ai_advice::open_for_selected_clips(app, ctx).map(|()| Value::Null);
     }
     if let Some(tool) = crate::range_ai::Tool::for_command(id) {
         return crate::range_ai::open(app, tool).map(|()| Value::Null);
@@ -1266,6 +1270,8 @@ pub fn menu_items_for(session: &filmcraft_engine::Session) -> Vec<MenuItem> {
         }
         let enabled = if c.id == "timeline.aiEditingAdvice" {
             crate::panels::ai_advice::enabled(session)
+        } else if c.id == "timeline.aiEditingAdviceClip" {
+            crate::panels::ai_advice::clip_enabled(session)
         } else {
             crate::range_ai::Tool::for_command(c.id).is_none() || crate::range_ai::enabled(session)
         };

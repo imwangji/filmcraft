@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use egui::{Align, Color32, Layout, Rect, RichText, Stroke};
-use filmcraft_project::{ItemId, ItemKind, MediaRef, Project};
+use filmcraft_project::{ClipId, ItemId, ItemKind, MediaRef, Project, TrackItem};
 use filmcraft_time::{TICKS_PER_SECOND, Tick, TimeDisplay, format_time};
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
@@ -80,6 +80,8 @@ impl RangeAnchor {
 #[derive(Default)]
 pub struct State {
     range: Option<RangeAnchor>,
+    target_label: Option<String>,
+    last_was_clip: bool,
     input_text: String,
     input_is_srt: bool,
     show_input: bool,
@@ -308,8 +310,45 @@ pub fn enabled(session: &filmcraft_engine::Session) -> bool {
     start >= Tick::ZERO && out >= start
 }
 
+/// Compute the bounding timeline range `[min_start, max_end)` and display label
+/// for the currently selected clip(s) on the active sequence.
+pub fn selected_clips_range(session: &filmcraft_engine::Session) -> Option<(Tick, Tick, String)> {
+    let seq = session.active_sequence()?;
+    let mut picked: Vec<&TrackItem> =
+        session.state.selection.iter().filter_map(|cid| seq.find_item(*cid).map(|(_, it)| it)).filter(|it| it.end() > it.start).collect();
+    if picked.is_empty() {
+        return None;
+    }
+    picked.sort_by_key(|it| (it.start, it.id.0));
+    let start = picked.iter().map(|it| it.start).min()?;
+    let end = picked.iter().map(|it| it.end()).max()?;
+    if end <= start {
+        return None;
+    }
+
+    let first = picked[0];
+    let first_name = if !first.name.trim().is_empty() {
+        first.name.trim().to_owned()
+    } else {
+        session.project.item(first.item).map(|p| p.name.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| tl!("Clip").to_owned())
+    };
+
+    // Treat linked V+A clip pairs sharing one link id or identical bounds as a single logical fragment.
+    let mut logical_units: HashSet<(Option<u64>, Tick, Tick)> = HashSet::new();
+    for it in &picked {
+        logical_units.insert((it.link, it.start, it.end()));
+    }
+    let label = if logical_units.len() > 1 { format!("{first_name} (+{})", logical_units.len() - 1) } else { first_name };
+    Some((start, end, label))
+}
+
+/// Whether at least one timeline clip fragment is currently selected on the active sequence.
+pub fn clip_enabled(session: &filmcraft_engine::Session) -> bool {
+    selected_clips_range(session).is_some()
+}
+
 /// Draw the `AI Editing Advice` (`AI 剪辑建议`) button inside a timeline context menu
-/// (ruler, clip, or gap) so every timeline entry point behaves identically.
+/// (ruler or gap) for the active In/Out range.
 pub fn menu_item(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, auto_id: &str) {
     let label = tl!("AI Editing Advice");
     let ok = enabled(&app.session);
@@ -326,18 +365,58 @@ pub fn menu_item(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui,
     }
 }
 
+/// Draw `AI Editing Advice` menu entries inside a timeline clip right-click menu.
+///
+/// - When no In/Out range is marked, shows a single `AI Editing Advice` button that
+///   analyzes the clicked/selected clip fragment directly without requiring I/O marks.
+/// - When an In/Out range IS also marked, offers both `AI Editing Advice (This Clip)`
+///   and `AI Editing Advice (I/O Range)` so there is no ambiguity.
+pub fn clip_menu_items(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui) {
+    let has_io = enabled(&app.session);
+    let has_clip = clip_enabled(&app.session);
+
+    let clip_label = if has_io { tl!("AI Editing Advice (This Clip)") } else { tl!("AI Editing Advice") };
+    let mut clip_btn = ui.add_enabled(has_clip, egui::Button::new(clip_label));
+    if !has_clip {
+        clip_btn = clip_btn.on_disabled_hover_text(tl!("Select a clip on the timeline first."));
+    }
+    app.auto.add("timeline.clipMenu.aiEditingAdviceClip", clip_btn.rect, clip_label);
+    if clip_btn.clicked() {
+        if let Err(error) = open_for_selected_clips(app, ctx) {
+            app.ui.status = error;
+        }
+        ui.close();
+    }
+
+    if has_io {
+        let io_label = tl!("AI Editing Advice (I/O Range)");
+        let io_btn = ui.add(egui::Button::new(io_label));
+        app.auto.add("timeline.clipMenu.aiEditingAdvice", io_btn.rect, io_label);
+        if io_btn.clicked() {
+            if let Err(error) = open_for_current_range(app, ctx) {
+                app.ui.status = error;
+            }
+            ui.close();
+        }
+    }
+}
+
 /// Command handler for `timeline.aiEditingAdvice`.
 ///
 /// Opens/activates `PanelKind::AiAdvice`, extracts the active In/Out range text
 /// as `.srt` (from captions or transcript), and immediately submits the analysis
 /// request when text is found. If no captions/transcript exist yet in the range,
-/// opens the panel ready for the user to paste spoken text or SRT.
+/// sends timestamp-only server clip segments for automatic server-side transcription,
+/// or opens the script/SRT input drawer as fallback.
 pub fn open_for_current_range(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<(), String> {
     let Some(range) = RangeAnchor::current(app) else {
         return Err(tl!("Mark In and Out points on the timeline first (I / O).").to_owned());
     };
     app.show_panel(PanelKind::AiAdvice);
     app.ai_advice.range = Some(range);
+    app.ai_advice.target_label = None;
+    app.ai_advice.last_was_clip = false;
+    app.ai_advice.tab = Tab::Sentences;
     app.ai_advice.error = None;
     if let Some((srt, is_srt)) = extract_range_srt(&app.session, range.start, range.end) {
         app.ai_advice.input_text = srt;
@@ -357,6 +436,47 @@ pub fn open_for_current_range(app: &mut FilmcraftApp, ctx: &egui::Context) -> Re
         } else {
             app.ai_advice.show_input = true;
             app.ui.status = tl!("No clips or captions found in the selected In/Out range. Place media on the timeline or paste script / SRT below.").to_owned();
+        }
+    }
+    Ok(())
+}
+
+/// Command handler for `timeline.aiEditingAdviceClip`.
+///
+/// Opens/activates `PanelKind::AiAdvice` and analyzes the currently selected timeline
+/// clip fragment(s) directly without requiring In/Out marks.
+pub fn open_for_selected_clips(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<(), String> {
+    let Some(sequence) = app.session.state.active_sequence else {
+        return Err(tl!("No active sequence.").to_owned());
+    };
+    let Some((start, end, label)) = selected_clips_range(&app.session) else {
+        return Err(tl!("Select a clip on the timeline first.").to_owned());
+    };
+    let range = RangeAnchor { document: app.session.document_epoch, sequence, start, end };
+    app.show_panel(PanelKind::AiAdvice);
+    app.ai_advice.range = Some(range);
+    app.ai_advice.target_label = Some(label);
+    app.ai_advice.last_was_clip = true;
+    app.ai_advice.tab = Tab::Sentences;
+    app.ai_advice.error = None;
+    if let Some((srt, is_srt)) = extract_range_srt(&app.session, range.start, range.end) {
+        app.ai_advice.input_text = srt;
+        app.ai_advice.input_is_srt = is_srt;
+        app.ai_advice.show_input = false;
+        submit_analysis(app, ctx);
+    } else {
+        let segments = collect_selected_clip_segments(&app.session, range.start, range.end);
+        let server_segments: Vec<RangeSegment> = segments.into_iter().filter(|s| !s.file_id.is_empty()).collect();
+        if !server_segments.is_empty() && app.hooks.packaging_analyze.is_some() {
+            app.ai_advice.show_input = false;
+            submit_range_analysis(app, ctx, range, server_segments);
+        } else if !server_segments.is_empty() {
+            app.ai_advice.show_input = true;
+            app.ui.status =
+                tl!("Server-side range audio transcription is available in the MAJI TV web server edition. Please paste script or SRT below.").to_owned();
+        } else {
+            app.ai_advice.show_input = true;
+            app.ui.status = tl!("No captions or server media found in the selected clip. Paste script or SRT below.").to_owned();
         }
     }
     Ok(())
@@ -529,31 +649,57 @@ fn draw_loading_state(ui: &mut egui::Ui, t: &Tokens, analyzing_audio: bool) {
 }
 
 fn draw_toolbar(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
-    let range_text = app.ai_advice.range.or_else(|| RangeAnchor::current(app)).and_then(|r| {
-        let seq = app.session.project.sequence(r.sequence)?;
-        let rate = seq.settings.frame_rate;
-        let df = seq.settings.drop_frame;
-        let a = format_time(r.start, rate, df, TimeDisplay::Timecode, 48_000);
-        let b = format_time(r.end, rate, df, TimeDisplay::Timecode, 48_000);
-        Some(format!("{a} – {b}"))
-    });
+    let target_display = if let Some(r) = app.ai_advice.range {
+        app.session.project.sequence(r.sequence).map(|seq| {
+            let rate = seq.settings.frame_rate;
+            let df = seq.settings.drop_frame;
+            let a = format_time(r.start, rate, df, TimeDisplay::Timecode, 48_000);
+            let b = format_time(r.end, rate, df, TimeDisplay::Timecode, 48_000);
+            (app.ai_advice.target_label.clone(), format!("{a} – {b}"))
+        })
+    } else if let Some(r) = RangeAnchor::current(app) {
+        app.session.project.sequence(r.sequence).map(|seq| {
+            let rate = seq.settings.frame_rate;
+            let df = seq.settings.drop_frame;
+            let a = format_time(r.start, rate, df, TimeDisplay::Timecode, 48_000);
+            let b = format_time(r.end, rate, df, TimeDisplay::Timecode, 48_000);
+            (None, format!("{a} – {b}"))
+        })
+    } else if let Some((start, end, label)) = selected_clips_range(&app.session) {
+        app.session.active_sequence().map(|seq| {
+            let rate = seq.settings.frame_rate;
+            let df = seq.settings.drop_frame;
+            let a = format_time(start, rate, df, TimeDisplay::Timecode, 48_000);
+            let b = format_time(end, rate, df, TimeDisplay::Timecode, 48_000);
+            (Some(label), format!("{a} – {b}"))
+        })
+    } else {
+        None
+    };
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
-        let can_range = enabled(&app.session) && app.ai_advice.pending.is_none();
+        let has_io = enabled(&app.session);
+        let has_clip = clip_enabled(&app.session);
+        let busy = app.ai_advice.pending.is_some();
+        let use_clip_mode = !has_io && has_clip;
+        let can_analyze = (has_io || has_clip) && !busy;
+        let primary_label = if use_clip_mode { tl!("Analyze Clip") } else { tl!("Analyze I/O") };
+        let primary_auto = if use_clip_mode { "aiAdvice.analyzeClip" } else { "aiAdvice.analyzeRange" };
         let reanalyze = ui
             .add_enabled(
-                can_range,
-                egui::Button::new(RichText::new(tl!("Analyze I/O")).font(Tokens::semibold(11.5)).color(if can_range { Color32::WHITE } else { t.text_dim }))
-                    .fill(if can_range { t.accent } else { t.field_bg })
+                can_analyze,
+                egui::Button::new(RichText::new(primary_label).font(Tokens::semibold(11.5)).color(if can_analyze { Color32::WHITE } else { t.text_dim }))
+                    .fill(if can_analyze { t.accent } else { t.field_bg })
                     .corner_radius(4.0),
             )
-            .on_disabled_hover_text(tl!("Mark In and Out points on the timeline first (I / O)."));
-        app.auto.add_response("aiAdvice.analyzeRange", &reanalyze, tl!("Analyze I/O Range"));
-        if reanalyze.clicked()
-            && let Err(e) = open_for_current_range(app, ctx)
-        {
-            app.ui.status = e;
+            .on_disabled_hover_text(tl!("Mark In/Out (I / O) or select a clip on the timeline first."));
+        app.auto.add_response(primary_auto, &reanalyze, primary_label);
+        if reanalyze.clicked() {
+            let res = if use_clip_mode { open_for_selected_clips(app, ctx) } else { open_for_current_range(app, ctx) };
+            if let Err(e) = res {
+                app.ui.status = e;
+            }
         }
 
         let can_plan = app.session.active_sequence().is_some() && app.ai_advice.source_pending.is_none();
@@ -614,9 +760,15 @@ fn draw_toolbar(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, 
         }
     });
 
-    if let Some(range_tc) = range_text {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(tl!("I/O")).size(10.5).color(t.text_faint));
+    if let Some((clip_label, range_tc)) = target_display {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 2.0);
+            if let Some(name) = clip_label {
+                ui.label(RichText::new(tl!("Fragment")).size(10.5).color(t.text_faint));
+                ui.label(RichText::new(format!("· {name}")).size(10.5).color(t.text_dim));
+            } else {
+                ui.label(RichText::new(tl!("I/O")).size(10.5).color(t.text_faint));
+            }
             ui.label(RichText::new(range_tc).font(Tokens::mono(11.0)).color(t.text_dim));
         });
     }
@@ -671,7 +823,7 @@ fn draw_error_banner(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui:
                 app.auto.add_response("aiAdvice.retry", &retry, tl!("Retry"));
                 if retry.clicked() {
                     if app.ai_advice.input_text.trim().is_empty() {
-                        let _ = open_for_current_range(app, ctx);
+                        let _ = if app.ai_advice.last_was_clip { open_for_selected_clips(app, ctx) } else { open_for_current_range(app, ctx) };
                     } else {
                         submit_analysis(app, ctx);
                     }
@@ -692,7 +844,7 @@ fn draw_empty_state(app: &mut FilmcraftApp, _ctx: &egui::Context, ui: &mut egui:
             ui.add_space(4.0);
             ui.label(
                 RichText::new(tl!(
-                    "Mark In (I) and Out (O) on the timeline, then right-click the timeline and choose AI Editing Advice. You can also paste spoken script or SRT captions directly."
+                    "Right-click any clip on the timeline (or mark In / Out with I / O) and choose AI Editing Advice. You can also paste spoken script or SRT captions directly."
                 ))
                 .size(11.5)
                 .color(t.text_dim),
@@ -1464,7 +1616,7 @@ fn submit_analysis(app: &mut FilmcraftApp, ctx: &egui::Context) {
         return;
     }
     let is_srt = app.ai_advice.input_is_srt || looks_like_srt(&text);
-    let title = active_title(app);
+    let title = analysis_title(app);
     let payload = json!({
         "title": title,
         "text": text,
@@ -1514,7 +1666,7 @@ fn submit_analysis(app: &mut FilmcraftApp, ctx: &egui::Context) {
 
 fn submit_range_analysis(app: &mut FilmcraftApp, ctx: &egui::Context, range: RangeAnchor, segments: Vec<RangeSegment>) {
     let payload = json!({
-        "title": active_title(app),
+        "title": analysis_title(app),
         "range_start_ms": tick_to_ms(range.start),
         "range_end_ms": tick_to_ms(range.end),
         "save": true,
@@ -1883,6 +2035,20 @@ fn resolve_media_path(project: &Project, item: ItemId, depth: usize) -> Option<S
     }
 }
 
+fn resolve_media_has_audio(project: &Project, item: ItemId, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let Some(proj_item) = project.item(item) else {
+        return false;
+    };
+    match &proj_item.kind {
+        ItemKind::Media(clip) => !clip.info.audio_streams.is_empty(),
+        ItemKind::Subclip { parent, .. } => resolve_media_has_audio(project, *parent, depth + 1),
+        _ => false,
+    }
+}
+
 fn parse_server_file_id(path: &str) -> Option<String> {
     let rest = path.strip_prefix("/server-files/")?;
     let id = rest.split('/').next()?;
@@ -1904,10 +2070,69 @@ pub fn collect_range_segments(session: &filmcraft_engine::Session, start: Tick, 
 
     let mut out = Vec::new();
     let mut seen: HashSet<(String, u64, u64, u64)> = HashSet::new();
-    collect_segments_from_tracks(&session.project, &seq.audio_tracks, true, start, end, &mut out, &mut seen);
+    collect_segments_from_tracks(&session.project, &seq.audio_tracks, true, (start, end), &mut out, &mut seen);
     if out.is_empty() {
-        collect_segments_from_tracks(&session.project, &seq.video_tracks, false, start, end, &mut out, &mut seen);
+        collect_segments_from_tracks(&session.project, &seq.video_tracks, false, (start, end), &mut out, &mut seen);
     }
+    out.sort_by(|a, b| a.timeline_offset_sec.total_cmp(&b.timeline_offset_sec));
+    out
+}
+
+/// Collect timestamp-only segments for the currently selected timeline clip fragment(s)
+/// within `[start, end)` without requiring In/Out marks.
+///
+/// Priority order:
+/// 1. Selected clips (and their linked partners) on enabled, unmuted audio tracks.
+/// 2. Selected clips (and their linked partners) on enabled video tracks carrying embedded audio.
+/// 3. Any overlapping enabled, unmuted audio tracks in `[start, end)` (so right-clicking a
+///    silent B-roll or title clip sitting over host dialogue still analyzes the dialogue).
+/// 4. Selected clips (and their linked partners) on enabled video tracks, or finally all
+///    overlapping video tracks in `[start, end)`.
+pub fn collect_selected_clip_segments(session: &filmcraft_engine::Session, start: Tick, end: Tick) -> Vec<RangeSegment> {
+    let Some(seq) = session.active_sequence() else {
+        return Vec::new();
+    };
+    if end <= start {
+        return Vec::new();
+    }
+
+    let selected_ids: HashSet<ClipId> = session.state.selection.iter().copied().collect();
+    if selected_ids.is_empty() {
+        return collect_range_segments(session, start, end);
+    }
+    let linked_ids: HashSet<u64> = selected_ids.iter().filter_map(|cid| seq.find_item(*cid).and_then(|(_, it)| it.link)).collect();
+    let matches_selected = |it: &TrackItem| selected_ids.contains(&it.id) || it.link.is_some_and(|l| linked_ids.contains(&l));
+
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, u64, u64, u64)> = HashSet::new();
+
+    // 1. Selected / linked audio clips
+    collect_filtered_segments(&session.project, &seq.audio_tracks, true, (start, end), &matches_selected, &mut out, &mut seen);
+    // 2. Selected / linked video clips with embedded audio
+    if out.is_empty() {
+        collect_filtered_segments(
+            &session.project,
+            &seq.video_tracks,
+            false,
+            (start, end),
+            &|it| matches_selected(it) && resolve_media_has_audio(&session.project, it.item, 0),
+            &mut out,
+            &mut seen,
+        );
+    }
+    // 3. Underlying dialogue audio overlapping [start, end) (e.g. silent B-roll / graphic selected)
+    if out.is_empty() {
+        collect_segments_from_tracks(&session.project, &seq.audio_tracks, true, (start, end), &mut out, &mut seen);
+    }
+    // 4. Selected / linked video clips regardless of probed audio stream metadata
+    if out.is_empty() {
+        collect_filtered_segments(&session.project, &seq.video_tracks, false, (start, end), &matches_selected, &mut out, &mut seen);
+    }
+    // 5. Fallback: any overlapping video clips in [start, end)
+    if out.is_empty() {
+        collect_segments_from_tracks(&session.project, &seq.video_tracks, false, (start, end), &mut out, &mut seen);
+    }
+
     out.sort_by(|a, b| a.timeline_offset_sec.total_cmp(&b.timeline_offset_sec));
     out
 }
@@ -1916,8 +2141,19 @@ fn collect_segments_from_tracks(
     project: &Project,
     tracks: &[filmcraft_project::Track],
     check_muted: bool,
-    start: Tick,
-    end: Tick,
+    range: (Tick, Tick),
+    out: &mut Vec<RangeSegment>,
+    seen: &mut HashSet<(String, u64, u64, u64)>,
+) {
+    collect_filtered_segments(project, tracks, check_muted, range, &|_| true, out, seen);
+}
+
+fn collect_filtered_segments(
+    project: &Project,
+    tracks: &[filmcraft_project::Track],
+    check_muted: bool,
+    (start, end): (Tick, Tick),
+    predicate: &dyn Fn(&TrackItem) -> bool,
     out: &mut Vec<RangeSegment>,
     seen: &mut HashSet<(String, u64, u64, u64)>,
 ) {
@@ -1926,7 +2162,7 @@ fn collect_segments_from_tracks(
             continue;
         }
         for it in &tr.items {
-            if !it.enabled || it.reverse || it.frame_hold.is_some() || it.speed <= 0.0 {
+            if !it.enabled || it.reverse || it.frame_hold.is_some() || it.speed <= 0.0 || !predicate(it) {
                 continue;
             }
             let it_end = it.end();
@@ -1972,6 +2208,11 @@ fn active_title(app: &FilmcraftApp) -> String {
         (true, Some(seq)) => seq.to_owned(),
         (true, None) => "FilmCraft Sequence".to_owned(),
     }
+}
+
+fn analysis_title(app: &FilmcraftApp) -> String {
+    let base = active_title(app);
+    if let Some(clip_label) = app.ai_advice.target_label.as_deref().filter(|s| !s.is_empty()) { format!("{base} ({clip_label})") } else { base }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2568,5 +2809,44 @@ mod tests {
         assert_eq!(plan.movies.len(), 1);
         assert!(plan.documentaries[0].in_local_library);
         assert_eq!(url_encode_query("BBC 细胞"), "BBC+%E7%BB%86%E8%83%9E");
+    }
+
+    #[test]
+    fn selected_clips_range_and_segments_isolate_cut_fragment_without_io() {
+        let mut session = test_session();
+        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
+        let host_id = session.execute("file.newColorMatte", json!({"name": "host.mp4", "color": "#223344"})).unwrap()["item"].as_u64().unwrap();
+        session.execute("timeline.place", json!({"item": host_id, "track": "V1", "time": 0, "duration": Tick::from_seconds_f64(30.0).0})).unwrap();
+        {
+            let proj = std::sync::Arc::make_mut(&mut session.project);
+            if let Some(item) = proj.items.get_mut(&ItemId(host_id))
+                && let ItemKind::Media(clip) = &mut item.kind
+            {
+                clip.media = MediaRef::File { path: "/server-files/20261207-120000-clipfrag/host.mp4".into() };
+            }
+        }
+        let v1_id = session.active_sequence().unwrap().video_tracks[0].id;
+        let first_clip = session.active_sequence().unwrap().video_tracks[0].items[0].id;
+        // Cut the 30s clip into three 10s fragments: [0..10s], [10..20s], [20..30s], with NO I/O marks.
+        session.execute("timeline.razor", json!({"time": Tick::from_seconds_f64(10.0).0, "track": v1_id.0, "clip": first_clip.0})).unwrap();
+        let second_clip = session.active_sequence().unwrap().video_tracks[0].items[1].id;
+        session.execute("timeline.razor", json!({"time": Tick::from_seconds_f64(20.0).0, "track": v1_id.0, "clip": second_clip.0})).unwrap();
+
+        let middle_clip = session.active_sequence().unwrap().video_tracks[0].items[1].id;
+        session.execute("timeline.select", json!({"clips": [middle_clip.0]})).unwrap();
+
+        assert!(!enabled(&session), "no I/O points are marked");
+        assert!(clip_enabled(&session), "a cut fragment is selected");
+        let (start, end, label) = selected_clips_range(&session).unwrap();
+        assert!((start.seconds() - 10.0).abs() < 1e-3);
+        assert!((end.seconds() - 20.0).abs() < 1e-3);
+        assert_eq!(label, "host.mp4");
+
+        let segs = collect_selected_clip_segments(&session, start, end);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].file_id, "20261207-120000-clipfrag");
+        assert!((segs[0].source_in_sec - 10.0).abs() < 1e-3);
+        assert!((segs[0].duration_sec - 10.0).abs() < 1e-3);
+        assert!((segs[0].timeline_offset_sec - 0.0).abs() < 1e-3);
     }
 }
