@@ -2,6 +2,7 @@
 
 from http.client import HTTPConnection
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -312,6 +313,123 @@ class ServerApiTests(unittest.TestCase):
                 )
                 self.assertEqual(args[args.index("-g") + 1], expected_gop)
                 self.assertEqual(args[args.index("-bf") + 1], "0")
+
+    def test_packaging_analyzer_proxy_forwards_health_analyze_markdown_and_clip_range(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        sample_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x11" * 100
+        seen_bodies: list[dict] = []
+
+        class MockAnalyzer(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/health":
+                    body = json.dumps({"status": "ok", "service": "ai-editing-packaging-analyzer"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/api/analyses/demo-1.md":
+                    body = "# AI 剪辑执行表\n".encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/api/clip/case_01.mp4":
+                    rng = self.headers.get("Range")
+                    if rng == "bytes=0-15":
+                        chunk = sample_mp4[:16]
+                        self.send_response(206)
+                        self.send_header("Content-Type", "video/mp4")
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Range", f"bytes 0-15/{len(sample_mp4)}")
+                        self.send_header("Content-Length", str(len(chunk)))
+                        self.end_headers()
+                        self.wfile.write(chunk)
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(len(sample_mp4)))
+                    self.end_headers()
+                    self.wfile.write(sample_mp4)
+                    return
+                self.send_error(404)
+
+            def do_POST(self):
+                if self.path == "/api/analyze":
+                    n = int(self.headers.get("Content-Length", "0"))
+                    payload = json.loads(self.rfile.read(n).decode("utf-8"))
+                    seen_bodies.append(payload)
+                    resp = {
+                        "analysis_id": "demo-1",
+                        "title": payload.get("title", ""),
+                        "summary": {"total_sentences": 1, "action_sentences": 1, "breather_sentences": 0, "action_ratio": 1.0},
+                        "sentences": [
+                            {
+                                "index": 1,
+                                "sentence_id": "S0001",
+                                "start_ms": 0,
+                                "end_ms": 4000,
+                                "text": "测试口播",
+                                "needs_action": True,
+                                "primary_technique": "host_punch_in",
+                                "primary_label": "主播推近放大",
+                                "primary_short": "推近放大",
+                                "primary_color": "#f59e0b",
+                                "editor_action": "推近 120%",
+                            }
+                        ],
+                    }
+                    body = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_error(404)
+
+        mock = HTTPServer(("127.0.0.1", 0), MockAnalyzer)
+        mock_thread = threading.Thread(target=mock.serve_forever, daemon=True)
+        mock_thread.start()
+        prev_url = os.environ.get("FILMCRAFT_PACKAGING_ANALYZER_URL")
+        os.environ["FILMCRAFT_PACKAGING_ANALYZER_URL"] = f"http://127.0.0.1:{mock.server_address[1]}"
+        try:
+            status, _, data = self.request("GET", "/api/v1/packaging-analyzer/health")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(data)["status"], "ok")
+
+            req_body = json.dumps({"title": "测试工程", "text": "1\n00:00:00,000 --> 00:00:04,000\n测试口播\n", "is_srt": True, "save": True}).encode("utf-8")
+            status, _, data = self.request("POST", "/api/v1/packaging-analyzer/analyze", body=req_body, headers={"Content-Type": "application/json"})
+            self.assertEqual(status, 200)
+            analyzed = json.loads(data)
+            self.assertEqual(analyzed["analysis_id"], "demo-1")
+            self.assertEqual(analyzed["sentences"][0]["primary_technique"], "host_punch_in")
+            self.assertEqual(len(seen_bodies), 1)
+
+            status, headers, md = self.request("GET", "/api/v1/packaging-analyzer/analyses/demo-1.md")
+            self.assertEqual(status, 200)
+            self.assertIn("text/markdown", headers["Content-Type"])
+            self.assertIn("AI 剪辑执行表", md.decode("utf-8"))
+
+            status, headers, chunk = self.request("GET", "/api/v1/packaging-analyzer/clip/case_01.mp4", headers={"Range": "bytes=0-15"})
+            self.assertEqual(status, 206)
+            self.assertEqual(chunk, sample_mp4[:16])
+            self.assertTrue(headers["Content-Range"].startswith("bytes 0-15/"))
+        finally:
+            if prev_url is None:
+                os.environ.pop("FILMCRAFT_PACKAGING_ANALYZER_URL", None)
+            else:
+                os.environ["FILMCRAFT_PACKAGING_ANALYZER_URL"] = prev_url
+            mock.shutdown()
+            mock.server_close()
+            mock_thread.join(timeout=3)
 
 
 if __name__ == "__main__":

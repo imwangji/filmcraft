@@ -106,9 +106,16 @@ pub struct HostHooks {
     /// Prepare a generated video in the web host's virtual filesystem, then return its path.
     #[cfg(target_arch = "wasm32")]
     pub range_ai_media: Option<RangeAiMedia>,
+    /// Browser transport for the local AI editing & packaging analyzer proxy.
+    pub packaging_analyze: Option<PackagingAnalyzeRequest>,
     /// Server-side project storage transport for the MAJI TV web edition.
     pub server_storage: Option<ServerStorageHooks>,
 }
+
+/// Callback delivered when an asynchronous packaging analysis request finishes.
+pub type PackagingAnalyzeDone = Box<dyn FnOnce(Result<serde_json::Value, String>)>;
+/// Transport hook sending a JSON payload to `/api/v1/packaging-analyzer/analyze`.
+pub type PackagingAnalyzeRequest = Box<dyn Fn(serde_json::Value, PackagingAnalyzeDone)>;
 
 /// Callback delivered when an asynchronous server storage request finishes.
 pub type ServerStorageDone<T> = Box<dyn FnOnce(Result<T, String>)>;

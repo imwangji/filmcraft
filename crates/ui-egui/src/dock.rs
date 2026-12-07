@@ -43,10 +43,11 @@ pub enum PanelKind {
     ReferenceMonitor,
     Timecode,
     ProjectNotes,
+    AiAdvice,
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 29] = [
+    pub const ALL: [PanelKind; 30] = [
         PanelKind::Project,
         PanelKind::MediaBrowser,
         PanelKind::Libraries,
@@ -76,6 +77,7 @@ impl PanelKind {
         PanelKind::ReferenceMonitor,
         PanelKind::Timecode,
         PanelKind::ProjectNotes,
+        PanelKind::AiAdvice,
     ];
     pub fn title(self) -> &'static str {
         match self {
@@ -108,6 +110,7 @@ impl PanelKind {
             PanelKind::ReferenceMonitor => "Reference Monitor",
             PanelKind::Timecode => "Timecode",
             PanelKind::ProjectNotes => "Project Notes",
+            PanelKind::AiAdvice => "AI Editing Advice",
         }
     }
     pub fn id(self) -> String {
@@ -120,6 +123,9 @@ impl PanelKind {
         }
         if n == "videoscopes" || n == "lumetriscopes" {
             return Some(PanelKind::LumetriScopes);
+        }
+        if n == "aiadvice" || n == "aieditingadvice" {
+            return Some(PanelKind::AiAdvice);
         }
         Self::ALL.iter().copied().find(|p| format!("{p:?}").to_ascii_lowercase() == n || p.title().to_ascii_lowercase().replace(' ', "") == n)
     }

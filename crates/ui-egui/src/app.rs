@@ -50,6 +50,7 @@ impl FilmcraftApp {
             file_dialogs: Default::default(),
             native_dialog: None,
             range_ai: range_ai::State::default(),
+            ai_advice: panels::ai_advice::State::default(),
             overwrite_prompt: None,
             auto: Default::default(),
             ime_replacement_epoch: 0,

@@ -7,18 +7,86 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import threading
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urlsplit
-from urllib.request import Request, build_opener
+from urllib.request import ProxyHandler, Request, build_opener
 
 import gateway
 import storage
 
 API = "/api/v1/range-ai"
 STORAGE_API = "/api/v1/storage"
+ANALYZER_API = "/api/v1/packaging-analyzer"
+DEFAULT_ANALYZER_URL = "http://127.0.0.1:8766"
+DEFAULT_ANALYZER_START_SCRIPT = r"Z:\AI包装库\packaging-analyzer\start-server.ps1"
+ANALYZER_BODY_LIMIT = 2 * 1024 * 1024
+ANALYZER_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 REFERENCE = re.compile(r"/v1/shots/[A-Za-z0-9_-]{1,128}/reference\.mp4")
 RANGE = re.compile(r"bytes=(?:\d{1,16}-\d{0,16}|-\d{1,16})")
 LIMIT = 250 * 1024 * 1024
+_ANALYZER_START_LOCK = threading.Lock()
+
+
+def _direct_opener():
+    """HTTP opener that bypasses any system proxy (required for localhost 127.0.0.1 services)."""
+    return build_opener(ProxyHandler({}), gateway.NoRedirect())
+
+
+def _analyzer_base_url() -> str:
+    base = os.environ.get("FILMCRAFT_PACKAGING_ANALYZER_URL", DEFAULT_ANALYZER_URL).rstrip("/")
+    if not gateway.web_url(base, local=True):
+        raise gateway.Failure("请配置有效的 AI 剪辑分析服务地址。", 503)
+    return base
+
+
+def _probe_analyzer_health(base: str, timeout: float = 1.5) -> dict | None:
+    req = Request(f"{base}/health", method="GET")
+    try:
+        with _direct_opener().open(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict) and data.get("status") == "ok":
+                return data
+    except (HTTPError, URLError, OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def _ensure_analyzer_online(base: str) -> dict:
+    health = _probe_analyzer_health(base)
+    if health is not None:
+        return health
+    script_raw = os.environ.get("FILMCRAFT_PACKAGING_ANALYZER_START_SCRIPT", DEFAULT_ANALYZER_START_SCRIPT)
+    script = Path(script_raw) if script_raw else None
+    if os.name == "nt" and script is not None and script.is_file():
+        with _ANALYZER_START_LOCK:
+            health = _probe_analyzer_health(base)
+            if health is not None:
+                return health
+            try:
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+                subprocess.Popen(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                )
+            except OSError:
+                pass
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                time.sleep(0.5)
+                health = _probe_analyzer_health(base)
+                if health is not None:
+                    return health
+    raise gateway.Failure(
+        f"无法连接 AI 剪辑与包装分析服务（{base}），请先启动包装分析服务后重试。",
+        503,
+    )
 
 
 def parse_byte_range(header: str, total: int) -> tuple[int, int]:
@@ -258,6 +326,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.json({"status": "ok", "service": "filmcraft-majitv", "release": self.server.release})
         if path == STORAGE_API or path.startswith(f"{STORAGE_API}/"):
             return self.storage_api(path, parse_qs(split.query, keep_blank_values=False))
+        if path == ANALYZER_API or path.startswith(f"{ANALYZER_API}/"):
+            return self.packaging_analyzer_api(path)
         if path == API and self.command == "POST":
             if self.headers.get_content_type() != "application/json":
                 raise gateway.Failure("请求类型须为 application/json。", 415)
@@ -301,6 +371,86 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.stream_video(base + reference, allow_range=True)
         raise gateway.Failure("找不到这个 FilmCraft AI 接口。", 404)
 
+    def packaging_analyzer_api(self, path: str):
+        base = _analyzer_base_url()
+        sub = path.removeprefix(ANALYZER_API)
+
+        if sub == "/health" and self.command in {"GET", "HEAD"}:
+            health = _probe_analyzer_health(base)
+            if health is None:
+                return self.json({"status": "offline", "upstream": base}, status=503)
+            return self.json(health)
+
+        if sub == "/analyze" and self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                raise gateway.Failure("请求类型须为 application/json。", 415)
+            length = self.read_content_length(ANALYZER_BODY_LIMIT)
+            raw_body = self.read_exact(length)
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise gateway.Failure("请求内容不是有效的 JSON。", 400) from None
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("text"), str) or not parsed["text"].strip():
+                raise gateway.Failure("缺少可分析的字幕或口播文本。", 400)
+            _ensure_analyzer_online(base)
+            req = Request(
+                f"{base}/api/analyze",
+                data=raw_body,
+                method="POST",
+                headers={"Content-Type": "application/json; charset=utf-8"},
+            )
+            try:
+                with _direct_opener().open(req, timeout=45) as resp:
+                    resp_bytes = resp.read()
+                    status = resp.status
+            except HTTPError as exc:
+                err_bytes = exc.read()
+                try:
+                    err_obj = json.loads(err_bytes.decode("utf-8"))
+                    msg = err_obj.get("error") or err_obj.get("message") or f"分析服务返回 HTTP {exc.code}。"
+                except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+                    msg = f"分析服务返回 HTTP {exc.code}。"
+                raise gateway.Failure(str(msg), exc.code if 400 <= exc.code < 500 else 502) from None
+            except (URLError, OSError):
+                raise gateway.Failure(f"无法连接 AI 剪辑与包装分析服务（{base}）。", 502) from None
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(resp_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(resp_bytes)
+            return
+
+        if sub.startswith("/analyses/") and sub.endswith(".md") and self.command in {"GET", "HEAD"}:
+            analysis_id = sub.removeprefix("/analyses/").removesuffix(".md")
+            if not ANALYZER_ID.fullmatch(analysis_id):
+                raise gateway.Failure("无效的分析记录编号。", 400)
+            req = Request(f"{base}/api/analyses/{analysis_id}.md", method=self.command)
+            try:
+                with _direct_opener().open(req, timeout=20) as resp:
+                    data = b"" if self.command == "HEAD" else resp.read()
+            except HTTPError as exc:
+                raise gateway.Failure(f"导出执行表失败（HTTP {exc.code}）。", 404 if exc.code == 404 else 502) from None
+            except (URLError, OSError):
+                raise gateway.Failure("无法连接 AI 剪辑与包装分析服务。", 502) from None
+            self.send_response(200)
+            self.send_header("Content-Type", "text/markdown; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="ai-editing-advice-{analysis_id}.md"')
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+            return
+
+        if sub.startswith("/clip/") and sub.endswith(".mp4") and self.command in {"GET", "HEAD"}:
+            case_id = sub.removeprefix("/clip/").removesuffix(".mp4")
+            if not ANALYZER_ID.fullmatch(case_id):
+                raise gateway.Failure("无效的参考片段编号。", 400)
+            return self.stream_video(f"{base}/api/clip/{case_id}.mp4", allow_range=True)
+
+        raise gateway.Failure("找不到这个 AI 剪辑分析接口。", 404)
+
     def stream_video(self, url, *, allow_range):
         headers = {}
         if allow_range and (byte_range := self.headers.get("Range")):
@@ -309,7 +459,7 @@ class Handler(SimpleHTTPRequestHandler):
             headers["Range"] = byte_range
         request = Request(url, method=self.command, headers=headers)
         try:
-            upstream = build_opener(gateway.NoRedirect()).open(request, timeout=30)
+            upstream = _direct_opener().open(request, timeout=30)
         except HTTPError as exc:
             raise gateway.Failure(f"素材服务返回 HTTP {exc.code}。", 502) from None
         except (URLError, OSError):

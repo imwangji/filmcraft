@@ -3891,3 +3891,69 @@
 	Drop media files or folders here, or choose below	将素材文件或文件夹拖到这里，或点击下方按钮上传
 	No importable media files were found in the selected folder.	所选文件夹中没有可导入的素材文件。
 	Completed {done} / {total}	已完成 {done} / {total}
+	AI Editing Advice	AI 剪辑建议
+	Mark In and Out points on the timeline first (I / O).	请先在时间线上标记入点和出点（按 I / O）。
+	No captions or transcript in the In/Out range yet. Paste script or SRT in the AI Editing Advice panel.	当前 I/O 区间暂无字幕或转写文本，请在「AI 剪辑建议」面板粘贴口播稿或 SRT 后开始分析。
+	AI editing advice ready: {count} sentences ({action} need packaging).	AI 剪辑建议已就绪：共 {count} 句，其中 {action} 句需包装。
+	AI packaging analyzer request stopped unexpectedly.	AI 包装分析请求意外中断。
+	Analyzing editing & packaging suggestions…	正在分析剪辑与包装建议…
+	Calling local AI packaging analyzer (127.0.0.1:8766).	正在调用本机 AI 剪辑与包装分析服务（127.0.0.1:8766）。
+	Analyze I/O Range	重新分析当前 I/O
+	Hide Script	收起口播稿
+	Edit Script	编辑口播稿
+	Sync Markers to Timeline	同步标记到时间线
+	Added {count} AI advice markers to the timeline.	已向时间线添加 {count} 条 AI 包装标记。
+	Export Sheet (.md)	导出执行表 (.md)
+	Selected I/O: {range}	当前选中 I/O：{range}
+	Paste spoken script or SRT captions for the selected range, then click Start Analysis.	可粘贴选中区间的口播稿或 SRT 字幕，然后点击「开始分析」。
+	Paste SRT captions or plain dialogue text…	在此粘贴 SRT 字幕或纯口播文本…
+	Dialogue or SRT input	口播稿或 SRT 输入框
+	Start Analysis	开始分析
+	Detected format: SRT	已识别格式：SRT 字幕
+	Detected format: Plain text	已识别格式：纯文本口播稿
+	Retry	重试
+	Mark In (I) and Out (O) on the timeline, then right-click the timeline and choose AI Editing Advice. You can also paste spoken script or SRT captions directly.	在时间线上按 I / O 标记区间，然后右键时间线选择「AI 剪辑建议」；也可以直接粘贴口播稿或 SRT 字幕进行分析。
+	Paste Script / SRT…	粘贴口播稿 / SRT…
+	Total {total} · Packaging {action} · Breathers {breather}	共 {total} 句 · 需包装 {action} 句 · 留白 {breather} 句
+	Sentence Advice ({count})	逐句建议（{count}）
+	Editor Checklists ({count})	分工待办（{count}）
+	Packaging Only	仅需包装
+	Punch-In	推近放大
+	B-Roll	B-Roll
+	Interview	采访/新闻
+	Documentary	纪录片/影视
+	MG / Graphic	MG / 图解
+	Key Text	关键词强调
+	Card	卡片截图
+	Breather	留白呼吸
+	No sentences match the selected filter.	当前筛选条件下没有句子。
+	Jump playhead to this sentence	点击跳转播放头到该句起点
+	Action: {action}	执行动作：{action}
+	Keywords:	重点词：
+	SFX: {sfx}	音效：{sfx}
+	Search:	检索词：
+	Click to copy search term	点击复制检索词
+	Copied search term: {term}	已复制检索词：{term}
+	Templates:	参考模板：
+	Added timeline marker at {tc}.	已在 {tc} 添加时间线标记。
+	Marker already exists at this position.	该位置已存在相同的 AI 包装标记。
+	Apply Punch-In 120%	一键应用推近 120%
+	Applied 120% punch-in at {tc} (Ctrl+Z to undo).	已在 {tc} 应用 120% 推近放大（可按 Ctrl+Z 撤销）。
+	References ({count})	参考案例（{count}）
+	Open Reference Clip	查看参考片
+	B-Roll & Stock Footage	B-Roll / 空镜素材
+	Interviews & News Clips	新闻 / 采访素材
+	Documentary & Film Clips	影视 / 纪录片素材
+	AE / Motion Graphics Tasks	AE / MG 动效包装
+	Host Punch-In Cues	主播推近放大点位
+	No packaging tasks required for this segment.	该片段暂无需要执行的包装任务。
+	Please paste spoken script or SRT captions before starting analysis.	请先粘贴口播稿或 SRT 字幕后再开始分析。
+	Invalid AI packaging analyzer response: {error}	AI 包装分析服务返回了无效响应：{error}
+	This FilmCraft build has no AI packaging analyzer hook configured.	当前构建未配置 AI 包装分析传输通道。
+	Could not reach the local AI packaging analyzer (127.0.0.1:8766). Please make sure it is running.	无法连接本机 AI 包装分析服务（127.0.0.1:8766），请确认服务已启动。
+	AI packaging analyzer rejected the request (HTTP {status}).	AI 包装分析服务拒绝了请求（HTTP {status}）。
+	Invalid AI packaging analyzer response (HTTP {status}).	AI 包装分析服务返回了无效响应（HTTP {status}）。
+	Could not reach the local AI packaging analyzer.	无法连接本机 AI 包装分析服务。
+	No active sequence.	当前没有打开的序列。
+	Invalid sentence time range for punch-in.	该句时间范围无效，无法应用推近放大。
+	No unlocked video clip found at this sentence's time range.	该句时间点上没有可编辑的视频片段。

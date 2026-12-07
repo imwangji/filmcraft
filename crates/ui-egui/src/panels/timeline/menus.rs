@@ -173,6 +173,7 @@ const RULER_MENU: &[&[(&str, &str)]] = &[
 ];
 
 pub(super) fn ruler_menu(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui) {
+    crate::panels::ai_advice::menu_item(app, ctx, ui, "timeline.rulerMenu.aiEditingAdvice");
     crate::range_ai::menu_items(app, ui);
     ui.separator();
     for (i, group) in RULER_MENU.iter().enumerate() {
@@ -241,8 +242,10 @@ pub(super) fn run_track_menu(app: &mut FilmcraftApp, ui: &egui::Ui, picked: Opti
     }
 }
 
-/// The menu of a right-clicked gap: Ripple Delete closes it.
+/// The menu of a right-clicked gap: AI Editing Advice (for active I/O) and Ripple Delete.
 pub(super) fn gap_menu(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui) {
+    crate::panels::ai_advice::menu_item(app, ctx, ui, "timeline.gapMenu.aiEditingAdvice");
+    ui.separator();
     let label = tl!("Ripple Delete");
     // greyed out, with the reason on hover, when the gap can't close (a sync-locked track has a
     // clip in the way, #2960), as in Premiere Pro, instead of doing nothing when clicked

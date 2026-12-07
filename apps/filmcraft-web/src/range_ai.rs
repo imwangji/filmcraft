@@ -20,6 +20,40 @@ pub(crate) fn install_hooks(app: &mut FilmcraftApp) {
             done(prepare_video(&url, language).await.map_err(|error| browser_error(error, language, "Could not download the generated MP4.")));
         });
     }));
+    app.hooks.packaging_analyze = Some(Box::new(|body, done| {
+        let language = i18n::current();
+        spawn_local(async move {
+            done(
+                request_packaging_analyzer(body, language)
+                    .await
+                    .map_err(|error| browser_error(error, language, "Could not reach the local AI packaging analyzer.")),
+            );
+        });
+    }));
+}
+
+async fn request_packaging_analyzer(body: Value, language: Language) -> Result<Value, JsValue> {
+    let window = web_sys::window().ok_or_else(|| JsValue::from_str(language.tr("Browser window unavailable")))?;
+    let init = web_sys::RequestInit::new();
+    init.set_mode(web_sys::RequestMode::SameOrigin);
+    init.set_method("POST");
+    init.set_body(&JsValue::from_str(&body.to_string()));
+    let request = web_sys::Request::new_with_str_and_init("/api/v1/packaging-analyzer/analyze", &init)?;
+    request.headers().set("Content-Type", "application/json")?;
+    let response: web_sys::Response = JsFuture::from(window.fetch_with_request(&request)).await?.dyn_into()?;
+    let status = response.status().to_string();
+    let invalid = || JsValue::from_str(&i18n::fmt(language.tr("Invalid AI packaging analyzer response (HTTP {status})."), &[("status", &status)]));
+    let text = JsFuture::from(response.text()?).await?.as_string().ok_or_else(invalid)?;
+    let parsed: Result<Value, _> = serde_json::from_str(&text);
+    if !response.ok() {
+        if let Ok(ref value) = parsed
+            && let Some(msg) = value.get("error").or_else(|| value.get("detail")).and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+        {
+            return Err(JsValue::from_str(msg));
+        }
+        return Err(i18n::fmt(language.tr("AI packaging analyzer rejected the request (HTTP {status})."), &[("status", &status)]).into());
+    }
+    parsed.map_err(|_| invalid())
 }
 
 async fn request(path: &str, body: Option<Value>, language: Language) -> Result<Value, JsValue> {

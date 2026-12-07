@@ -1,0 +1,1556 @@
+//! AI Editing & Packaging Advice panel (`PanelKind::AiAdvice`).
+//!
+//! Connects FilmCraft's active timeline In/Out range to the local
+//! `ai-editing-packaging-analyzer` service (`http://127.0.0.1:8766`, proxied on
+//! Web through same-origin `/api/v1/packaging-analyzer/*`), displaying
+//! per-sentence packaging advice and role-based editor checklists, and writing
+//! colored timeline markers (`markers.add`) or 120% host punch-in edits
+//! (`timeline.razor` + `effects.setParam`) back to the sequence through
+//! registered engine commands.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
+
+use egui::{Align, Color32, Layout, Rect, RichText, Stroke};
+use filmcraft_project::ItemId;
+use filmcraft_time::{TICKS_PER_SECOND, Tick, TimeDisplay, format_time};
+use serde::Deserialize;
+#[cfg(not(target_arch = "wasm32"))]
+use serde_json::Value;
+use serde_json::json;
+
+use crate::FilmcraftApp;
+use crate::dock::PanelKind;
+use crate::theme::Tokens;
+
+#[cfg(not(target_arch = "wasm32"))]
+const DEFAULT_ANALYZER_URL: &str = "http://127.0.0.1:8766";
+const MARKER_AUTHOR: &str = "AI Packaging";
+
+/// The 8 packaging techniques defined by `API-CONTRACT.md`, in display order.
+const TECHNIQUES: [(&str, &str, &str); 8] = [
+    ("host_punch_in", "Punch-In", "#f59e0b"),
+    ("broll_cutaway", "B-Roll", "#3b82f6"),
+    ("news_interview_clip", "Interview", "#10b981"),
+    ("documentary_film_clip", "Documentary", "#8b5cf6"),
+    ("graphic_diagram_mg", "MG / Graphic", "#ec4899"),
+    ("key_text_emphasis", "Key Text", "#06b6d4"),
+    ("social_screenshot_card", "Card", "#ef4444"),
+    ("none_breather", "Breather", "#6b7280"),
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Sentences,
+    Checklists,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum TechniqueFilter {
+    #[default]
+    All,
+    ActionOnly,
+    Technique(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RangeAnchor {
+    document: u64,
+    sequence: ItemId,
+    start: Tick,
+    end: Tick,
+}
+
+impl RangeAnchor {
+    fn current(app: &FilmcraftApp) -> Option<Self> {
+        let sequence = app.session.state.active_sequence?;
+        let seq = app.session.active_sequence()?;
+        let start = seq.mark_in?;
+        let out = seq.mark_out?;
+        let end = out + seq.settings.frame_rate.frame_duration();
+        (start >= Tick::ZERO && out >= start && end > start).then_some(Self { document: app.session.document_epoch, sequence, start, end })
+    }
+}
+
+/// Persistent UI state for the AI Editing Advice panel.
+#[derive(Default)]
+pub struct State {
+    range: Option<RangeAnchor>,
+    input_text: String,
+    input_is_srt: bool,
+    show_input: bool,
+    tab: Tab,
+    filter: TechniqueFilter,
+    doc: Option<AnalysisDoc>,
+    pending: Option<Receiver<Result<AnalysisDoc, String>>>,
+    error: Option<String>,
+    checked_tasks: HashSet<String>,
+    expanded_refs: HashSet<String>,
+}
+
+/// Top-level JSON response from `POST /api/analyze`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct AnalysisDoc {
+    pub analysis_id: String,
+    pub title: String,
+    pub input_format: String,
+    pub total_duration_ms: u64,
+    pub total_duration_tc: String,
+    pub summary: AnalysisSummary,
+    pub editor_checklists: EditorChecklists,
+    pub sentences: Vec<SentenceAdvice>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct AnalysisSummary {
+    pub total_sentences: usize,
+    pub action_sentences: usize,
+    pub breather_sentences: usize,
+    pub action_ratio: f64,
+    pub density_counts: BTreeMap<String, usize>,
+    pub technique_counts: BTreeMap<String, usize>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SentenceAdvice {
+    pub index: usize,
+    pub sentence_id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub start_tc: String,
+    pub end_tc: String,
+    pub duration_sec: f64,
+    pub text: String,
+    pub needs_action: bool,
+    pub primary_technique: String,
+    pub primary_label: String,
+    pub primary_short: String,
+    pub primary_color: String,
+    pub editor_role: String,
+    pub secondary_techniques: Vec<SecondaryTechnique>,
+    pub density: String,
+    pub highlight_keywords: Vec<String>,
+    pub editor_action: String,
+    pub asset_search_terms: Vec<String>,
+    pub sfx_cue: String,
+    pub reason: String,
+    pub ae_templates: Vec<AeTemplate>,
+    pub local_templates: Vec<LocalTemplate>,
+    pub reference_examples: Vec<ReferenceExample>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SecondaryTechnique {
+    pub technique: String,
+    pub label: String,
+    pub short: String,
+    pub color: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct AeTemplate {
+    pub name: String,
+    pub source: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct LocalTemplate {
+    pub name: String,
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ReferenceExample {
+    pub case_id: String,
+    pub title: String,
+    pub video_url: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct EditorChecklists {
+    pub broll_to_find: Vec<ChecklistMediaItem>,
+    pub interviews_news_to_find: Vec<ChecklistMediaItem>,
+    pub documentary_film_to_find: Vec<ChecklistMediaItem>,
+    pub ae_mg_tasks: Vec<ChecklistAeMgItem>,
+    pub punch_in_cues: Vec<ChecklistPunchInItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ChecklistMediaItem {
+    pub timecode: String,
+    pub sentence: String,
+    pub search_terms: Vec<String>,
+    pub action: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ChecklistAeMgItem {
+    pub timecode: String,
+    pub technique: String,
+    pub sentence: String,
+    pub action: String,
+    pub keywords: Vec<String>,
+    pub templates: Vec<AeTemplate>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ChecklistPunchInItem {
+    pub timecode: String,
+    pub sentence: String,
+    pub action: String,
+    pub sfx_cue: String,
+}
+
+/// Whether the active sequence currently has a valid In/Out range marked.
+pub fn enabled(session: &filmcraft_engine::Session) -> bool {
+    let Some(seq) = session.active_sequence() else {
+        return false;
+    };
+    let (Some(start), Some(out)) = (seq.mark_in, seq.mark_out) else {
+        return false;
+    };
+    start >= Tick::ZERO && out >= start
+}
+
+/// Draw the `AI Editing Advice` (`AI 剪辑建议`) button inside a timeline context menu
+/// (ruler, clip, or gap) so every timeline entry point behaves identically.
+pub fn menu_item(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, auto_id: &str) {
+    let label = tl!("AI Editing Advice");
+    let ok = enabled(&app.session);
+    let mut r = ui.add_enabled(ok, egui::Button::new(label));
+    if !ok {
+        r = r.on_disabled_hover_text(tl!("Mark In and Out points on the timeline first (I / O)."));
+    }
+    app.auto.add(auto_id, r.rect, label);
+    if r.clicked() {
+        if let Err(error) = open_for_current_range(app, ctx) {
+            app.ui.status = error;
+        }
+        ui.close();
+    }
+}
+
+/// Command handler for `timeline.aiEditingAdvice`.
+///
+/// Opens/activates `PanelKind::AiAdvice`, extracts the active In/Out range text
+/// as `.srt` (from captions or transcript), and immediately submits the analysis
+/// request when text is found. If no captions/transcript exist yet in the range,
+/// opens the panel ready for the user to paste spoken text or SRT.
+pub fn open_for_current_range(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<(), String> {
+    let Some(range) = RangeAnchor::current(app) else {
+        return Err(tl!("Mark In and Out points on the timeline first (I / O).").to_owned());
+    };
+    app.show_panel(PanelKind::AiAdvice);
+    app.ai_advice.range = Some(range);
+    app.ai_advice.error = None;
+    if let Some((srt, is_srt)) = extract_range_srt(&app.session, range.start, range.end) {
+        app.ai_advice.input_text = srt;
+        app.ai_advice.input_is_srt = is_srt;
+        app.ai_advice.show_input = false;
+        submit_analysis(app, ctx);
+    } else {
+        app.ai_advice.show_input = true;
+        app.ui.status = tl!("No captions or transcript in the In/Out range yet. Paste script or SRT in the AI Editing Advice panel.").to_owned();
+    }
+    Ok(())
+}
+
+/// Poll any in-flight packaging analysis request; called once per frame so
+/// responses arrive even if the panel tab is currently backgrounded.
+pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let Some(rx) = &app.ai_advice.pending else {
+        return;
+    };
+    match rx.try_recv() {
+        Ok(Ok(doc)) => {
+            app.ai_advice.pending = None;
+            app.ai_advice.error = None;
+            app.ai_advice.filter = TechniqueFilter::All;
+            app.ai_advice.checked_tasks.clear();
+            app.ai_advice.expanded_refs.clear();
+            let count = doc.sentences.len();
+            let action = doc.summary.action_sentences;
+            app.ai_advice.doc = Some(doc);
+            app.ui.status = tlf!("AI editing advice ready: {count} sentences ({action} need packaging).", count = count, action = action);
+            ctx.request_repaint();
+        }
+        Ok(Err(error)) => {
+            app.ai_advice.pending = None;
+            app.ai_advice.error = Some(error.clone());
+            app.ui.status = error;
+            ctx.request_repaint();
+        }
+        Err(TryRecvError::Disconnected) => {
+            app.ai_advice.pending = None;
+            let error = tl!("AI packaging analyzer request stopped unexpectedly.").to_owned();
+            app.ai_advice.error = Some(error.clone());
+            app.ui.status = error;
+            ctx.request_repaint();
+        }
+        Err(TryRecvError::Empty) => {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+    }
+}
+
+/// Draw the AI Editing Advice panel body.
+pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
+    let ctx = ui.ctx().clone();
+    poll(app, &ctx);
+    let t = app.tokens;
+    ui.painter().rect_filled(rect, 0.0, t.panel_bg);
+    let inner = rect.shrink2(egui::vec2(10.0, 8.0));
+    if inner.width() <= 8.0 || inner.height() <= 8.0 {
+        return;
+    }
+
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).id_salt("ai-advice-panel"));
+    child.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+
+    draw_toolbar(app, &ctx, &mut child, &t);
+    draw_input_drawer(app, &ctx, &mut child, &t);
+
+    if let Some(error) = app.ai_advice.error.clone() {
+        draw_error_banner(app, &ctx, &mut child, &t, &error);
+    }
+
+    if app.ai_advice.pending.is_some() {
+        child.add_space(16.0);
+        child.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new(tl!("Analyzing editing & packaging suggestions…")).font(Tokens::semibold(12.5)).color(t.text));
+        });
+        child.label(RichText::new(tl!("Calling local AI packaging analyzer (127.0.0.1:8766).")).size(11.5).color(t.text_dim));
+        return;
+    }
+
+    let Some(doc) = app.ai_advice.doc.clone() else {
+        draw_empty_state(app, &ctx, &mut child, &t);
+        return;
+    };
+
+    draw_summary_and_tabs(app, &ctx, &mut child, &t, &doc);
+    child.separator();
+
+    egui::ScrollArea::vertical().id_salt("ai-advice-body-scroll").auto_shrink([false, false]).show(&mut child, |ui| match app.ai_advice.tab {
+        Tab::Sentences => draw_sentences_tab(app, &ctx, ui, &t, &doc),
+        Tab::Checklists => draw_checklists_tab(app, &ctx, ui, &t, &doc),
+    });
+}
+
+fn draw_toolbar(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
+    let range_text = app.ai_advice.range.or_else(|| RangeAnchor::current(app)).and_then(|r| {
+        let seq = app.session.project.sequence(r.sequence)?;
+        let rate = seq.settings.frame_rate;
+        let df = seq.settings.drop_frame;
+        let a = format_time(r.start, rate, df, TimeDisplay::Timecode, 48_000);
+        let b = format_time(r.end, rate, df, TimeDisplay::Timecode, 48_000);
+        Some(format!("{a} – {b}"))
+    });
+
+    ui.horizontal_wrapped(|ui| {
+        let can_range = enabled(&app.session) && app.ai_advice.pending.is_none();
+        let reanalyze = ui
+            .add_enabled(can_range, egui::Button::new(RichText::new(tl!("Analyze I/O Range")).size(11.5)))
+            .on_disabled_hover_text(tl!("Mark In and Out points on the timeline first (I / O)."));
+        app.auto.add_response("aiAdvice.analyzeRange", &reanalyze, tl!("Analyze I/O Range"));
+        if reanalyze.clicked()
+            && let Err(e) = open_for_current_range(app, ctx)
+        {
+            app.ui.status = e;
+        }
+
+        let toggle_label = if app.ai_advice.show_input { tl!("Hide Script") } else { tl!("Edit Script") };
+        let toggle = ui.button(RichText::new(toggle_label).size(11.5));
+        app.auto.add_response("aiAdvice.toggleScript", &toggle, toggle_label);
+        if toggle.clicked() {
+            app.ai_advice.show_input = !app.ai_advice.show_input;
+        }
+
+        if let Some(doc) = app.ai_advice.doc.clone() {
+            let sync = ui.button(RichText::new(tl!("Sync Markers to Timeline")).size(11.5));
+            app.auto.add_response("aiAdvice.syncMarkers", &sync, tl!("Sync Markers to Timeline"));
+            if sync.clicked() {
+                match sync_markers_to_timeline(app, &doc) {
+                    Ok(added) => {
+                        app.ui.status = tlf!("Added {count} AI advice markers to the timeline.", count = added);
+                    }
+                    Err(e) => app.ui.status = e,
+                }
+            }
+
+            if !doc.analysis_id.is_empty() {
+                let export = ui.button(RichText::new(tl!("Export Sheet (.md)")).size(11.5));
+                app.auto.add_response("aiAdvice.exportMarkdown", &export, tl!("Export Sheet (.md)"));
+                if export.clicked() {
+                    let url = markdown_export_url(&doc.analysis_id);
+                    crate::links::open(app, ctx, &url);
+                }
+            }
+        }
+    });
+
+    if let Some(range_tc) = range_text {
+        ui.label(RichText::new(tlf!("Selected I/O: {range}", range = range_tc)).font(Tokens::mono(11.0)).color(t.text_dim));
+    }
+}
+
+fn draw_input_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
+    if !app.ai_advice.show_input {
+        return;
+    }
+    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+        ui.label(RichText::new(tl!("Paste spoken script or SRT captions for the selected range, then click Start Analysis.")).size(11.5).color(t.text_dim));
+        let edit = crate::widgets::accessible_name(
+            ui.add(
+                egui::TextEdit::multiline(&mut app.ai_advice.input_text)
+                    .id(egui::Id::unique("ai-advice-script-input"))
+                    .desired_rows(5)
+                    .desired_width(ui.available_width())
+                    .hint_text(tl!("Paste SRT captions or plain dialogue text…"))
+                    .font(Tokens::ui(12.0)),
+            ),
+            tl!("Dialogue or SRT input"),
+        );
+        app.auto.add_response("aiAdvice.scriptInput", &edit, tl!("Dialogue or SRT input"));
+        if edit.changed() {
+            app.ai_advice.input_is_srt = looks_like_srt(&app.ai_advice.input_text);
+        }
+        ui.horizontal(|ui| {
+            let can_submit = !app.ai_advice.input_text.trim().is_empty() && app.ai_advice.pending.is_none();
+            let btn = ui.add_enabled(can_submit, egui::Button::new(RichText::new(tl!("Start Analysis")).size(11.5).color(Color32::WHITE)).fill(t.accent));
+            app.auto.add_response("aiAdvice.startAnalysis", &btn, tl!("Start Analysis"));
+            if btn.clicked() {
+                app.ai_advice.input_is_srt = looks_like_srt(&app.ai_advice.input_text);
+                app.ai_advice.show_input = false;
+                submit_analysis(app, ctx);
+            }
+            let fmt_hint = if app.ai_advice.input_is_srt { tl!("Detected format: SRT") } else { tl!("Detected format: Plain text") };
+            ui.label(RichText::new(fmt_hint).size(11.0).color(t.text_dim));
+        });
+    });
+}
+
+fn draw_error_banner(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, error: &str) {
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 26))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(239, 68, 68)))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.label(RichText::new(error).size(12.0).color(t.text));
+            ui.horizontal(|ui| {
+                let retry = ui.button(RichText::new(tl!("Retry")).size(11.5));
+                app.auto.add_response("aiAdvice.retry", &retry, tl!("Retry"));
+                if retry.clicked() {
+                    if app.ai_advice.input_text.trim().is_empty() {
+                        let _ = open_for_current_range(app, ctx);
+                    } else {
+                        submit_analysis(app, ctx);
+                    }
+                }
+            });
+        });
+}
+
+fn draw_empty_state(app: &mut FilmcraftApp, _ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
+    ui.add_space(12.0);
+    ui.label(RichText::new(tl!("AI Editing Advice")).font(Tokens::semibold(14.0)).color(t.text));
+    ui.label(
+        RichText::new(tl!(
+            "Mark In (I) and Out (O) on the timeline, then right-click the timeline and choose AI Editing Advice. You can also paste spoken script or SRT captions directly."
+        ))
+        .size(12.0)
+        .color(t.text_dim),
+    );
+    if !app.ai_advice.show_input {
+        let btn = ui.button(RichText::new(tl!("Paste Script / SRT…")).size(12.0));
+        app.auto.add_response("aiAdvice.openPaste", &btn, tl!("Paste Script / SRT…"));
+        if btn.clicked() {
+            app.ai_advice.show_input = true;
+        }
+    }
+}
+
+fn draw_summary_and_tabs(app: &mut FilmcraftApp, _ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, doc: &AnalysisDoc) {
+    let summary_text = tlf!(
+        "Total {total} · Packaging {action} · Breathers {breather}",
+        total = doc.summary.total_sentences,
+        action = doc.summary.action_sentences,
+        breather = doc.summary.breather_sentences
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(summary_text).font(Tokens::semibold(12.0)).color(t.text));
+        if !doc.total_duration_tc.is_empty() {
+            ui.label(RichText::new(format!("· {}", doc.total_duration_tc)).font(Tokens::mono(11.0)).color(t.text_dim));
+        }
+    });
+
+    ui.horizontal(|ui| {
+        let sent_label = tlf!("Sentence Advice ({count})", count = doc.sentences.len());
+        let sent_btn = ui.selectable_label(app.ai_advice.tab == Tab::Sentences, RichText::new(&sent_label).size(12.0));
+        app.auto.add_response("aiAdvice.tab.sentences", &sent_btn, &sent_label);
+        if sent_btn.clicked() {
+            app.ai_advice.tab = Tab::Sentences;
+        }
+
+        let task_count = checklist_total(&doc.editor_checklists);
+        let check_label = tlf!("Editor Checklists ({count})", count = task_count);
+        let check_btn = ui.selectable_label(app.ai_advice.tab == Tab::Checklists, RichText::new(&check_label).size(12.0));
+        app.auto.add_response("aiAdvice.tab.checklists", &check_btn, &check_label);
+        if check_btn.clicked() {
+            app.ai_advice.tab = Tab::Checklists;
+        }
+    });
+}
+
+fn draw_sentences_tab(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, doc: &AnalysisDoc) {
+    // Filter chips
+    ui.horizontal_wrapped(|ui| {
+        let all = ui.selectable_label(app.ai_advice.filter == TechniqueFilter::All, RichText::new(tl!("All")).size(11.0));
+        app.auto.add_response("aiAdvice.filter.all", &all, tl!("All"));
+        if all.clicked() {
+            app.ai_advice.filter = TechniqueFilter::All;
+        }
+
+        let act = ui.selectable_label(app.ai_advice.filter == TechniqueFilter::ActionOnly, RichText::new(tl!("Packaging Only")).size(11.0));
+        app.auto.add_response("aiAdvice.filter.action", &act, tl!("Packaging Only"));
+        if act.clicked() {
+            app.ai_advice.filter = TechniqueFilter::ActionOnly;
+        }
+
+        let mut shown_keys: HashSet<&str> = HashSet::new();
+        for &(key, fallback_label, hex) in &TECHNIQUES {
+            let count = doc.summary.technique_counts.get(key).copied().unwrap_or(0);
+            if count == 0 {
+                continue;
+            }
+            shown_keys.insert(key);
+            let sample = doc.sentences.iter().find(|s| s.primary_technique == key);
+            let chip_color = sample.and_then(|s| parse_hex_color(&s.primary_color)).or_else(|| parse_hex_color(hex)).unwrap_or(t.accent);
+            let active = matches!(&app.ai_advice.filter, TechniqueFilter::Technique(k) if k == key);
+            let label_text = sample.map(|s| s.primary_short.as_str()).filter(|s| !s.is_empty()).unwrap_or_else(|| crate::i18n::t(fallback_label));
+            let text = format!("● {label_text} ({count})");
+            let resp = ui.selectable_label(active, RichText::new(&text).size(11.0).color(if active { Color32::WHITE } else { chip_color }));
+            app.auto.add_response(&format!("aiAdvice.filter.{key}"), &resp, &text);
+            if resp.clicked() {
+                app.ai_advice.filter = TechniqueFilter::Technique(key.to_owned());
+            }
+        }
+        // Also surface any additional technique keys returned by newer analyzer versions.
+        for (key, &count) in &doc.summary.technique_counts {
+            if count == 0 || shown_keys.contains(key.as_str()) {
+                continue;
+            }
+            let sample = doc.sentences.iter().find(|s| s.primary_technique == *key);
+            let chip_color = sample.and_then(|s| parse_hex_color(&s.primary_color)).unwrap_or(t.accent);
+            let active = matches!(&app.ai_advice.filter, TechniqueFilter::Technique(k) if k == key);
+            let label_text = sample
+                .map(|s| {
+                    if !s.primary_short.is_empty() {
+                        s.primary_short.as_str()
+                    } else if !s.primary_label.is_empty() {
+                        s.primary_label.as_str()
+                    } else {
+                        key.as_str()
+                    }
+                })
+                .unwrap_or(key.as_str());
+            let text = format!("● {label_text} ({count})");
+            let resp = ui.selectable_label(active, RichText::new(&text).size(11.0).color(if active { Color32::WHITE } else { chip_color }));
+            app.auto.add_response(&format!("aiAdvice.filter.{key}"), &resp, &text);
+            if resp.clicked() {
+                app.ai_advice.filter = TechniqueFilter::Technique(key.clone());
+            }
+        }
+    });
+
+    ui.add_space(4.0);
+
+    let playhead = app.session.playhead();
+    let base_offset = timeline_offset_tick(app, doc);
+
+    let mut shown = 0usize;
+    for s in &doc.sentences {
+        if !matches_filter(&app.ai_advice.filter, s) {
+            continue;
+        }
+        shown += 1;
+        let start_tick = base_offset + ms_to_tick(s.start_ms);
+        let end_tick = base_offset + ms_to_tick(s.end_ms.max(s.start_ms + 200));
+        let active_playhead = playhead >= start_tick && playhead < end_tick;
+        draw_sentence_card(app, ctx, ui, t, s, start_tick, end_tick, active_playhead);
+        ui.add_space(4.0);
+    }
+
+    if shown == 0 {
+        ui.label(RichText::new(tl!("No sentences match the selected filter.")).size(12.0).color(t.text_dim));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_sentence_card(
+    app: &mut FilmcraftApp,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    s: &SentenceAdvice,
+    start_tick: Tick,
+    end_tick: Tick,
+    active_playhead: bool,
+) {
+    let badge_color = parse_hex_color(&s.primary_color).unwrap_or(t.accent);
+    let fill = if active_playhead { Color32::from_rgba_unmultiplied(badge_color.r(), badge_color.g(), badge_color.b(), 24) } else { t.app_bg };
+    let stroke = if active_playhead { Stroke::new(1.5, badge_color) } else { Stroke::new(1.0, t.separator) };
+
+    egui::Frame::NONE.fill(fill).stroke(stroke).corner_radius(5.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+        // Header: badge, secondary tags, clickable timecode, role
+        ui.horizontal_wrapped(|ui| {
+            let badge_label = if !s.primary_short.is_empty() {
+                s.primary_short.as_str()
+            } else if !s.primary_label.is_empty() {
+                s.primary_label.as_str()
+            } else {
+                s.primary_technique.as_str()
+            };
+            paint_badge(ui, badge_label, badge_color);
+
+            for sec in &s.secondary_techniques {
+                let sc = parse_hex_color(&sec.color).unwrap_or(t.text_dim);
+                let sl = if !sec.short.is_empty() { sec.short.as_str() } else { sec.label.as_str() };
+                paint_subtle_tag(ui, sl, sc);
+            }
+
+            let tc_label = if !s.start_tc.is_empty() && !s.end_tc.is_empty() {
+                format!("{} – {}", s.start_tc, s.end_tc)
+            } else {
+                format!("{} – {}", format_ms_tc(s.start_ms), format_ms_tc(s.end_ms))
+            };
+            let seek = ui.add(egui::Button::new(RichText::new(&tc_label).font(Tokens::mono(11.0)).color(t.hot_text)).frame(false));
+            app.auto.add_response(&format!("aiAdvice.sentence.{}.seek", s.index), &seek, &tc_label);
+            if seek.on_hover_text(tl!("Jump playhead to this sentence")).clicked() {
+                app.session.set_playhead(start_tick);
+            }
+
+            if !s.editor_role.is_empty() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(&s.editor_role).size(10.5).color(t.text_dim));
+                });
+            }
+        });
+
+        // Spoken dialogue
+        if !s.text.is_empty() {
+            ui.label(RichText::new(&s.text).font(Tokens::ui(12.5)).color(t.text));
+        }
+
+        // Actionable details
+        if !s.editor_action.is_empty() {
+            ui.label(RichText::new(tlf!("Action: {action}", action = s.editor_action)).font(Tokens::semibold(11.5)).color(t.text));
+        }
+
+        if !s.highlight_keywords.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tl!("Keywords:")).size(11.0).color(t.text_dim));
+                for kw in &s.highlight_keywords {
+                    paint_subtle_tag(ui, kw, Color32::from_rgb(6, 182, 212));
+                }
+            });
+        }
+
+        if !s.sfx_cue.is_empty() {
+            ui.label(RichText::new(tlf!("SFX: {sfx}", sfx = s.sfx_cue)).size(11.0).color(t.text_dim));
+        }
+
+        if !s.reason.is_empty() {
+            ui.label(RichText::new(&s.reason).size(11.0).color(t.text_dim));
+        }
+
+        // Copyable search terms
+        if !s.asset_search_terms.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tl!("Search:")).size(11.0).color(t.text_dim));
+                for (ti, term) in s.asset_search_terms.iter().enumerate() {
+                    let btn = ui.add(egui::Button::new(RichText::new(term).size(11.0)).small());
+                    app.auto.add_response(&format!("aiAdvice.sentence.{}.term.{ti}", s.index), &btn, term);
+                    if btn.on_hover_text(tl!("Click to copy search term")).clicked() {
+                        ctx.copy_text(term.clone());
+                        app.ui.status = tlf!("Copied search term: {term}", term = term);
+                    }
+                }
+            });
+        }
+
+        // AE Templates
+        if !s.ae_templates.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tl!("Templates:")).size(11.0).color(t.text_dim));
+                for (ti, tpl) in s.ae_templates.iter().enumerate() {
+                    let caption = if tpl.source.is_empty() { tpl.name.clone() } else { format!("{} ({})", tpl.name, tpl.source) };
+                    let btn = ui.add(egui::Button::new(RichText::new(&caption).size(11.0).color(t.hot_text)).frame(false));
+                    app.auto.add_response(&format!("aiAdvice.sentence.{}.tpl.{ti}", s.index), &btn, &caption);
+                    if btn.clicked() && !tpl.url.is_empty() {
+                        crate::links::open(app, ctx, &tpl.url);
+                    }
+                }
+            });
+        }
+
+        // Action row: Add marker, One-click punch-in, Reference examples toggle
+        ui.horizontal_wrapped(|ui| {
+            let add_m = ui.add(egui::Button::new(RichText::new(tl!("Add Marker")).size(11.0)).small());
+            app.auto.add_response(&format!("aiAdvice.sentence.{}.addMarker", s.index), &add_m, tl!("Add Marker"));
+            if add_m.clicked() {
+                match add_sentence_marker(&mut app.session, s, start_tick, end_tick) {
+                    Ok(true) => app.ui.status = tlf!("Added timeline marker at {tc}.", tc = s.start_tc),
+                    Ok(false) => app.ui.status = tl!("Marker already exists at this position.").to_owned(),
+                    Err(e) => app.ui.status = e,
+                }
+            }
+
+            if s.primary_technique == "host_punch_in" {
+                let punch = ui.add(
+                    egui::Button::new(RichText::new(tl!("Apply Punch-In 120%")).size(11.0).color(Color32::WHITE)).fill(Color32::from_rgb(217, 119, 6)).small(),
+                );
+                app.auto.add_response(&format!("aiAdvice.sentence.{}.punchIn", s.index), &punch, tl!("Apply Punch-In 120%"));
+                if punch.clicked() {
+                    match apply_host_punch_in(&mut app.session, start_tick, end_tick) {
+                        Ok(()) => app.ui.status = tlf!("Applied 120% punch-in at {tc} (Ctrl+Z to undo).", tc = s.start_tc),
+                        Err(e) => app.ui.status = e,
+                    }
+                }
+            }
+
+            if !s.reference_examples.is_empty() {
+                let key = if s.sentence_id.is_empty() { format!("s-{}", s.index) } else { s.sentence_id.clone() };
+                let expanded = app.ai_advice.expanded_refs.contains(&key);
+                let label = tlf!("References ({count})", count = s.reference_examples.len());
+                let toggle = ui.add(egui::Button::new(RichText::new(&label).size(11.0)).small());
+                app.auto.add_response(&format!("aiAdvice.sentence.{}.refs", s.index), &toggle, &label);
+                if toggle.clicked() {
+                    if expanded {
+                        app.ai_advice.expanded_refs.remove(&key);
+                    } else {
+                        app.ai_advice.expanded_refs.insert(key);
+                    }
+                }
+            }
+        });
+
+        // Collapsible reference examples
+        let ref_key = if s.sentence_id.is_empty() { format!("s-{}", s.index) } else { s.sentence_id.clone() };
+        if !s.reference_examples.is_empty() && app.ai_advice.expanded_refs.contains(&ref_key) {
+            ui.add_space(2.0);
+            for (ri, ex) in s.reference_examples.iter().enumerate() {
+                egui::Frame::NONE.fill(t.panel_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(3.0).inner_margin(egui::Margin::same(6)).show(
+                    ui,
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(&ex.title).font(Tokens::semibold(11.5)).color(t.text));
+                            if !ex.case_id.is_empty() {
+                                let open = ui.add(egui::Button::new(RichText::new(tl!("Open Reference Clip")).size(11.0).color(t.hot_text)).frame(false));
+                                app.auto.add_response(&format!("aiAdvice.sentence.{}.ref.{ri}.open", s.index), &open, tl!("Open Reference Clip"));
+                                if open.clicked() {
+                                    let url = reference_clip_url(&ex.case_id);
+                                    crate::links::open(app, ctx, &url);
+                                }
+                            }
+                        });
+                        if !ex.reason.is_empty() {
+                            ui.label(RichText::new(&ex.reason).size(11.0).color(t.text_dim));
+                        }
+                    },
+                );
+            }
+        }
+    });
+}
+
+fn draw_checklists_tab(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, doc: &AnalysisDoc) {
+    let base_offset = timeline_offset_tick(app, doc);
+    let cl = &doc.editor_checklists;
+
+    draw_media_checklist_group(app, ctx, ui, t, "broll", tl!("B-Roll & Stock Footage"), "#3b82f6", &cl.broll_to_find, base_offset);
+    draw_media_checklist_group(app, ctx, ui, t, "news", tl!("Interviews & News Clips"), "#10b981", &cl.interviews_news_to_find, base_offset);
+    draw_media_checklist_group(app, ctx, ui, t, "doc", tl!("Documentary & Film Clips"), "#8b5cf6", &cl.documentary_film_to_find, base_offset);
+    draw_ae_checklist_group(app, ctx, ui, t, &cl.ae_mg_tasks, base_offset);
+    draw_punch_checklist_group(app, ui, t, &cl.punch_in_cues, base_offset);
+
+    if checklist_total(cl) == 0 {
+        ui.label(RichText::new(tl!("No packaging tasks required for this segment.")).size(12.0).color(t.text_dim));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_media_checklist_group(
+    app: &mut FilmcraftApp,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    group_key: &str,
+    heading: &str,
+    hex: &str,
+    items: &[ChecklistMediaItem],
+    base_offset: Tick,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let color = parse_hex_color(hex).unwrap_or(t.accent);
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        paint_badge(ui, heading, color);
+        ui.label(RichText::new(format!("({})", items.len())).size(11.0).color(t.text_dim));
+    });
+    for (idx, item) in items.iter().enumerate() {
+        let task_id = format!("{group_key}-{idx}");
+        let mut checked = app.ai_advice.checked_tasks.contains(&task_id);
+        egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut checked, "").changed() {
+                    toggle_checked(&mut app.ai_advice.checked_tasks, &task_id, checked);
+                }
+                draw_timecode_seek(app, ui, t, &item.timecode, base_offset, &format!("aiAdvice.check.{task_id}.seek"));
+                if !item.action.is_empty() {
+                    ui.label(RichText::new(&item.action).font(Tokens::semibold(11.5)).color(t.text));
+                }
+            });
+            if !item.sentence.is_empty() {
+                ui.label(RichText::new(&item.sentence).size(11.5).color(t.text_dim));
+            }
+            if !item.search_terms.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for (ti, term) in item.search_terms.iter().enumerate() {
+                        let b = ui.add(egui::Button::new(RichText::new(term).size(11.0)).small());
+                        app.auto.add_response(&format!("aiAdvice.check.{task_id}.term.{ti}"), &b, term);
+                        if b.on_hover_text(tl!("Click to copy search term")).clicked() {
+                            ctx.copy_text(term.clone());
+                            app.ui.status = tlf!("Copied search term: {term}", term = term);
+                        }
+                    }
+                });
+            }
+        });
+    }
+}
+
+fn draw_ae_checklist_group(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, items: &[ChecklistAeMgItem], base_offset: Tick) {
+    if items.is_empty() {
+        return;
+    }
+    let color = parse_hex_color("#ec4899").unwrap_or(t.accent);
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        paint_badge(ui, tl!("AE / Motion Graphics Tasks"), color);
+        ui.label(RichText::new(format!("({})", items.len())).size(11.0).color(t.text_dim));
+    });
+    for (idx, item) in items.iter().enumerate() {
+        let task_id = format!("ae-{idx}");
+        let mut checked = app.ai_advice.checked_tasks.contains(&task_id);
+        egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut checked, "").changed() {
+                    toggle_checked(&mut app.ai_advice.checked_tasks, &task_id, checked);
+                }
+                draw_timecode_seek(app, ui, t, &item.timecode, base_offset, &format!("aiAdvice.check.{task_id}.seek"));
+                if !item.technique.is_empty() {
+                    paint_subtle_tag(ui, &item.technique, color);
+                }
+                if !item.action.is_empty() {
+                    ui.label(RichText::new(&item.action).font(Tokens::semibold(11.5)).color(t.text));
+                }
+            });
+            if !item.sentence.is_empty() {
+                ui.label(RichText::new(&item.sentence).size(11.5).color(t.text_dim));
+            }
+            if !item.keywords.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for kw in &item.keywords {
+                        paint_subtle_tag(ui, kw, Color32::from_rgb(6, 182, 212));
+                    }
+                });
+            }
+            if !item.templates.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for (ti, tpl) in item.templates.iter().enumerate() {
+                        let btn = ui.add(egui::Button::new(RichText::new(&tpl.name).size(11.0).color(t.hot_text)).frame(false));
+                        app.auto.add_response(&format!("aiAdvice.check.{task_id}.tpl.{ti}"), &btn, &tpl.name);
+                        if btn.clicked() && !tpl.url.is_empty() {
+                            crate::links::open(app, ctx, &tpl.url);
+                        }
+                    }
+                });
+            }
+        });
+    }
+}
+
+fn draw_punch_checklist_group(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, items: &[ChecklistPunchInItem], base_offset: Tick) {
+    if items.is_empty() {
+        return;
+    }
+    let color = parse_hex_color("#f59e0b").unwrap_or(t.accent);
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        paint_badge(ui, tl!("Host Punch-In Cues"), color);
+        ui.label(RichText::new(format!("({})", items.len())).size(11.0).color(t.text_dim));
+    });
+    for (idx, item) in items.iter().enumerate() {
+        let task_id = format!("punch-{idx}");
+        let mut checked = app.ai_advice.checked_tasks.contains(&task_id);
+        egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut checked, "").changed() {
+                    toggle_checked(&mut app.ai_advice.checked_tasks, &task_id, checked);
+                }
+                draw_timecode_seek(app, ui, t, &item.timecode, base_offset, &format!("aiAdvice.check.{task_id}.seek"));
+                if !item.action.is_empty() {
+                    ui.label(RichText::new(&item.action).font(Tokens::semibold(11.5)).color(t.text));
+                }
+            });
+            if !item.sentence.is_empty() {
+                ui.label(RichText::new(&item.sentence).size(11.5).color(t.text_dim));
+            }
+            if !item.sfx_cue.is_empty() {
+                ui.label(RichText::new(tlf!("SFX: {sfx}", sfx = item.sfx_cue)).size(11.0).color(t.text_dim));
+            }
+        });
+    }
+}
+
+fn draw_timecode_seek(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, timecode: &str, base_offset: Tick, auto_id: &str) {
+    let seek = ui.add(egui::Button::new(RichText::new(timecode).font(Tokens::mono(11.0)).color(t.hot_text)).frame(false));
+    app.auto.add_response(auto_id, &seek, timecode);
+    if seek.clicked()
+        && let Some(ms) = parse_tc_start_ms(timecode)
+    {
+        app.session.set_playhead(base_offset + ms_to_tick(ms));
+    }
+}
+
+fn toggle_checked(set: &mut HashSet<String>, key: &str, checked: bool) {
+    if checked {
+        set.insert(key.to_owned());
+    } else {
+        set.remove(key);
+    }
+}
+
+fn paint_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    egui::Frame::NONE.fill(color).corner_radius(3.0).inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
+        ui.label(RichText::new(text).font(Tokens::semibold(10.5)).color(Color32::WHITE));
+    });
+}
+
+fn paint_subtle_tag(ui: &mut egui::Ui, text: &str, color: Color32) {
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 36))
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 120)))
+        .corner_radius(3.0)
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(10.5).color(color));
+        });
+}
+
+fn checklist_total(cl: &EditorChecklists) -> usize {
+    cl.broll_to_find.len() + cl.interviews_news_to_find.len() + cl.documentary_film_to_find.len() + cl.ae_mg_tasks.len() + cl.punch_in_cues.len()
+}
+
+fn matches_filter(filter: &TechniqueFilter, s: &SentenceAdvice) -> bool {
+    match filter {
+        TechniqueFilter::All => true,
+        TechniqueFilter::ActionOnly => s.needs_action,
+        TechniqueFilter::Technique(t) => s.primary_technique == *t,
+    }
+}
+
+fn timeline_offset_tick(app: &FilmcraftApp, doc: &AnalysisDoc) -> Tick {
+    // SRT inputs already carry absolute sequence timestamps; plain-text inputs
+    // have analyzer-estimated relative timestamps starting at 00:00:00, so anchor
+    // them at the selected In point.
+    if doc.input_format == "srt" { Tick::ZERO } else { app.ai_advice.range.map_or(Tick::ZERO, |r| r.start) }
+}
+
+fn submit_analysis(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let text = app.ai_advice.input_text.trim().to_owned();
+    if text.is_empty() {
+        app.ai_advice.error = Some(tl!("Please paste spoken script or SRT captions before starting analysis.").to_owned());
+        return;
+    }
+    let is_srt = app.ai_advice.input_is_srt || looks_like_srt(&text);
+    let title = active_title(app);
+    let payload = json!({
+        "title": title,
+        "text": text,
+        "is_srt": is_srt,
+        "save": true,
+    });
+    app.ai_advice.error = None;
+
+    if let Some(hook) = &app.hooks.packaging_analyze {
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        app.ai_advice.pending = Some(rx);
+        hook(
+            payload,
+            Box::new(move |result| {
+                let parsed = result.and_then(|value| {
+                    serde_json::from_value::<AnalysisDoc>(value).map_err(|e| tlf!("Invalid AI packaging analyzer response: {error}", error = e.to_string()))
+                });
+                let _ = tx.send(parsed);
+                ctx_clone.request_repaint();
+            }),
+        );
+        return;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        match std::thread::Builder::new().name("filmcraft-packaging-analyzer".into()).spawn(move || {
+            let result = analyze_native(&payload);
+            let _ = tx.send(result);
+            ctx_clone.request_repaint();
+        }) {
+            Ok(_) => app.ai_advice.pending = Some(rx),
+            Err(e) => app.ai_advice.error = Some(e.to_string()),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        app.ai_advice.error = Some(tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned());
+    }
+}
+
+fn active_title(app: &FilmcraftApp) -> String {
+    let seq_name = app.session.state.active_sequence.and_then(|id| app.session.project.item(id)).map(|it| it.name.trim()).filter(|s| !s.is_empty());
+    let proj_name = app.session.project.name.trim();
+    match (proj_name.is_empty(), seq_name) {
+        (false, Some(seq)) if seq != proj_name => format!("{proj_name} - {seq}"),
+        (false, _) => proj_name.to_owned(),
+        (true, Some(seq)) => seq.to_owned(),
+        (true, None) => "FilmCraft Sequence".to_owned(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn analyzer_base_url() -> String {
+    std::env::var("FILMCRAFT_PACKAGING_ANALYZER_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_ANALYZER_URL.to_owned())
+}
+
+fn markdown_export_url(analysis_id: &str) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        format!("/api/v1/packaging-analyzer/analyses/{analysis_id}.md")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        format!("{}/api/analyses/{analysis_id}.md", analyzer_base_url())
+    }
+}
+
+fn reference_clip_url(case_id: &str) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        format!("/api/v1/packaging-analyzer/clip/{case_id}.mp4")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        format!("{}/api/clip/{case_id}.mp4", analyzer_base_url())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn analyze_native(payload: &Value) -> Result<AnalysisDoc, String> {
+    let url = format!("{}/api/analyze", analyzer_base_url());
+    // Loopback requests must explicitly bypass system HTTP_PROXY / HTTPS_PROXY (API-CONTRACT.md §10).
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(45))).max_redirects(0).http_status_as_error(false).build().into();
+    let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let response = agent
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .send(body)
+        .map_err(|_| tl!("Could not reach the local AI packaging analyzer (127.0.0.1:8766). Please make sure it is running.").to_owned())?;
+    let status = response.status();
+    let bytes = response.into_body().with_config().limit(4 * 1024 * 1024).read_to_vec().map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        if let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(msg) = val.get("detail").or_else(|| val.get("error")).and_then(Value::as_str)
+        {
+            return Err(msg.to_owned());
+        }
+        return Err(tlf!("AI packaging analyzer rejected the request (HTTP {status}).", status = status.as_u16()));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| tlf!("Invalid AI packaging analyzer response: {error}", error = e.to_string()))
+}
+
+/// Extract text inside `[start, end)` from the active sequence as millisecond-accurate SRT.
+///
+/// Priority 1: enabled caption tracks overlapping `[start, end)`.
+/// Priority 2: sequence transcript words overlapping `[start, end)`, grouped into sentence blocks.
+pub fn extract_range_srt(session: &filmcraft_engine::Session, start: Tick, end: Tick) -> Option<(String, bool)> {
+    let seq = session.active_sequence()?;
+    if end <= start {
+        return None;
+    }
+
+    // Priority 1: Enabled caption tracks
+    let mut caps: Vec<(Tick, Tick, String)> = Vec::new();
+    for track in seq.caption_tracks.iter().filter(|tr| tr.enabled) {
+        for c in &track.captions {
+            let text = c.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let c_end = c.end();
+            if c_end > start && c.start < end {
+                caps.push((c.start.max(start), c_end.min(end), text.to_owned()));
+            }
+        }
+    }
+    if !caps.is_empty() {
+        caps.sort_by_key(|(s, e, _)| (*s, *e));
+        return Some((format_srt_entries(&caps), true));
+    }
+
+    // Priority 2: Sequence transcript words
+    let words: Vec<_> = filmcraft_edit::transcript::sequence_words(seq, &session.project.transcripts)
+        .into_iter()
+        .filter(|w| w.end > start && w.start < end && !w.text.trim().is_empty())
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+
+    let pause_gap = Tick::from_seconds_f64(0.6);
+    let mut sentences: Vec<(Tick, Tick, String)> = Vec::new();
+    let mut cur_start = words[0].start.max(start);
+    let mut cur_end = words[0].end.min(end).max(cur_start);
+    let mut cur_text = String::new();
+    let mut cur_words = 0usize;
+
+    for (i, w) in words.iter().enumerate() {
+        let w_start = w.start.max(start);
+        let w_end = w.end.min(end).max(w_start);
+        let gap = if i > 0 { w_start - cur_end } else { Tick::ZERO };
+        let piece = w.text.trim();
+        let should_flush_before = !cur_text.is_empty() && (gap >= pause_gap || cur_words >= 18 || cur_text.chars().count() >= 32);
+        if should_flush_before {
+            sentences.push((cur_start, cur_end, cur_text.trim().to_owned()));
+            cur_text.clear();
+            cur_words = 0;
+            cur_start = w_start;
+        }
+        if !cur_text.is_empty() && needs_ascii_space(&cur_text, piece) {
+            cur_text.push(' ');
+        }
+        cur_text.push_str(piece);
+        cur_end = cur_end.max(w_end);
+        cur_words += 1;
+
+        if ends_sentence(piece) {
+            sentences.push((cur_start, cur_end, cur_text.trim().to_owned()));
+            cur_text.clear();
+            cur_words = 0;
+            if let Some(next) = words.get(i + 1) {
+                cur_start = next.start.max(start);
+                cur_end = cur_start;
+            }
+        }
+    }
+    if !cur_text.trim().is_empty() {
+        sentences.push((cur_start, cur_end, cur_text.trim().to_owned()));
+    }
+    if sentences.is_empty() { None } else { Some((format_srt_entries(&sentences), true)) }
+}
+
+fn format_srt_entries(entries: &[(Tick, Tick, String)]) -> String {
+    let mut out = String::new();
+    for (idx, (s, e, text)) in entries.iter().enumerate() {
+        let s_ms = tick_to_ms(*s);
+        let e_ms = tick_to_ms(*e).max(s_ms + 200);
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("{}\n{} --> {}\n{}\n", idx + 1, format_srt_timestamp(s_ms), format_srt_timestamp(e_ms), text));
+    }
+    out
+}
+
+/// Format milliseconds as an SRT timestamp (`HH:MM:SS,mmm`).
+pub fn format_srt_timestamp(ms: u64) -> String {
+    let hours = ms / 3_600_000;
+    let minutes = (ms % 3_600_000) / 60_000;
+    let seconds = (ms % 60_000) / 1_000;
+    let millis = ms % 1_000;
+    format!("{hours:02}:{minutes:02}:{seconds:02},{millis:03}")
+}
+
+fn format_ms_tc(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    let seconds = (ms % 60_000) / 1_000;
+    format!("{minutes:02}:{seconds:02}")
+}
+
+fn tick_to_ms(t: Tick) -> u64 {
+    if t.0 <= 0 {
+        return 0;
+    }
+    ((t.0 as f64 / TICKS_PER_SECOND as f64) * 1000.0).round().max(0.0) as u64
+}
+
+fn ms_to_tick(ms: u64) -> Tick {
+    Tick::from_seconds_f64(ms as f64 / 1000.0)
+}
+
+fn looks_like_srt(text: &str) -> bool {
+    text.contains("-->")
+}
+
+fn ends_sentence(s: &str) -> bool {
+    s.chars().last().is_some_and(|ch| matches!(ch, '。' | '！' | '？' | '.' | '!' | '?' | '；' | ';'))
+}
+
+fn needs_ascii_space(prev: &str, next: &str) -> bool {
+    let prev_ascii = prev.chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
+    let next_ascii = next.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+    prev_ascii && next_ascii
+}
+
+/// Parse `#RRGGBB` into an egui `Color32`.
+pub fn parse_hex_color(hex: &str) -> Option<Color32> {
+    let s = hex.trim().strip_prefix('#')?;
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some(Color32::from_rgb(r, g, b))
+}
+
+fn validated_hex_color(hex: &str) -> String {
+    if parse_hex_color(hex).is_some() { hex.trim().to_owned() } else { "#3b82f6".to_owned() }
+}
+
+/// Parse a start timecode from strings like `"00:12 - 00:18"` or `"00:01:12"` into milliseconds.
+fn parse_tc_start_ms(tc: &str) -> Option<u64> {
+    let first = tc.split(['-', '–', '—']).next()?.trim();
+    let main = first.split([',', '.']).next()?.trim();
+    let parts: Vec<u64> = main.split(':').filter_map(|p| p.trim().parse::<u64>().ok()).collect();
+    match parts.as_slice() {
+        [m, s] => Some((m * 60 + s) * 1000),
+        [h, m, s] => Some((h * 3600 + m * 60 + s) * 1000),
+        _ => None,
+    }
+}
+
+fn marker_name_for(s: &SentenceAdvice) -> String {
+    let badge = if !s.primary_short.is_empty() { s.primary_short.as_str() } else { s.primary_technique.as_str() };
+    let snippet: String = s.text.chars().take(24).collect();
+    if snippet.is_empty() { format!("[{badge}]") } else { format!("[{badge}] {snippet}") }
+}
+
+fn marker_comment_for(s: &SentenceAdvice) -> String {
+    let mut lines = Vec::new();
+    if !s.editor_action.is_empty() {
+        lines.push(format!("执行动作：{}", s.editor_action));
+    }
+    if !s.highlight_keywords.is_empty() {
+        lines.push(format!("重点词：{}", s.highlight_keywords.join(" / ")));
+    }
+    if !s.asset_search_terms.is_empty() {
+        lines.push(format!("检索词：{}", s.asset_search_terms.join(" | ")));
+    }
+    if !s.sfx_cue.is_empty() {
+        lines.push(format!("音效：{}", s.sfx_cue));
+    }
+    if !s.reason.is_empty() {
+        lines.push(format!("原因：{}", s.reason));
+    }
+    lines.join("\n")
+}
+
+/// Add a single colored marker to the active sequence via registered `markers.add`.
+/// Returns `Ok(true)` if added, `Ok(false)` if an identical AI marker already exists.
+pub fn add_sentence_marker(session: &mut filmcraft_engine::Session, s: &SentenceAdvice, start_tick: Tick, end_tick: Tick) -> Result<bool, String> {
+    let name = marker_name_for(s);
+    let (frame_dur, duplicate) = {
+        let seq = session.active_sequence().ok_or_else(|| tl!("No active sequence.").to_owned())?;
+        let duplicate = seq.markers.iter().any(|m| m.author == MARKER_AUTHOR && m.start == start_tick && m.name == name);
+        (seq.settings.frame_rate.frame_duration(), duplicate)
+    };
+    if duplicate {
+        return Ok(false);
+    }
+    let dur_frames = if frame_dur.0 > 0 { ((end_tick.0 - start_tick.0).max(0) / frame_dur.0).clamp(0, 10_000_000) } else { 0 };
+    session
+        .execute(
+            "markers.add",
+            json!({
+                "target": "program",
+                "time": start_tick.0,
+                "name": name,
+                "comment": marker_comment_for(s),
+                "color": validated_hex_color(&s.primary_color),
+                "author": MARKER_AUTHOR,
+                "durationFrames": dur_frames,
+            }),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Batch-sync all `needs_action` sentences as colored timeline markers inside one undo group.
+pub fn sync_markers_to_timeline(app: &mut FilmcraftApp, doc: &AnalysisDoc) -> Result<usize, String> {
+    let base_offset = timeline_offset_tick(app, doc);
+    let mut added = 0usize;
+    app.session
+        .edit_group("Sync AI Advice Markers", |session| {
+            for s in doc.sentences.iter().filter(|s| s.needs_action) {
+                let start_tick = base_offset + ms_to_tick(s.start_ms);
+                let end_tick = base_offset + ms_to_tick(s.end_ms.max(s.start_ms + 200));
+                match add_sentence_marker(session, s, start_tick, end_tick) {
+                    Ok(true) => added += 1,
+                    Ok(false) => {}
+                    Err(e) => return Err(filmcraft_engine::EngineError::Other(e)),
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(added)
+}
+
+/// Apply a 120% host punch-in across `[start_tick, end_tick)` on the top visible video track
+/// using only registered engine commands (`timeline.razor` + `effects.setParam`) in one undo group.
+pub fn apply_host_punch_in(session: &mut filmcraft_engine::Session, start_tick: Tick, end_tick: Tick) -> Result<(), String> {
+    if end_tick <= start_tick {
+        return Err(tl!("Invalid sentence time range for punch-in.").to_owned());
+    }
+    let mid = Tick(start_tick.0 + (end_tick.0 - start_tick.0) / 2);
+    let (track_id, initial_clip_id, initial_start, initial_end) = {
+        let seq = session.active_sequence().ok_or_else(|| tl!("No active sequence.").to_owned())?;
+        seq.video_tracks
+            .iter()
+            .rev()
+            .filter(|tr| tr.enabled && !tr.locked)
+            .find_map(|tr| {
+                let item = tr
+                    .items
+                    .iter()
+                    .find(|it| it.enabled && it.start <= mid && it.end() > mid)
+                    .or_else(|| tr.items.iter().find(|it| it.enabled && it.start < end_tick && it.end() > start_tick))?;
+                Some((tr.id, item.id, item.start, item.end()))
+            })
+            .ok_or_else(|| tl!("No unlocked video clip found at this sentence's time range.").to_owned())?
+    };
+
+    session
+        .edit_group("Apply Host Punch-In 120%", |session| {
+            if start_tick > initial_start && start_tick < initial_end {
+                session.execute("timeline.razor", json!({"time": start_tick.0, "track": track_id.0, "clip": initial_clip_id.0}))?;
+            }
+            let mid_item = {
+                let seq = session.active_sequence().ok_or_else(|| filmcraft_engine::EngineError::Other("no active sequence".into()))?;
+                let tr = seq.track(track_id).ok_or_else(|| filmcraft_engine::EngineError::Other("video track missing".into()))?;
+                tr.items
+                    .iter()
+                    .find(|it| it.enabled && it.start <= mid && it.end() > mid)
+                    .or_else(|| tr.items.iter().find(|it| it.enabled && it.start < end_tick && it.end() > start_tick))
+                    .map(|it| (it.id, it.start, it.end()))
+                    .ok_or_else(|| filmcraft_engine::EngineError::Other("no video clip after start split".into()))?
+            };
+            if end_tick > mid_item.1 && end_tick < mid_item.2 {
+                session.execute("timeline.razor", json!({"time": end_tick.0, "track": track_id.0, "clip": mid_item.0.0}))?;
+            }
+            let target_clip = {
+                let seq = session.active_sequence().ok_or_else(|| filmcraft_engine::EngineError::Other("no active sequence".into()))?;
+                let tr = seq.track(track_id).ok_or_else(|| filmcraft_engine::EngineError::Other("video track missing".into()))?;
+                tr.items
+                    .iter()
+                    .find(|it| it.enabled && it.start <= mid && it.end() > mid)
+                    .or_else(|| tr.items.iter().find(|it| it.enabled && it.start < end_tick && it.end() > start_tick))
+                    .map(|it| it.id)
+                    .ok_or_else(|| filmcraft_engine::EngineError::Other("no video clip after end split".into()))?
+            };
+            session.execute("effects.setParam", json!({"clip": target_clip.0, "effect": "motion", "param": "scale", "value": 120.0}))?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use filmcraft_engine::{FsServices, Session};
+    use filmcraft_project::{Caption, CaptionFormat, CaptionTrack, ClipId, TrackId};
+
+    fn test_session() -> Session {
+        Session::new(std::sync::Arc::new(FsServices))
+    }
+
+    fn test_caption(id: u64, start_s: f64, dur_s: f64, text: &str) -> Caption {
+        Caption {
+            id: ClipId(id),
+            start: Tick::from_seconds_f64(start_s),
+            duration: Tick::from_seconds_f64(dur_s),
+            text: text.into(),
+            speaker: None,
+            cue_id: None,
+            settings: String::new(),
+        }
+    }
+
+    #[test]
+    fn srt_timestamp_formats_millisecond_precision() {
+        assert_eq!(format_srt_timestamp(0), "00:00:00,000");
+        assert_eq!(format_srt_timestamp(3_661_234), "01:01:01,234");
+    }
+
+    #[test]
+    fn hex_color_parser_accepts_contract_colors_and_rejects_bad_input() {
+        assert_eq!(parse_hex_color("#f59e0b"), Some(Color32::from_rgb(0xf5, 0x9e, 0x0b)));
+        assert_eq!(parse_hex_color("#3b82f6"), Some(Color32::from_rgb(0x3b, 0x82, 0xf6)));
+        assert_eq!(parse_hex_color("invalid"), None);
+    }
+
+    #[test]
+    fn extracts_srt_from_enabled_captions_overlapping_io_range() {
+        let mut session = test_session();
+        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
+        let seq_id = session.state.active_sequence.unwrap();
+        {
+            let seq = std::sync::Arc::make_mut(&mut session.project).sequence_mut(seq_id).unwrap();
+            let mut tr = CaptionTrack::new(TrackId(900), "C1".into(), CaptionFormat::Subtitle);
+            tr.captions.push(test_caption(901, 1.0, 2.0, "第一句口播"));
+            tr.captions.push(test_caption(902, 5.0, 3.0, "第二句重点"));
+            tr.captions.push(test_caption(903, 20.0, 2.0, "超出范围"));
+            seq.caption_tracks.push(tr);
+        }
+
+        let (srt, is_srt) = extract_range_srt(&session, Tick::from_seconds_f64(0.5), Tick::from_seconds_f64(10.0)).unwrap();
+        assert!(is_srt);
+        assert!(srt.contains("00:00:01,000 --> 00:00:03,000"));
+        assert!(srt.contains("第一句口播"));
+        assert!(srt.contains("00:00:05,000 --> 00:00:08,000"));
+        assert!(srt.contains("第二句重点"));
+        assert!(!srt.contains("超出范围"));
+    }
+
+    #[test]
+    fn deserializes_api_contract_response_and_adds_colored_markers() {
+        let payload = json!({
+            "analysis_id": "20260417-demo",
+            "title": "Demo",
+            "input_format": "srt",
+            "total_duration_ms": 12000,
+            "total_duration_tc": "00:12",
+            "summary": {
+                "total_sentences": 2,
+                "action_sentences": 1,
+                "breather_sentences": 1,
+                "action_ratio": 0.5,
+                "technique_counts": {"host_punch_in": 1, "none_breather": 1}
+            },
+            "editor_checklists": {
+                "punch_in_cues": [{"timecode": "00:02 - 00:05", "sentence": "重点在这", "action": "推近 120%", "sfx_cue": "whoosh"}]
+            },
+            "sentences": [
+                {
+                    "index": 1,
+                    "sentence_id": "s1",
+                    "start_ms": 2000,
+                    "end_ms": 5000,
+                    "start_tc": "00:02",
+                    "end_tc": "00:05",
+                    "duration_sec": 3.0,
+                    "text": "重点在这",
+                    "needs_action": true,
+                    "primary_technique": "host_punch_in",
+                    "primary_label": "主播推近放大",
+                    "primary_short": "推近放大",
+                    "primary_color": "#f59e0b",
+                    "editor_role": "剪辑师（粗剪/精剪）",
+                    "editor_action": "推近 120%",
+                    "asset_search_terms": ["whoosh"]
+                },
+                {
+                    "index": 2,
+                    "sentence_id": "s2",
+                    "start_ms": 5000,
+                    "end_ms": 9000,
+                    "start_tc": "00:05",
+                    "end_tc": "00:09",
+                    "text": "自然过渡",
+                    "needs_action": false,
+                    "primary_technique": "none_breather",
+                    "primary_short": "留白呼吸",
+                    "primary_color": "#6b7280"
+                }
+            ]
+        });
+        let doc: AnalysisDoc = serde_json::from_value(payload).unwrap();
+        assert_eq!(doc.sentences.len(), 2);
+        assert_eq!(doc.editor_checklists.punch_in_cues.len(), 1);
+
+        let mut session = test_session();
+        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
+        let added = add_sentence_marker(&mut session, &doc.sentences[0], ms_to_tick(2000), ms_to_tick(5000)).unwrap();
+        assert!(added);
+        // Re-adding the same AI marker at the same timestamp skips duplicates.
+        let added_again = add_sentence_marker(&mut session, &doc.sentences[0], ms_to_tick(2000), ms_to_tick(5000)).unwrap();
+        assert!(!added_again);
+        let seq = session.active_sequence().unwrap();
+        assert_eq!(seq.markers.len(), 1);
+        assert_eq!(seq.markers[0].author, MARKER_AUTHOR);
+        assert_eq!(seq.markers[0].custom_color.map(|c| c.hex()), Some("#F59E0B".to_owned()));
+        assert!(seq.markers[0].duration > Tick::ZERO);
+    }
+
+    #[test]
+    fn apply_host_punch_in_splits_clip_sets_scale_120_and_undoes_cleanly() {
+        let mut session = test_session();
+        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
+        let matte = session.execute("file.newColorMatte", json!({"name": "Host", "color": "#223344"})).unwrap()["item"].as_u64().unwrap();
+        session.execute("timeline.place", json!({"item": matte, "track": "V1", "time": 0, "duration": Tick::from_seconds_f64(10.0).0})).unwrap();
+
+        apply_host_punch_in(&mut session, Tick::from_seconds_f64(2.0), Tick::from_seconds_f64(5.0)).unwrap();
+        let seq = session.active_sequence().unwrap();
+        let items = &seq.video_tracks[0].items;
+        assert_eq!(items.len(), 3, "clip should split into before, punch-in segment, and after");
+        let mid_clip = &items[1];
+        let scale = mid_clip.effects.iter().find(|e| e.effect == "motion").and_then(|e| e.param("scale")).map(|p| p.value.clone());
+        assert_eq!(scale, Some(filmcraft_project::ParamValue::Float(120.0)));
+
+        // Single undo reverts both cuts and scale.
+        assert!(session.undo().is_some());
+        let seq_after_undo = session.active_sequence().unwrap();
+        assert_eq!(seq_after_undo.video_tracks[0].items.len(), 1);
+    }
+}
