@@ -158,10 +158,15 @@ def _build_prompt(title: str, script_text: str, local_films: list[str]) -> tuple
         "你是顶级中文深度科普/商业/人物解读频道（如小Lin说、影视飓风、何同学、食贫道）的资深素材统筹与前期资料导演。"
         "剪辑师在逐句搜素材之前，需要一份针对【整部影片】的「建议下载片单」，把整期视频最值得下载存进本地「电影镜头库」"
         "的真实片源一次性列出来（包含：电影/剧集、纪录片/科普片、YouTube/公开演示视频、真实人物采访/演讲/新闻发布会）。\n"
-        "严格要求：\n"
-        "1. 必须是【真实存在、公开可检索下载】的电影、剧集、纪录片、YouTube/B站知名频道视频、TED演讲、官方发布会或真实人物访谈，严禁杜撰不存在的片名。\n"
-        "2. 精准结合口播文稿中的具体人物、公司、实验、历史典故、比喻和情绪节点；每部片源必须写清楚【具体要从里面剪什么镜头】以及覆盖文稿的【时间码】（若输入含时间码，请直接引用如 00:00:10 或 00:05:20；若为纯文本则留空数组）。\n"
-        "3. 每类精选 3~6 部最值得下载的高复用片源（宁缺毋滥，不要凑数）；覆盖多个核心段落的标 priority='must'，其余标 'recommended'。\n"
+        "严格铁律：\n"
+        "1. 100% 真实可查：必须是 IMDb / 豆瓣 / Netflix / BBC / NHK / PBS / YouTube / TED / 播客中真实存在的具体作品！\n"
+        "   - 严禁编造《AI与生命科学》《基因编辑的未来》《永生的科学》《未来医学的展望》这类听起来像概括句的假片名！\n"
+        "   - movies 必须是真实故事电影或剧集（例如《超体》(Lucy, 2014)、《千钧一发》(Gattaca, 1997)、《返老还童》(2008)、《银翼杀手2049》(2017)等），绝不能把纪录片放进 movies！\n"
+        "   - documentaries 必须写明真实出品方（如 BBC / Netflix / PBS NOVA / NHK / 央视）与真实片名和年份（例如 BBC《细胞》(The Cell, 2009)、Netflix《非自然选择》(Unnatural Selection, 2019)、《阿尔法狗》(AlphaGo, 2017)）。\n"
+        "   - youtube_videos 必须写明真实频道名或官方机构（如 Kurzgesagt、Veritasium、Google DeepMind、Bryan Johnson、TED-Ed、OpenAI 等）与具体视频主题/标题。\n"
+        "   - interviews_talks 必须写明具体真实人物 + 具体节目/平台（如 Huberman Lab 访谈 David Sinclair、Lex Fridman 访谈 Demis Hassabis / Sam Altman、TED 演讲等）。\n"
+        "2. 精准贴合口播文稿中的具体人物、公司、实验、历史典故、比喻和情绪节点；每部片源必须写清楚【具体要从里面剪什么镜头】以及覆盖文稿的【时间码】（若输入含时间码，请直接引用如 00:00:10 或 00:05:20；若为纯文本则留空数组）。\n"
+        "3. 每类精选 3~6 部最值得下载的高复用片源（宁缺毋滥）；覆盖多个核心段落的标 priority='must'，其余标 'recommended'。\n"
         "4. 必须严格输出合法 JSON 对象，不要包含 Markdown 代码块或任何额外解释文字。"
     )
     existing_note = (
@@ -256,40 +261,47 @@ def _call_openai(system_prompt: str, user_prompt: str) -> tuple[dict[str, Any], 
     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("OPENAI_API_KEY not configured")
-    model = os.environ.get("FILMCRAFT_SOURCE_PLAN_OPENAI_MODEL", "").strip() or "gpt-4o-mini"
-    payload = {
-        "model": model,
-        "temperature": 0.3,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-    }
-    req = Request(
-        "https://api.openai.com/v1/chat/completions",
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST",
-    )
-    with urlopen(req, timeout=60) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
-    content = (((body.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
-    return _extract_json_object(str(content)), f"openai/{model}"
+    override = os.environ.get("FILMCRAFT_SOURCE_PLAN_OPENAI_MODEL", "").strip()
+    models = [override] if override else ["gpt-4.1-2025-04-14", "gpt-4o-mini"]
+    last_err: Exception | None = None
+    for model in models:
+        payload = {
+            "model": model,
+            "temperature": 0.25,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        req = Request(
+            "https://api.openai.com/v1/chat/completions",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+            method="POST",
+        )
+        try:
+            with urlopen(req, timeout=60) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            content = (((body.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+            return _extract_json_object(str(content)), f"openai/{model}"
+        except Exception as exc:
+            last_err = exc
+    raise RuntimeError(f"OpenAI request failed: {last_err}")
 
 
 def _call_llm_for_plan(system_prompt: str, user_prompt: str) -> tuple[dict[str, Any], str]:
     errors: list[str] = []
-    for caller in (_call_gemini, _call_openai):
+    for caller in (_call_openai, _call_gemini):
         try:
             return caller(system_prompt, user_prompt)
         except Exception as exc:
             errors.append(str(exc))
     raise gateway.Failure(
-        f"生成整片推荐片单失败（请确认本机已配置 GEMINI_API_KEY 或 OPENAI_API_KEY 且网络可达）：{'; '.join(errors)[:220]}",
+        f"生成整片推荐片单失败（请确认本机已配置 OPENAI_API_KEY 或 GEMINI_API_KEY 且网络可达）：{'; '.join(errors)[:220]}",
         502,
     )
 
