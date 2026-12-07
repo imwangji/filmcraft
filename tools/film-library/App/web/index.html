@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#101213">
+  <title>电影镜头库</title>
+  <link rel="stylesheet" href="/ui/style.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="top-inner">
+      <a class="brand" href="#" aria-label="电影镜头库首页">
+        <svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="currentColor"/><path d="M10 11h16v14H10zM10 15h16M10 21h16M14 11v14m8-14v14" fill="none" stroke="#18221e" stroke-width="1.6" stroke-linejoin="round"/></svg>
+        <span>电影镜头库</span>
+      </a>
+      <nav aria-label="主要页面">
+        <button data-view="search" aria-current="page">找镜头</button>
+        <button data-view="films">影片<span id="active-badge" hidden></span></button>
+        <button data-view="connect">接口与迁移</button>
+      </nav>
+      <span class="online"><i></i><span id="service-state">本地运行</span></span>
+    </div>
+  </header>
+  <main>
+    <section id="view-search">
+      <div class="hero">
+        <div class="hero-copy">
+          <div class="eyebrow">电影镜头检索</div>
+          <h1>描述你想找的画面</h1>
+          <p>用场景、动作或一句台词，找到可以直接剪进项目的电影镜头。</p>
+        </div>
+        <div class="film-strip" aria-hidden="true"><div></div><div></div><div></div></div>
+        <form id="search-form" role="search">
+          <label class="search-input"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.5"/><path d="m16 16 4 4"/></svg><input id="query" type="search" aria-label="描述画面或输入台词" placeholder="例如：夜晚，一个人站在街灯下" maxlength="400"></label>
+          <button class="primary" type="submit">搜索镜头</button>
+        </form>
+        <div class="examples"><span>试试</span><button data-example="黑暗中有人举着火把">黑暗中的火把</button><button data-example="人物近景，神情紧张">人物紧张近景</button><button data-example="山间远景，云雾缭绕">山间云雾远景</button></div>
+      </div>
+      <div class="results-head">
+        <div><h2 id="result-title">库内镜头</h2><p id="result-count" aria-live="polite"></p></div>
+        <div class="filters">
+          <label><span>项目</span><input id="casting-project" aria-label="选角项目" placeholder="输入项目名称" maxlength="120"></label>
+          <label><span>角色</span><select id="casting-role" aria-label="按已绑定角色筛选"><option value="">所有角色</option></select></label>
+          <label><span>影片</span><select id="film-filter" aria-label="按影片筛选"><option value="">全部影片</option></select></label>
+          <label><span>时长</span><select id="duration-filter" aria-label="按时长筛选"><option value="">任意时长</option><option value="0,3">3 秒内</option><option value="3,8">3–8 秒</option><option value="8,0">8 秒以上</option></select></label>
+        </div>
+      </div>
+      <div id="results" class="grid" aria-live="polite"></div>
+      <button class="secondary load-more" id="show-more" hidden>显示更多镜头</button>
+    </section>
+    <section id="view-films" hidden>
+      <div class="page-title"><div class="eyebrow">自动入库</div><h1>影片</h1><p>把电影放进下面的文件夹。复制完成后，系统会自动识别并分析镜头。</p></div>
+      <div class="inbox-panel">
+        <div><h2>影片文件夹</h2><code id="inbox-path"></code></div>
+        <button class="primary" data-open-films>打开文件夹</button>
+      </div>
+      <div class="metrics">
+        <div><span>已入库影片</span><strong id="metric-films">0</strong></div>
+        <div><span>可搜镜头</span><strong id="metric-shots">0</strong></div>
+        <div><span>处理队列</span><strong id="metric-active">0</strong></div>
+      </div>
+      <h2 class="section-title">入库记录</h2>
+      <div id="film-list"></div>
+    </section>
+    <section id="view-connect" hidden>
+      <div class="page-title"><div class="eyebrow">接入剪辑流程</div><h1>接口与迁移</h1><p>发一次搜索请求，就能拿到镜头的播放链接、下载链接和原片时间。</p></div>
+      <div class="connect-grid">
+        <article class="panel">
+          <h2>HTTP 搜索</h2>
+          <p>调用 <code>GET /api/search</code>。给出 <code>q</code> 就可以搜索，可按影片和时长筛选。</p>
+          <div class="copy-line"><code id="api-local"></code><button class="secondary" data-copy="api-local">复制</button></div>
+          <p class="small">响应中的 <code>clip_url</code> 可直接播放，<code>download_url</code> 可下载。接口细节见安装目录中的使用说明。</p>
+        </article>
+        <article class="panel">
+          <h2>另一台电脑</h2>
+          <p>同一局域网的客户端可使用下面的地址，并在请求中携带 Bearer key。</p>
+          <div class="copy-line"><code id="api-lan"></code><button class="secondary" data-copy="api-lan">复制</button></div>
+          <div class="key-row"><span>API key</span><code id="api-key-display">••••••••••••••••</code><button id="copy-key" class="secondary">复制密钥</button></div>
+        </article>
+        <article class="panel">
+          <h2>MCP 客户端</h2>
+          <p>把下面的配置加到支持 stdio 的客户端，启动后即可调用 <code>search_shots</code> 和 <code>get_shot</code>。</p>
+          <button id="copy-mcp" class="secondary">复制 MCP 配置</button>
+        </article>
+        <article class="panel">
+          <h2>搬到新电脑</h2>
+          <p>先双击安装目录的 <code>Stop.cmd</code>，再整目录复制或迁移硬盘。保留文件时间戳，到新位置双击 <code>Open.cmd</code>。</p>
+          <div class="copy-line"><code id="install-path"></code><button class="secondary" data-copy="install-path">复制</button></div>
+        </article>
+      </div>
+    </section>
+  </main>
+  <dialog id="preview">
+    <div class="modal-top"><div><div class="eyebrow" id="preview-number"></div><h2 id="preview-title"></h2></div><button class="close" aria-label="关闭预览">×</button></div>
+    <div class="video-stage"><video id="preview-video" controls playsinline preload="metadata"></video></div>
+    <div class="modal-body">
+      <div class="timeline"><span id="preview-time"></span><span id="preview-duration"></span></div>
+      <p id="preview-description"></p><p id="preview-dialogue" class="dialogue" hidden></p>
+      <div class="tags" id="preview-tags"></div>
+      <details id="preview-casting" class="casting-panel">
+        <summary>绑定到项目角色</summary>
+        <form id="cast-form">
+          <p id="face-status" aria-live="polite"></p>
+          <div id="face-options" class="face-options"></div>
+          <div class="casting-fields">
+            <label>项目<input id="cast-project" maxlength="120" required></label>
+            <label>角色<input id="cast-role" maxlength="120" required></label>
+            <label>演员备注（可选）<input id="cast-label" maxlength="120"></label>
+          </div>
+          <button id="cast-submit" class="secondary" disabled>确认绑定</button>
+        </form>
+      </details>
+      <div class="modal-actions"><button class="secondary" id="copy-clip">复制片段链接</button><a id="download-clip" class="primary">下载片段</a></div>
+    </div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+  <template id="card">
+    <button class="card">
+      <span class="still"><img loading="lazy" alt=""><span class="play" aria-hidden="true">▶</span><span class="duration"></span></span>
+      <span class="card-info"><span class="film-name"></span><span class="caption"></span><span class="tags"></span></span>
+    </button>
+  </template>
+</body>
+</html>
