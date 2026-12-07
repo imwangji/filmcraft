@@ -4092,3 +4092,30 @@
 	Preview Shot	预览片段
 	Download Clip	下载原片
 	Jump to Clip	跳到此片段
+	Recommended Film List	剪辑推荐片单
+	Recommended Film List ({count})	剪辑推荐片单 ({count})
+	Recommended Film List · …	剪辑推荐片单 · 分析中
+	YouTube Videos	YouTube 视频
+	Documentaries	纪录片
+	Movies	电影
+	Public Materials	公开资料
+	B-Roll Videos	B-Roll 空镜
+	Whole-Film Recommendations	整片推荐片单
+	{total} recommendations	共推荐 {total} 项
+	Round {rounds}	第 {rounds} 轮
+	{count} in library	已在镜头库 {count}
+	Analyze	分析
+	Append Analysis	追加分析
+	Re-analyze	再次分析
+	Appending fresh recommendations in the background… You can keep editing freely.	正在后台追加分析更多推荐片源… 可继续剪辑或切换其他操作
+	Transcribing sequence & analyzing film list in the background… You can keep editing freely.	正在后台识别全片并生成剪辑推荐片单… 可继续剪辑或切换其他操作
+	Analyzing whole-film recommendation list in the background… You can keep editing freely.	正在后台分析整片剪辑推荐片单… 可继续剪辑或切换其他操作
+	No recommendations in this category yet. Click Append Analysis to discover more.	该分类暂无推荐项，可点击上方「追加分析」补充挖掘。
+	Core Pick	核心推荐
+	New	新追加
+	In Library ✓	已在镜头库 ✓
+	Suggested Shots	建议剪取画面
+	Click Analyze to generate categorized editing reference sources (YouTube Videos, Documentaries, Movies, Public Materials, and B-Roll Videos) for the entire project. Results are cached with this project.	点击「分析」对整部片子生成分类推荐片单（YouTube 视频、纪录片、电影、公开资料、B-Roll 空镜）。分析在后台运行不阻塞剪辑，结果自动随项目持久化保存。
+	No captions or server media found in this sequence.	当前序列没有可分析的字幕或服务端音视频素材。
+	Appended recommended film list: {total} items total (round {rounds}).	追加分析完成：当前共 {total} 项推荐（第 {rounds} 轮）。
+	Recommended film list ready: {total} items.	剪辑推荐片单已就绪：共推荐 {total} 项。

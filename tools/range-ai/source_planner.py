@@ -30,13 +30,15 @@ MAX_CACHED_PLANS = 32
 _PLAN_LOCK = threading.Lock()
 _CACHED_PLANS: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
-CATEGORY_KEYS = ("movies", "documentaries", "youtube_videos", "interviews_talks")
+CATEGORY_KEYS = ("youtube_videos", "documentaries", "movies", "public_materials", "broll_videos")
 CATEGORY_LABELS = {
-    "movies": "电影 / 剧集",
-    "documentaries": "纪录片 / 科普片",
-    "youtube_videos": "YouTube / 公开视频",
-    "interviews_talks": "公开采访 / 演讲 / 新闻",
+    "youtube_videos": "YouTube 视频",
+    "documentaries": "纪录片",
+    "movies": "电影",
+    "public_materials": "公开资料",
+    "broll_videos": "B-Roll 空镜",
 }
+PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,80}$")
 
 
 def _film_library_url() -> str:
@@ -153,21 +155,29 @@ def condense_script_for_prompt(text: str, max_chars: int = MAX_SCRIPT_CHARS) -> 
     return "\n...\n".join(selected)
 
 
-def _build_prompt(title: str, script_text: str, local_films: list[str]) -> tuple[str, str]:
+def _build_prompt(
+    title: str,
+    script_text: str,
+    local_films: list[str],
+    *,
+    exclude_titles: list[str] | None = None,
+    append_mode: bool = False,
+) -> tuple[str, str]:
+    per_cat_target = "2~4" if append_mode else "3~5"
     system_prompt = (
         "你是顶级中文深度科普/商业/人物解读频道（如小Lin说、影视飓风、何同学、食贫道）的资深素材统筹与前期资料导演。"
-        "剪辑师在逐句搜素材之前，需要一份针对【整部影片】的「建议下载片单」，把整期视频最值得下载存进本地「电影镜头库」"
-        "的真实片源一次性列出来（包含：电影/剧集、纪录片/科普片、YouTube/公开演示视频、真实人物采访/演讲/新闻发布会）。\n"
+        "剪辑师需要一份针对【整部影片】的「剪辑推荐片单」，按五大类精准列出最值得下载和取景的真实素材来源：\n"
+        "1) youtube_videos（YouTube 科普/深度解析/实验/官方演示视频）\n"
+        "2) documentaries（BBC / Netflix / NHK / PBS NOVA / 央视等真实纪录片与科普片）\n"
+        "3) movies（真实院线电影或知名剧集，绝不能把纪录片放进 movies）\n"
+        "4) public_materials（真实人物公开采访、TED/大学演讲、新闻发布会、播客对谈、公开文献与官方影像资料）\n"
+        "5) broll_videos（高复用商业/免版权 B-Roll 空镜素材包或具体实拍场景，如航拍、显微延时、实验室操作、城市夜景、情绪氛围镜头）\n\n"
         "严格铁律：\n"
-        "1. 100% 真实可查：必须是 IMDb / 豆瓣 / Netflix / BBC / NHK / PBS / YouTube / TED / 播客中真实存在的具体作品！\n"
-        "   - 严禁编造《AI与生命科学》《基因编辑的未来》《永生的科学》《未来医学的展望》这类听起来像概括句的假片名！\n"
-        "   - movies 必须是真实故事电影或剧集（例如《超体》(Lucy, 2014)、《千钧一发》(Gattaca, 1997)、《返老还童》(2008)、《银翼杀手2049》(2017)等），绝不能把纪录片放进 movies！\n"
-        "   - documentaries 必须写明真实出品方（如 BBC / Netflix / PBS NOVA / NHK / 央视）与真实片名和年份（例如 BBC《细胞》(The Cell, 2009)、Netflix《非自然选择》(Unnatural Selection, 2019)、《阿尔法狗》(AlphaGo, 2017)）。\n"
-        "   - youtube_videos 必须写明真实频道名或官方机构（如 Kurzgesagt、Veritasium、Google DeepMind、Bryan Johnson、TED-Ed、OpenAI 等）与具体视频主题/标题。\n"
-        "   - interviews_talks 必须写明具体真实人物 + 具体节目/平台（如 Huberman Lab 访谈 David Sinclair、Lex Fridman 访谈 Demis Hassabis / Sam Altman、TED 演讲等）。\n"
-        "2. 精准贴合口播文稿中的具体人物、公司、实验、历史典故、比喻和情绪节点；每部片源必须写清楚【具体要从里面剪什么镜头】以及覆盖文稿的【时间码】（若输入含时间码，请直接引用如 00:00:10 或 00:05:20；若为纯文本则留空数组）。\n"
-        "3. 每类精选 3~6 部最值得下载的高复用片源（宁缺毋滥）；覆盖多个核心段落的标 priority='must'，其余标 'recommended'。\n"
-        "4. 必须严格输出合法 JSON 对象，不要包含 Markdown 代码块或任何额外解释文字。"
+        "1. 前四类 100% 真实可查：必须是 IMDb / 豆瓣 / Netflix / BBC / NHK / PBS / YouTube / TED / 播客中真实存在的具体作品或真实采访！严禁编造像概括句一样的假片名！\n"
+        "2. broll_videos 必须给出具体的可检索空镜主题名称（如「实验室显微镜细胞分裂延时 4K」「霓虹都市深夜车流延时」「数据中心服务器机房推镜」），subtitle 写明建议景别/光线/素材站（如 Pexels / Artgrid / 4K 航拍），search_query 写精准英文或双语素材检索词。\n"
+        "3. 每条必须写清楚【具体要剪什么画面】（scenes_to_clip）以及对应文稿的【时间码】（covered_timecodes，若输入含时间码请直接引用如 00:00:10）。\n"
+        f"4. 每类精选 {per_cat_target} 条高复用优质推荐（宁缺毋滥）；覆盖核心段落的标 priority='must'，其余标 'recommended'。\n"
+        "5. 必须严格输出合法 JSON 对象，不要包含 Markdown 代码块或任何额外解释文字。"
     )
     existing_note = (
         "用户本地电影镜头库中已入库的影片（若恰好高度匹配，可优先推荐并提醒可直接搜索）：\n"
@@ -175,29 +185,38 @@ def _build_prompt(title: str, script_text: str, local_films: list[str]) -> tuple
         if local_films
         else "用户本地电影镜头库目前暂无相关成片。"
     )
+    exclude_note = ""
+    if exclude_titles:
+        listed = "\n".join(f"- {t}" for t in exclude_titles[:80])
+        exclude_note = (
+            "\n\n【重要：本次为追加分析模式】\n"
+            "以下片源/素材此前已经推荐过，【严禁重复或换个翻译重复出现】，必须挖掘全新的、不同角度、更丰富的补充片源：\n"
+            f"{listed}\n"
+        )
     condensed = condense_script_for_prompt(script_text)
     user_prompt = (
         f"工程标题：{title}\n\n"
-        f"{existing_note}\n\n"
+        f"{existing_note}{exclude_note}\n\n"
         f"整片口播稿 / SRT 字幕如下：\n{condensed}\n\n"
-        "请严格按以下 JSON 结构返回：\n"
+        "请严格按以下 JSON 结构返回（5 个分类数组均需填写）：\n"
         "{\n"
         '  "core_themes": ["核心视觉主题1", "核心视觉主题2", "核心视觉主题3"],\n'
-        '  "editor_note": "一句话总结整片素材采购策略（例如先下哪2-3部高复用纪录片/采访就能覆盖全片70%空镜）",\n'
-        '  "movies": [\n'
+        '  "editor_note": "一句话总结整片素材采购与搭配策略",\n'
+        '  "youtube_videos": [\n'
         "    {\n"
-        '      "title": "《中文片名》(English Title)",\n'
-        '      "subtitle": "年份 · 导演/类型（如 2014 · 科幻）",\n'
+        '      "title": "具体视频标题或主题（含频道名）",\n'
+        '      "subtitle": "频道名 · 内容类型（如 Kurzgesagt · 科普动画）",\n'
         '      "priority": "must",\n'
-        '      "covered_timecodes": ["00:00:00", "00:03:20"],\n'
-        '      "scenes_to_clip": "具体建议剪取的经典镜头描述",\n'
+        '      "covered_timecodes": ["00:00:10", "00:03:20"],\n'
+        '      "scenes_to_clip": "具体建议剪取的画面描述",\n'
         '      "why": "一句话说明为什么高度贴合本片段落",\n'
-        '      "search_query": "精准检索/下载关键词"\n'
+        '      "search_query": "精准检索关键词"\n'
         "    }\n"
         "  ],\n"
-        '  "documentaries": [ ...同上结构... ],\n'
-        '  "youtube_videos": [ ...同上结构，subtitle 写频道名与内容类型，search_query 写精准 YouTube/B站 搜索词... ],\n'
-        '  "interviews_talks": [ ...同上结构，subtitle 写受访人物/平台/年份，search_query 写精准访谈/演讲搜索词... ]\n'
+        '  "documentaries": [ ...同上结构，subtitle 写出品方·年份... ],\n'
+        '  "movies": [ ...同上结构，subtitle 写年份·类型·导演... ],\n'
+        '  "public_materials": [ ...同上结构，写真实访谈/演讲/新闻发布会/官方公开资料，subtitle 写人物·平台·年份... ],\n'
+        '  "broll_videos": [ ...同上结构，写可直接搜索下载的高清 B-Roll 空镜主题，subtitle 写景别/风格/素材库建议... ]\n'
         "}"
     )
     return system_prompt, user_prompt
@@ -306,12 +325,12 @@ def _call_llm_for_plan(system_prompt: str, user_prompt: str) -> tuple[dict[str, 
     )
 
 
-def _normalize_items(raw_items: Any, category: str, local_films: list[str]) -> list[dict[str, Any]]:
+def _normalize_items(raw_items: Any, category: str, local_films: list[str], *, round_num: int = 1) -> list[dict[str, Any]]:
     if not isinstance(raw_items, list):
         return []
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for item in raw_items[:10]:
+    for item in raw_items[:16]:
         if not isinstance(item, dict):
             continue
         title = str(item.get("title") or "").strip()
@@ -328,6 +347,7 @@ def _normalize_items(raw_items: Any, category: str, local_films: list[str]) -> l
         tcs = [str(x).strip() for x in tcs_raw if str(x).strip()][:8] if isinstance(tcs_raw, list) else []
         search_query = str(item.get("search_query") or title).strip()
         matched = match_local_film(title, search_query, local_films)
+        item_round = int(item.get("round") or round_num)
         out.append({
             "category": category,
             "title": title,
@@ -339,61 +359,195 @@ def _normalize_items(raw_items: Any, category: str, local_films: list[str]) -> l
             "search_query": search_query,
             "in_local_library": matched is not None,
             "matched_local_film": matched or "",
+            "round": item_round,
         })
     return out
 
 
-def generate_source_plan(title: str, script_text: str, *, transcribed_srt: str = "") -> dict[str, Any]:
-    """Generate a structured whole-project download source list and cache it for Markdown export."""
+def _project_cache_file(projects_dir: Path | None, project_id: str) -> Path | None:
+    pid = (project_id or "").strip()
+    if projects_dir is None or not pid or not PROJECT_ID_RE.fullmatch(pid):
+        return None
+    root = projects_dir.resolve()
+    proj_dir = (root / pid).resolve()
+    try:
+        proj_dir.relative_to(root)
+    except ValueError:
+        return None
+    if not proj_dir.is_dir():
+        return None
+    return proj_dir / "source_plan.json"
+
+
+def _refresh_plan_library_matches(doc: dict[str, Any], lib: dict[str, Any]) -> dict[str, Any]:
+    local_films: list[str] = lib["films"]
+    total = 0
+    in_lib = 0
+    # Upgrade legacy `interviews_talks` into `public_materials` seamlessly.
+    if not doc.get("public_materials") and doc.get("interviews_talks"):
+        doc["public_materials"] = doc["interviews_talks"]
+    for cat in CATEGORY_KEYS:
+        items = doc.get(cat) or []
+        if not isinstance(items, list):
+            items = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            matched = match_local_film(str(it.get("title") or ""), str(it.get("search_query") or ""), local_films)
+            it["in_local_library"] = matched is not None
+            it["matched_local_film"] = matched or ""
+            it.setdefault("round", 1)
+        doc[cat] = items
+        total += len(items)
+        in_lib += sum(1 for it in items if isinstance(it, dict) and it.get("in_local_library"))
+    doc["interviews_talks"] = doc.get("public_materials") or []
+    doc["film_library_online"] = bool(lib["online"])
+    doc["film_library_url"] = lib["url"]
+    doc["film_library_dir"] = lib["films_dir"]
+    doc["film_library_count"] = int(lib["film_count"])
+    doc["summary"] = {
+        "total_recommended": total,
+        "in_library_count": in_lib,
+        "to_download_count": max(0, total - in_lib),
+    }
+    doc.setdefault("analysis_rounds", 1)
+    return doc
+
+
+def load_project_source_plan(projects_dir: Path | None, project_id: str) -> dict[str, Any] | None:
+    """Load persisted project source plan JSON if it exists and refresh local library match flags."""
+    cache_path = _project_cache_file(projects_dir, project_id)
+    if cache_path is None or not cache_path.is_file():
+        return None
+    try:
+        doc = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    lib = fetch_local_film_library()
+    doc = _refresh_plan_library_matches(doc, lib)
+    doc["project_id"] = project_id
+    pid = str(doc.get("plan_id") or "").strip()
+    if pid:
+        with _PLAN_LOCK:
+            _CACHED_PLANS[pid] = doc
+    return doc
+
+
+def save_project_source_plan(projects_dir: Path | None, project_id: str, doc: dict[str, Any]) -> None:
+    cache_path = _project_cache_file(projects_dir, project_id)
+    if cache_path is None:
+        return
+    tmp = cache_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, cache_path)
+
+
+def _extract_category_raw(raw_plan: dict[str, Any], cat: str) -> Any:
+    if cat == "public_materials":
+        return raw_plan.get("public_materials") or raw_plan.get("interviews_talks")
+    if cat == "broll_videos":
+        return raw_plan.get("broll_videos") or raw_plan.get("stock_videos") or raw_plan.get("block_videos")
+    return raw_plan.get(cat)
+
+
+def generate_source_plan(
+    title: str,
+    script_text: str,
+    *,
+    transcribed_srt: str = "",
+    project_id: str = "",
+    projects_dir: Path | None = None,
+    mode: str = "fresh",
+) -> dict[str, Any]:
+    """Generate (or append to) a structured whole-project recommendation list and persist per project."""
     cleaned_script = (script_text or "").strip()
     if not cleaned_script:
         raise gateway.Failure("缺少可分析的整片口播或字幕内容。", 400)
 
+    append_mode = (mode or "fresh").strip().lower() == "append"
+    existing_doc = load_project_source_plan(projects_dir, project_id) if (append_mode and project_id) else None
+    if not existing_doc:
+        append_mode = False
+
+    exclude_titles: list[str] = []
+    if existing_doc:
+        for cat in CATEGORY_KEYS:
+            for item in existing_doc.get(cat) or []:
+                if isinstance(item, dict) and item.get("title"):
+                    exclude_titles.append(str(item["title"]))
+
     lib = fetch_local_film_library()
     local_films: list[str] = lib["films"]
-    system_prompt, user_prompt = _build_prompt(title or "FilmCraft 工程", cleaned_script, local_films)
+    system_prompt, user_prompt = _build_prompt(
+        title or "FilmCraft 工程",
+        cleaned_script,
+        local_films,
+        exclude_titles=exclude_titles,
+        append_mode=append_mode,
+    )
     raw_plan, provider = _call_llm_for_plan(system_prompt, user_prompt)
 
+    next_round = int(existing_doc.get("analysis_rounds") or 1) + 1 if existing_doc else 1
     normalized: dict[str, list[dict[str, Any]]] = {}
-    total = 0
-    in_lib = 0
     for cat in CATEGORY_KEYS:
-        items = _normalize_items(raw_plan.get(cat), cat, local_films)
-        normalized[cat] = items
-        total += len(items)
-        in_lib += sum(1 for it in items if it["in_local_library"])
+        new_items = _normalize_items(_extract_category_raw(raw_plan, cat), cat, local_films, round_num=next_round)
+        if existing_doc:
+            base_items = list(existing_doc.get(cat) or [])
+            seen_keys = {_normalize_match_text(str(it.get("title") or "")) for it in base_items if isinstance(it, dict)}
+            for it in new_items:
+                key = _normalize_match_text(it["title"])
+                if key and key not in seen_keys:
+                    seen_keys.add(key)
+                    base_items.append(it)
+            normalized[cat] = base_items
+        else:
+            normalized[cat] = new_items
 
     themes_raw = raw_plan.get("core_themes")
-    core_themes = [str(t).strip() for t in themes_raw if str(t).strip()][:8] if isinstance(themes_raw, list) else []
+    new_themes = [str(t).strip() for t in themes_raw if str(t).strip()][:8] if isinstance(themes_raw, list) else []
+    if existing_doc:
+        merged_themes = list(existing_doc.get("core_themes") or [])
+        for theme in new_themes:
+            if theme not in merged_themes and len(merged_themes) < 10:
+                merged_themes.append(theme)
+        core_themes = merged_themes
+    else:
+        core_themes = new_themes
+
     plan_id = f"{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+    kept_srt = transcribed_srt or (str(existing_doc.get("transcribed_srt") or "") if existing_doc else "")
+    editor_note = str(raw_plan.get("editor_note") or "").strip()
+    if not editor_note and existing_doc:
+        editor_note = str(existing_doc.get("editor_note") or "").strip()
 
     doc: dict[str, Any] = {
         "plan_id": plan_id,
+        "project_id": project_id,
+        "analysis_rounds": next_round,
         "title": (title or "FilmCraft 工程").strip(),
         "provider": provider,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-        "film_library_online": bool(lib["online"]),
-        "film_library_url": lib["url"],
-        "film_library_dir": lib["films_dir"],
-        "film_library_count": int(lib["film_count"]),
         "core_themes": core_themes,
-        "editor_note": str(raw_plan.get("editor_note") or "").strip(),
-        "summary": {
-            "total_recommended": total,
-            "in_library_count": in_lib,
-            "to_download_count": max(0, total - in_lib),
-        },
-        "movies": normalized["movies"],
-        "documentaries": normalized["documentaries"],
+        "editor_note": editor_note,
         "youtube_videos": normalized["youtube_videos"],
-        "interviews_talks": normalized["interviews_talks"],
-        "transcribed_srt": transcribed_srt,
+        "documentaries": normalized["documentaries"],
+        "movies": normalized["movies"],
+        "public_materials": normalized["public_materials"],
+        "broll_videos": normalized["broll_videos"],
+        "interviews_talks": normalized["public_materials"],
+        "transcribed_srt": kept_srt,
     }
+    doc = _refresh_plan_library_matches(doc, lib)
 
     with _PLAN_LOCK:
         _CACHED_PLANS[plan_id] = doc
         while len(_CACHED_PLANS) > MAX_CACHED_PLANS:
             _CACHED_PLANS.popitem(last=False)
+
+    if project_id:
+        save_project_source_plan(projects_dir, project_id, doc)
 
     return doc
 

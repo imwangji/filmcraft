@@ -42,12 +42,78 @@ const TECHNIQUES: [(&str, &str, &str); 8] = [
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TopTab {
+    #[default]
+    IoAnalysis,
+    RecommendedSources,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tab {
     #[default]
     Sentences,
     Checklists,
     Assets,
-    Sources,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SourceCategoryTab {
+    #[default]
+    Youtube,
+    Documentaries,
+    Movies,
+    PublicMaterials,
+    BrollVideos,
+}
+
+impl SourceCategoryTab {
+    const ALL: [Self; 5] = [Self::Youtube, Self::Documentaries, Self::Movies, Self::PublicMaterials, Self::BrollVideos];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Youtube => "youtube",
+            Self::Documentaries => "documentaries",
+            Self::Movies => "movies",
+            Self::PublicMaterials => "public_materials",
+            Self::BrollVideos => "broll_videos",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Youtube => "YouTube Videos",
+            Self::Documentaries => "Documentaries",
+            Self::Movies => "Movies",
+            Self::PublicMaterials => "Public Materials",
+            Self::BrollVideos => "B-Roll Videos",
+        }
+    }
+
+    fn color_hex(self) -> &'static str {
+        match self {
+            Self::Youtube => "#ef4444",
+            Self::Documentaries => "#38bdf8",
+            Self::Movies => "#a855f7",
+            Self::PublicMaterials => "#10b981",
+            Self::BrollVideos => "#f59e0b",
+        }
+    }
+
+    fn items(self, plan: &SourcePlanDoc) -> &[SourceRecommendation] {
+        match self {
+            Self::Youtube => &plan.youtube_videos,
+            Self::Documentaries => &plan.documentaries,
+            Self::Movies => &plan.movies,
+            Self::PublicMaterials => {
+                if !plan.public_materials.is_empty() {
+                    &plan.public_materials
+                } else {
+                    &plan.interviews_talks
+                }
+            }
+            Self::BrollVideos => &plan.broll_videos,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -87,33 +153,20 @@ pub struct State {
     input_is_srt: bool,
     show_input: bool,
     analyzing_audio: bool,
+    top_tab: TopTab,
     tab: Tab,
+    source_cat_tab: SourceCategoryTab,
     filter: TechniqueFilter,
     doc: Option<AnalysisDoc>,
     pending: Option<Receiver<Result<AnalysisDoc, String>>>,
     error: Option<String>,
     source_plan: Option<SourcePlanDoc>,
     source_pending: Option<Receiver<Result<SourcePlanDoc, String>>>,
+    source_load_pending: Option<Receiver<Result<Option<SourcePlanDoc>, String>>>,
+    loaded_project_key: Option<String>,
     source_error: Option<String>,
     source_transcribing: bool,
-    downloaded_sources: HashSet<String>,
-    quick_media_input: String,
-    media_search_pending: Option<(String, Receiver<Result<MediaSearchResponse, String>>)>,
-    media_search_results: BTreeMap<String, Vec<MediaCandidate>>,
-    media_search_error: Option<(String, String)>,
-    download_jobs: Vec<DownloadJob>,
-    downloads_has_active: bool,
-    downloads_pending: Option<Receiver<Result<DownloadListResponse, String>>>,
-    download_submit_pending: Option<Receiver<Result<DownloadJob, String>>>,
-    download_error: Option<String>,
-    last_downloads_poll_sec: f64,
-    downloads_initialized: bool,
-    show_cookie_drawer: bool,
-    cookie_input: String,
-    cookies_configured: bool,
-    cookies_count: usize,
-    cookie_pending: Option<Receiver<Result<CookieStatusResponse, String>>>,
-    cookie_error: Option<String>,
+    source_appending: bool,
     assets_doc: Option<ClipAssetSearchDoc>,
     assets_pending: Option<Receiver<Result<ClipAssetSearchDoc, String>>>,
     assets_error: Option<String>,
@@ -129,6 +182,8 @@ pub struct State {
 #[serde(default)]
 pub struct SourcePlanDoc {
     pub plan_id: String,
+    pub project_id: String,
+    pub analysis_rounds: usize,
     pub title: String,
     pub provider: String,
     pub film_library_online: bool,
@@ -138,9 +193,11 @@ pub struct SourcePlanDoc {
     pub core_themes: Vec<String>,
     pub editor_note: String,
     pub summary: SourcePlanSummary,
-    pub movies: Vec<SourceRecommendation>,
-    pub documentaries: Vec<SourceRecommendation>,
     pub youtube_videos: Vec<SourceRecommendation>,
+    pub documentaries: Vec<SourceRecommendation>,
+    pub movies: Vec<SourceRecommendation>,
+    pub public_materials: Vec<SourceRecommendation>,
+    pub broll_videos: Vec<SourceRecommendation>,
     pub interviews_talks: Vec<SourceRecommendation>,
     pub transcribed_srt: String,
 }
@@ -166,64 +223,7 @@ pub struct SourceRecommendation {
     pub search_query: String,
     pub in_local_library: bool,
     pub matched_local_film: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct MediaCandidate {
-    pub id: String,
-    pub title: String,
-    pub channel: String,
-    pub duration_sec: u64,
-    pub duration_tc: String,
-    pub view_count: u64,
-    pub url: String,
-    pub source: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct MediaSearchResponse {
-    pub query: String,
-    pub count: usize,
-    pub results: Vec<MediaCandidate>,
-    pub cookies_configured: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct DownloadJob {
-    pub job_id: String,
-    pub url: String,
-    pub title: String,
-    pub category: String,
-    pub folder: String,
-    pub status: String,
-    pub percent: f32,
-    pub speed: String,
-    pub eta: String,
-    pub saved_path: String,
-    pub error: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct DownloadListResponse {
-    pub jobs: Vec<DownloadJob>,
-    pub has_active: bool,
-    pub films_dir: String,
-    pub cookies_configured: bool,
-    pub cookies_count: usize,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct CookieStatusResponse {
-    pub configured: bool,
-    pub entry_count: usize,
-    pub source: String,
-    pub format: String,
-    pub updated_at: u64,
+    pub round: usize,
 }
 
 /// One distinct logical clip fragment selected on the timeline (linked V+A pairs merged).
@@ -622,6 +622,7 @@ pub fn search_assets_for_selected_clips(app: &mut FilmcraftApp, ctx: &egui::Cont
     }
 
     app.show_panel(PanelKind::AiAdvice);
+    app.ai_advice.top_tab = TopTab::IoAnalysis;
     app.ai_advice.tab = Tab::Assets;
     app.ai_advice.assets_error = None;
     app.ai_advice.assets_searching_count = units.len();
@@ -669,6 +670,7 @@ pub fn open_for_current_range(app: &mut FilmcraftApp, ctx: &egui::Context) -> Re
     app.ai_advice.range = Some(range);
     app.ai_advice.target_label = None;
     app.ai_advice.last_was_clip = false;
+    app.ai_advice.top_tab = TopTab::IoAnalysis;
     app.ai_advice.tab = Tab::Sentences;
     app.ai_advice.error = None;
     if let Some((srt, is_srt)) = extract_range_srt(&app.session, range.start, range.end) {
@@ -710,6 +712,7 @@ pub fn open_for_selected_clips(app: &mut FilmcraftApp, ctx: &egui::Context) -> R
     app.ai_advice.range = Some(range);
     app.ai_advice.target_label = Some(label);
     app.ai_advice.last_was_clip = true;
+    app.ai_advice.top_tab = TopTab::IoAnalysis;
     app.ai_advice.tab = Tab::Sentences;
     app.ai_advice.error = None;
     if let Some((srt, is_srt)) = extract_range_srt(&app.session, range.start, range.end) {
@@ -735,9 +738,11 @@ pub fn open_for_selected_clips(app: &mut FilmcraftApp, ctx: &egui::Context) -> R
     Ok(())
 }
 
-/// Poll any in-flight packaging analysis or source-plan request; called once per frame so
-/// responses arrive even if the panel tab is currently backgrounded.
+/// Poll any in-flight packaging analysis, cached project source-plan load, or background
+/// source-plan generation; called once per frame so background jobs never block editing.
 pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    sync_project_source_plan_cache(app, ctx);
+
     if let Some(rx) = &app.ai_advice.pending {
         match rx.try_recv() {
             Ok(Ok(doc)) => {
@@ -780,27 +785,54 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
         }
     }
 
+    if let Some(rx) = &app.ai_advice.source_load_pending {
+        match rx.try_recv() {
+            Ok(Ok(Some(plan))) => {
+                app.ai_advice.source_load_pending = None;
+                if app.ai_advice.source_plan.is_none() {
+                    if !plan.transcribed_srt.trim().is_empty() && app.ai_advice.input_text.trim().is_empty() {
+                        app.ai_advice.input_text = plan.transcribed_srt.clone();
+                        app.ai_advice.input_is_srt = true;
+                    }
+                    app.ai_advice.source_plan = Some(plan);
+                }
+                ctx.request_repaint();
+            }
+            Ok(Ok(None)) | Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                app.ai_advice.source_load_pending = None;
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            }
+        }
+    }
+
     if let Some(rx) = &app.ai_advice.source_pending {
         match rx.try_recv() {
             Ok(Ok(plan)) => {
+                let was_append = app.ai_advice.source_appending;
                 app.ai_advice.source_pending = None;
                 app.ai_advice.source_transcribing = false;
+                app.ai_advice.source_appending = false;
                 app.ai_advice.source_error = None;
-                app.ai_advice.downloaded_sources.clear();
                 if !plan.transcribed_srt.trim().is_empty() && app.ai_advice.input_text.trim().is_empty() {
                     app.ai_advice.input_text = plan.transcribed_srt.clone();
                     app.ai_advice.input_is_srt = true;
                 }
                 let total = plan.summary.total_recommended;
-                let to_dl = plan.summary.to_download_count;
+                let rounds = plan.analysis_rounds.max(1);
                 app.ai_advice.source_plan = Some(plan);
-                app.ai_advice.tab = Tab::Sources;
-                app.ui.status = tlf!("Recommended download list ready: {total} titles ({to_dl} to download).", total = total, to_dl = to_dl);
+                app.ui.status = if was_append {
+                    tlf!("Appended recommended film list: {total} items total (round {rounds}).", total = total, rounds = rounds)
+                } else {
+                    tlf!("Recommended film list ready: {total} items.", total = total)
+                };
                 ctx.request_repaint();
             }
             Ok(Err(error)) => {
                 app.ai_advice.source_pending = None;
                 app.ai_advice.source_transcribing = false;
+                app.ai_advice.source_appending = false;
                 app.ai_advice.source_error = Some(error.clone());
                 app.ui.status = error;
                 ctx.request_repaint();
@@ -808,127 +840,9 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
             Err(TryRecvError::Disconnected) => {
                 app.ai_advice.source_pending = None;
                 app.ai_advice.source_transcribing = false;
+                app.ai_advice.source_appending = false;
                 let error = tl!("Source list request stopped unexpectedly.").to_owned();
                 app.ai_advice.source_error = Some(error.clone());
-                app.ui.status = error;
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(120));
-            }
-        }
-    }
-
-    if let Some((key, rx)) = &app.ai_advice.media_search_pending {
-        let key = key.clone();
-        match rx.try_recv() {
-            Ok(Ok(resp)) => {
-                app.ai_advice.media_search_pending = None;
-                app.ai_advice.media_search_error = None;
-                let count = resp.results.len();
-                app.ai_advice.media_search_results.insert(key, resp.results);
-                app.ui.status = tlf!("Found {count} downloadable public videos.", count = count);
-                ctx.request_repaint();
-            }
-            Ok(Err(error)) => {
-                app.ai_advice.media_search_pending = None;
-                app.ai_advice.media_search_error = Some((key, error.clone()));
-                app.ui.status = error;
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Disconnected) => {
-                app.ai_advice.media_search_pending = None;
-                let error = tl!("Video search request stopped unexpectedly.").to_owned();
-                app.ai_advice.media_search_error = Some((key, error.clone()));
-                app.ui.status = error;
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(120));
-            }
-        }
-    }
-
-    if let Some(rx) = &app.ai_advice.download_submit_pending {
-        match rx.try_recv() {
-            Ok(Ok(job)) => {
-                app.ai_advice.download_submit_pending = None;
-                app.ai_advice.download_error = None;
-                let title = job.title.clone();
-                if let Some(existing) = app.ai_advice.download_jobs.iter_mut().find(|j| j.job_id == job.job_id) {
-                    *existing = job;
-                } else {
-                    app.ai_advice.download_jobs.insert(0, job);
-                }
-                app.ai_advice.downloads_has_active = true;
-                app.ui.status = tlf!("Queued download into FilmLibrary: {title}", title = title);
-                request_downloads_refresh(app, ctx);
-                ctx.request_repaint();
-            }
-            Ok(Err(error)) => {
-                app.ai_advice.download_submit_pending = None;
-                app.ai_advice.download_error = Some(error.clone());
-                app.ui.status = error;
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Disconnected) => {
-                app.ai_advice.download_submit_pending = None;
-                let error = tl!("Download request stopped unexpectedly.").to_owned();
-                app.ai_advice.download_error = Some(error.clone());
-                app.ui.status = error;
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(120));
-            }
-        }
-    }
-
-    if let Some(rx) = &app.ai_advice.downloads_pending {
-        match rx.try_recv() {
-            Ok(Ok(resp)) => {
-                app.ai_advice.downloads_pending = None;
-                app.ai_advice.download_jobs = resp.jobs;
-                app.ai_advice.downloads_has_active = resp.has_active;
-                app.ai_advice.cookies_configured = resp.cookies_configured;
-                app.ai_advice.cookies_count = resp.cookies_count;
-                ctx.request_repaint();
-            }
-            Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
-                app.ai_advice.downloads_pending = None;
-            }
-            Err(TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(200));
-            }
-        }
-    }
-
-    if let Some(rx) = &app.ai_advice.cookie_pending {
-        match rx.try_recv() {
-            Ok(Ok(resp)) => {
-                app.ai_advice.cookie_pending = None;
-                app.ai_advice.cookie_error = None;
-                app.ai_advice.cookies_configured = resp.configured;
-                app.ai_advice.cookies_count = resp.entry_count;
-                app.ai_advice.cookie_input.clear();
-                if resp.configured {
-                    app.ai_advice.show_cookie_drawer = false;
-                    app.ui.status = tlf!("Saved YouTube Cookie ({count} entries).", count = resp.entry_count);
-                } else {
-                    app.ui.status = tl!("Cleared saved YouTube Cookie.").to_owned();
-                }
-                ctx.request_repaint();
-            }
-            Ok(Err(error)) => {
-                app.ai_advice.cookie_pending = None;
-                app.ai_advice.cookie_error = Some(error.clone());
-                app.ui.status = error;
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Disconnected) => {
-                app.ai_advice.cookie_pending = None;
-                let error = tl!("Cookie configuration request stopped unexpectedly.").to_owned();
-                app.ai_advice.cookie_error = Some(error.clone());
                 app.ui.status = error;
                 ctx.request_repaint();
             }
@@ -946,7 +860,6 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 let clips = doc.total_clips;
                 let shots = doc.total_shots;
                 app.ai_advice.assets_doc = Some(doc);
-                app.ai_advice.tab = Tab::Assets;
                 app.ui.status = tlf!("Editing assets ready: {clips} clip(s), {shots} matched shots.", clips = clips, shots = shots);
                 ctx.request_repaint();
             }
@@ -968,15 +881,6 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
             }
         }
     }
-
-    if app.ai_advice.downloads_has_active && app.ai_advice.downloads_pending.is_none() {
-        let now_sec = ctx.input(|i| i.time);
-        if now_sec - app.ai_advice.last_downloads_poll_sec >= 1.2 {
-            request_downloads_refresh(app, ctx);
-        } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(400));
-        }
-    }
 }
 
 /// Draw the AI Editing Advice panel body.
@@ -992,6 +896,13 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).id_salt("ai-advice-panel"));
     child.spacing_mut().item_spacing = egui::vec2(6.0, 8.0);
+
+    draw_top_tabs_bar(app, &mut child, &t);
+
+    if app.ai_advice.top_tab == TopTab::RecommendedSources {
+        draw_recommended_sources_view(app, &ctx, &mut child, &t);
+        return;
+    }
 
     draw_toolbar(app, &ctx, &mut child, &t);
     draw_input_drawer(app, &ctx, &mut child, &t);
@@ -1012,32 +923,6 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         egui::ScrollArea::vertical().id_salt("ai-advice-assets-scroll").auto_shrink([false, false]).show(&mut child, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
             draw_assets_tab(app, &ctx, ui, &t, &assets_doc);
-        });
-        return;
-    }
-
-    if app.ai_advice.tab == Tab::Sources {
-        if !app.ai_advice.downloads_initialized && app.hooks.packaging_analyze.is_some() {
-            app.ai_advice.downloads_initialized = true;
-            request_downloads_refresh(app, &ctx);
-        }
-        if let Some(error) = app.ai_advice.source_error.clone() {
-            draw_source_error_banner(app, &ctx, &mut child, &t, &error);
-        }
-        if app.ai_advice.source_pending.is_some() {
-            draw_source_loading_state(&mut child, &t, app.ai_advice.source_transcribing);
-            return;
-        }
-        let plan = app.ai_advice.source_plan.clone();
-        egui::ScrollArea::vertical().id_salt("ai-advice-sources-scroll").auto_shrink([false, false]).show(&mut child, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            draw_quick_media_downloader(app, &ctx, ui, &t);
-            draw_download_queue_card(app, &ctx, ui, &t);
-            if let Some(plan) = &plan {
-                draw_sources_tab(app, &ctx, ui, &t, plan);
-            } else {
-                draw_sources_empty_state(app, &ctx, ui, &t);
-            }
         });
         return;
     }
@@ -1063,8 +948,48 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         match app.ai_advice.tab {
             Tab::Sentences => draw_sentences_tab(app, &ctx, ui, &t, &doc),
             Tab::Checklists => draw_checklists_tab(app, &ctx, ui, &t, &doc),
-            Tab::Assets | Tab::Sources => {}
+            Tab::Assets => {}
         }
+    });
+}
+
+fn draw_top_tabs_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    let source_total = app.ai_advice.source_plan.as_ref().map_or(0, |p| p.summary.total_recommended);
+    let source_busy = app.ai_advice.source_pending.is_some();
+
+    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(7.0).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
+        let avail_w = ui.available_width();
+        let seg_w = ((avail_w - 4.0) / 2.0).max(80.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let src_label = if source_busy {
+                tl!("Recommended Film List · …").to_owned()
+            } else if source_total > 0 {
+                tlf!("Recommended Film List ({count})", count = source_total)
+            } else {
+                tl!("Recommended Film List").to_owned()
+            };
+            let tabs =
+                [(TopTab::IoAnalysis, "aiAdvice.topTab.io", tl!("Analyze I/O").to_owned()), (TopTab::RecommendedSources, "aiAdvice.topTab.sources", src_label)];
+            for (kind, auto_id, label) in tabs {
+                let active = app.ai_advice.top_tab == kind;
+                let btn = ui.add_sized(
+                    egui::vec2(seg_w, 28.0),
+                    egui::Button::new(RichText::new(&label).font(if active { Tokens::semibold(12.0) } else { Tokens::ui(12.0) }).color(if active {
+                        t.text
+                    } else {
+                        t.text_dim
+                    }))
+                    .fill(if active { t.control_surface } else { Color32::TRANSPARENT })
+                    .stroke(if active { Stroke::new(1.0, t.field_border) } else { Stroke::NONE })
+                    .corner_radius(5.0),
+                );
+                app.auto.add_response(auto_id, &btn, &label);
+                if btn.clicked() {
+                    app.ai_advice.top_tab = kind;
+                }
+            }
+        });
     });
 }
 
@@ -1140,34 +1065,7 @@ fn draw_toolbar(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, 
             }
         }
 
-        let can_plan = app.session.active_sequence().is_some() && app.ai_advice.source_pending.is_none();
-        let plan_btn = ui
-            .add_enabled(
-                can_plan,
-                egui::Button::new(RichText::new(tl!("Whole-Film Sources")).font(Tokens::semibold(11.5)).color(if can_plan { t.text } else { t.text_dim }))
-                    .corner_radius(4.0),
-            )
-            .on_hover_text(tl!("Recommend movies, documentaries, YouTube videos & interviews to download for the entire sequence"));
-        app.auto.add_response("aiAdvice.generateSourcePlan", &plan_btn, tl!("Whole-Film Sources"));
-        if plan_btn.clicked() {
-            app.ai_advice.tab = Tab::Sources;
-            request_whole_project_source_plan(app, ctx);
-        }
-
-        if app.ai_advice.tab == Tab::Sources {
-            if let Some(plan) = app.ai_advice.source_plan.clone()
-                && !plan.plan_id.is_empty()
-            {
-                let export = ui
-                    .add(egui::Button::new(RichText::new(tl!("Export List .md")).size(11.5)).corner_radius(4.0))
-                    .on_hover_text(tl!("Export Source Download List (.md)"));
-                app.auto.add_response("aiAdvice.exportSourcePlan", &export, tl!("Export List .md"));
-                if export.clicked() {
-                    let url = source_plan_markdown_url(&plan.plan_id);
-                    crate::links::open(app, ctx, &url);
-                }
-            }
-        } else if let Some(doc) = app.ai_advice.doc.clone() {
+        if let Some(doc) = app.ai_advice.doc.clone() {
             let sync =
                 ui.add(egui::Button::new(RichText::new(tl!("Sync Markers")).size(11.5)).corner_radius(4.0)).on_hover_text(tl!("Sync Markers to Timeline"));
             app.auto.add_response("aiAdvice.syncMarkers", &sync, tl!("Sync Markers to Timeline"));
@@ -1188,13 +1086,6 @@ fn draw_toolbar(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, 
                     crate::links::open(app, ctx, &url);
                 }
             }
-        }
-
-        let toggle_label = if app.ai_advice.show_input { tl!("Hide Script") } else { tl!("Script") };
-        let toggle = ui.add(egui::Button::new(RichText::new(toggle_label).size(11.5)).corner_radius(4.0));
-        app.auto.add_response("aiAdvice.toggleScript", &toggle, toggle_label);
-        if toggle.clicked() {
-            app.ai_advice.show_input = !app.ai_advice.show_input;
         }
     });
 
@@ -1302,7 +1193,6 @@ fn draw_tabs_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let sent_count = app.ai_advice.doc.as_ref().map_or(0, |d| d.sentences.len());
     let task_count = app.ai_advice.doc.as_ref().map_or(0, |d| checklist_total(&d.editor_checklists));
     let assets_count = app.ai_advice.assets_doc.as_ref().map_or(0, |d| d.total_shots);
-    let source_count = app.ai_advice.source_plan.as_ref().map_or(0, |p| p.summary.total_recommended);
 
     egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1323,11 +1213,6 @@ fn draw_tabs_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                     Tab::Assets,
                     "aiAdvice.tab.assets",
                     if assets_count > 0 { tlf!("Recommended Assets ({count})", count = assets_count) } else { tl!("Recommended Assets").to_owned() },
-                ),
-                (
-                    Tab::Sources,
-                    "aiAdvice.tab.sources",
-                    if source_count > 0 { tlf!("Sources ({count})", count = source_count) } else { tl!("Sources").to_owned() },
                 ),
             ];
             for (kind, auto_id, label) in tabs {
@@ -2334,17 +2219,16 @@ fn draw_assets_tab(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::U
 
                 if let Some(ext_q) = clip.external_queries.first().filter(|s| !s.is_empty()) {
                     ui.horizontal_wrapped(|ui| {
-                        let dl_more = ui.add(
-                            egui::Button::new(RichText::new(tl!("Search Public Videos to Download")).size(10.5).color(t.hot_text))
+                        let copy_ext = ui.add(
+                            egui::Button::new(RichText::new(tl!("Copy Query")).size(10.5).color(t.hot_text))
                                 .fill(t.app_bg)
                                 .stroke(Stroke::new(1.0, t.separator))
                                 .corner_radius(4.0),
                         );
-                        app.auto.add_response(&format!("aiAdvice.assetClip.{ci}.extSearch"), &dl_more, tl!("Search Public Videos to Download"));
-                        if dl_more.on_hover_text(ext_q).clicked() {
-                            app.ai_advice.quick_media_input = ext_q.clone();
-                            app.ai_advice.tab = Tab::Sources;
-                            request_media_search(app, ctx, "__quick__", ext_q, 5);
+                        app.auto.add_response(&format!("aiAdvice.assetClip.{ci}.extSearch"), &copy_ext, tl!("Copy Query"));
+                        if copy_ext.on_hover_text(ext_q).clicked() {
+                            ctx.copy_text(ext_q.clone());
+                            app.ui.status = tlf!("Copied search term: {term}", term = ext_q);
                         }
                     });
                 }
@@ -2418,637 +2302,354 @@ fn draw_library_shot_card(
     });
 }
 
-fn draw_source_loading_state(ui: &mut egui::Ui, t: &Tokens, transcribing: bool) {
-    ui.add_space(12.0);
-    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.add_space(4.0);
-            let headline = if transcribing {
-                tl!("Transcribing full sequence and recommending sources to download…")
+fn draw_recommended_sources_view(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
+    let has_plan = app.ai_advice.source_plan.is_some();
+    let is_busy = app.ai_advice.source_pending.is_some();
+    let can_run = app.session.active_sequence().is_some() && !is_busy;
+
+    // Clean top action bar: Analyze (first time) OR Append Analysis + Re-analyze (when cached)
+    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(7.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            if let Some(plan) = &app.ai_advice.source_plan {
+                let total = plan.summary.total_recommended;
+                let rounds = plan.analysis_rounds.max(1);
+                ui.label(RichText::new(tlf!("{total} recommendations", total = total)).font(Tokens::semibold(12.5)).color(t.text));
+                paint_subtle_tag(ui, &tlf!("Round {rounds}", rounds = rounds), t.text_dim);
+                if plan.summary.in_library_count > 0 {
+                    paint_subtle_tag(ui, &tlf!("{count} in library", count = plan.summary.in_library_count), Color32::from_rgb(16, 185, 129));
+                }
             } else {
-                tl!("Generating whole-project download list (movies, documentaries, YouTube & interviews)…")
-            };
-            ui.label(RichText::new(headline).font(Tokens::semibold(12.5)).color(t.text));
+                ui.label(RichText::new(tl!("Whole-Film Recommendations")).font(Tokens::semibold(12.5)).color(t.text));
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if has_plan {
+                    let rerun = ui.add_enabled(
+                        can_run,
+                        egui::Button::new(RichText::new(tl!("Re-analyze")).size(11.5).color(if can_run { t.text } else { t.text_dim }))
+                            .min_size(egui::vec2(0.0, 26.0))
+                            .fill(t.control_surface)
+                            .stroke(Stroke::new(1.0, t.field_border))
+                            .corner_radius(5.0),
+                    );
+                    app.auto.add_response("aiAdvice.sources.reanalyze", &rerun, tl!("Re-analyze"));
+                    if rerun.clicked() {
+                        request_whole_project_source_plan(app, ctx, false);
+                    }
+
+                    let append = ui.add_enabled(
+                        can_run,
+                        egui::Button::new(RichText::new(tl!("Append Analysis")).font(Tokens::semibold(11.5)).color(if can_run {
+                            Color32::WHITE
+                        } else {
+                            t.text_dim
+                        }))
+                        .min_size(egui::vec2(0.0, 26.0))
+                        .fill(if can_run { t.accent } else { t.field_bg })
+                        .corner_radius(5.0),
+                    );
+                    app.auto.add_response("aiAdvice.sources.append", &append, tl!("Append Analysis"));
+                    if append.clicked() {
+                        request_whole_project_source_plan(app, ctx, true);
+                    }
+                } else {
+                    let analyze = ui.add_enabled(
+                        can_run,
+                        egui::Button::new(RichText::new(tl!("Analyze")).font(Tokens::semibold(12.0)).color(if can_run { Color32::WHITE } else { t.text_dim }))
+                            .min_size(egui::vec2(76.0, 26.0))
+                            .fill(if can_run { t.accent } else { t.field_bg })
+                            .corner_radius(5.0),
+                    );
+                    app.auto.add_response("aiAdvice.sources.analyze", &analyze, tl!("Analyze"));
+                    if analyze.clicked() {
+                        request_whole_project_source_plan(app, ctx, false);
+                    }
+                }
+            });
         });
-        ui.add_space(4.0);
-        ui.label(RichText::new(tl!("Cross-checking against your local FilmLibrary (127.0.0.1:8765).")).size(11.0).color(t.text_dim));
+
+        if let Some(plan) = &app.ai_advice.source_plan {
+            if !plan.editor_note.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(&plan.editor_note).size(11.0).color(t.text_dim));
+            }
+            if !plan.core_themes.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                    for theme in &plan.core_themes {
+                        paint_subtle_tag(ui, theme, t.accent);
+                    }
+                });
+            }
+        }
     });
+
+    // Non-blocking inline progress banner: existing cards & timeline remain 100% interactive.
+    if is_busy {
+        egui::Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 24))
+            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 120)))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.add_space(4.0);
+                    let msg = if app.ai_advice.source_appending {
+                        tl!("Appending fresh recommendations in the background… You can keep editing freely.")
+                    } else if app.ai_advice.source_transcribing {
+                        tl!("Transcribing sequence & analyzing film list in the background… You can keep editing freely.")
+                    } else {
+                        tl!("Analyzing whole-film recommendation list in the background… You can keep editing freely.")
+                    };
+                    ui.label(RichText::new(msg).font(Tokens::semibold(11.5)).color(t.text));
+                });
+            });
+    }
+
+    if let Some(error) = app.ai_advice.source_error.clone() {
+        draw_source_error_banner(app, ctx, ui, t, &error);
+    }
+
+    let Some(plan) = app.ai_advice.source_plan.clone() else {
+        if !is_busy {
+            draw_sources_empty_state(app, ctx, ui, t);
+        }
+        return;
+    };
+
+    // Secondary category tabs (YouTube / Documentaries / Movies / Public Materials / B-Roll)
+    draw_source_category_tabs(app, ui, t, &plan);
+
+    let active_cat = app.ai_advice.source_cat_tab;
+    let items = active_cat.items(&plan);
+    let accent = parse_hex_color(active_cat.color_hex()).unwrap_or(t.accent);
+    let latest_round = plan.analysis_rounds.max(1);
+
+    egui::ScrollArea::vertical().id_salt("ai-advice-sources-cards-scroll").auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 9.0);
+        if items.is_empty() {
+            ui.add_space(12.0);
+            egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(tl!("No recommendations in this category yet. Click Append Analysis to discover more.")).size(11.5).color(t.text_dim));
+            });
+            return;
+        }
+        for (idx, item) in items.iter().enumerate() {
+            draw_source_recommendation_card(app, ctx, ui, t, (active_cat.id(), idx), (accent, latest_round), item);
+        }
+    });
+}
+
+fn draw_source_category_tabs(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, plan: &SourcePlanDoc) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+        for cat in SourceCategoryTab::ALL {
+            let active = app.ai_advice.source_cat_tab == cat;
+            let count = cat.items(plan).len();
+            let dot_color = parse_hex_color(cat.color_hex()).unwrap_or(t.accent);
+            let label = format!("● {} ({})", crate::i18n::t(cat.label()), count);
+            let fill = if active { Color32::from_rgba_unmultiplied(dot_color.r(), dot_color.g(), dot_color.b(), 36) } else { t.app_bg };
+            let stroke = if active { Stroke::new(1.0, dot_color) } else { Stroke::new(1.0, t.separator) };
+            let text_color = if active { t.text } else { t.text_dim };
+            let btn = ui.add(
+                egui::Button::new(RichText::new(&label).font(if active { Tokens::semibold(11.0) } else { Tokens::ui(11.0) }).color(text_color))
+                    .min_size(egui::vec2(0.0, 25.0))
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(12.0),
+            );
+            app.auto.add_response(&format!("aiAdvice.sources.cat.{}", cat.id()), &btn, &label);
+            if btn.clicked() {
+                app.ai_advice.source_cat_tab = cat;
+            }
+        }
+    });
+}
+
+fn draw_source_recommendation_card(
+    app: &mut FilmcraftApp,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    (cat_id, idx): (&str, usize),
+    (accent, latest_round): (Color32, usize),
+    item: &SourceRecommendation,
+) {
+    let frame_resp = egui::Frame::NONE
+        .fill(t.control_surface)
+        .stroke(Stroke::new(1.0, t.separator))
+        .corner_radius(7.0)
+        .inner_margin(egui::Margin { left: 14, right: 12, top: 10, bottom: 10 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+
+            // Tier 1: Title + clean status pills
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                ui.label(RichText::new(&item.title).font(Tokens::semibold(13.0)).color(t.text));
+                if item.priority == "must" {
+                    paint_subtle_tag(ui, tl!("Core Pick"), Color32::from_rgb(245, 158, 11));
+                }
+                if latest_round > 1 && item.round >= latest_round {
+                    paint_subtle_tag(ui, tl!("New"), Color32::from_rgb(56, 189, 248));
+                }
+                if item.in_local_library {
+                    paint_subtle_tag(ui, tl!("In Library ✓"), Color32::from_rgb(16, 185, 129));
+                }
+            });
+
+            // Tier 2: Metadata subtitle
+            if !item.subtitle.is_empty() {
+                ui.label(RichText::new(&item.subtitle).size(10.5).color(t.text_faint));
+            }
+
+            // Tier 3: Highlighted visual/scene pull callout
+            if !item.scenes_to_clip.is_empty() {
+                egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(5.0).inner_margin(egui::Margin::symmetric(10, 7)).show(
+                    ui,
+                    |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.label(RichText::new(tl!("Suggested Shots")).font(Tokens::semibold(10.0)).color(accent));
+                        ui.label(RichText::new(&item.scenes_to_clip).size(11.5).color(t.text));
+                    },
+                );
+            }
+
+            // Tier 3b: Editorial rationale
+            if !item.why.is_empty() {
+                ui.label(RichText::new(&item.why).size(11.0).color(t.text_dim));
+            }
+
+            // Tier 4: Footer (clickable timecodes on left, clean copy query action on right)
+            let query = if !item.search_query.is_empty() { item.search_query.as_str() } else { item.title.as_str() };
+            let has_footer = !item.covered_timecodes.is_empty() || !query.is_empty();
+            if has_footer {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                    if !item.covered_timecodes.is_empty() {
+                        ui.label(RichText::new(tl!("Covers:")).size(10.0).color(t.text_faint));
+                        for (ti, tc) in item.covered_timecodes.iter().enumerate() {
+                            draw_timecode_seek(app, ui, t, short_tc(tc), Tick::ZERO, &format!("aiAdvice.src.{cat_id}.{idx}.tc.{ti}"));
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let copy_btn = ui.add(
+                            egui::Button::new(RichText::new(tl!("Copy Query")).size(10.5).color(t.text_dim))
+                                .fill(t.app_bg)
+                                .stroke(Stroke::new(1.0, t.separator))
+                                .corner_radius(4.0),
+                        );
+                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.copy"), &copy_btn, tl!("Copy Query"));
+                        if copy_btn.on_hover_text(query).clicked() {
+                            ctx.copy_text(query.to_owned());
+                            app.ui.status = tlf!("Copied search term: {term}", term = query);
+                        }
+                    });
+                });
+            }
+        });
+
+    let left_bar = Rect::from_min_size(frame_resp.response.rect.min, egui::vec2(3.5, frame_resp.response.rect.height()));
+    ui.painter().rect_filled(left_bar, 2.0, accent);
 }
 
 fn draw_source_error_banner(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, error: &str) {
     egui::Frame::NONE
         .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 26))
         .stroke(Stroke::new(1.0, Color32::from_rgb(239, 68, 68)))
-        .corner_radius(4.0)
+        .corner_radius(5.0)
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
-            ui.label(RichText::new(error).size(12.0).color(t.text));
-            let retry = ui.button(RichText::new(tl!("Retry")).size(11.5));
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(error).size(11.5).color(t.text));
+            let retry = ui.button(RichText::new(tl!("Retry")).size(11.0));
             app.auto.add_response("aiAdvice.sourceRetry", &retry, tl!("Retry"));
             if retry.clicked() {
-                request_whole_project_source_plan(app, ctx);
+                request_whole_project_source_plan(app, ctx, app.ai_advice.source_appending);
             }
         });
 }
 
 fn draw_sources_empty_state(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
     ui.add_space(10.0);
-    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
-        ui.label(RichText::new(tl!("Whole-Film Download List")).font(Tokens::semibold(13.5)).color(t.text));
-        ui.add_space(4.0);
+    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(7.0).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(tl!("Recommended Film List")).font(Tokens::semibold(13.5)).color(t.text));
+        ui.add_space(6.0);
         ui.label(
             RichText::new(tl!(
-                "Analyze the entire sequence to recommend real movies, documentaries, YouTube videos, and public interviews to download into your local FilmLibrary before searching shots."
+                "Click Analyze to generate categorized editing reference sources (YouTube Videos, Documentaries, Movies, Public Materials, and B-Roll Videos) for the entire project. Results are cached with this project."
             ))
             .size(11.5)
             .color(t.text_dim),
         );
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         let can_plan = app.session.active_sequence().is_some() && app.ai_advice.source_pending.is_none();
         let btn = ui.add_enabled(
             can_plan,
-            egui::Button::new(RichText::new(tl!("Generate Whole-Film Source List")).font(Tokens::semibold(12.0)).color(Color32::WHITE))
-                .fill(t.accent)
-                .corner_radius(4.0),
+            egui::Button::new(RichText::new(tl!("Analyze")).font(Tokens::semibold(12.0)).color(if can_plan { Color32::WHITE } else { t.text_dim }))
+                .min_size(egui::vec2(96.0, 30.0))
+                .fill(if can_plan { t.accent } else { t.field_bg })
+                .corner_radius(5.0),
         );
-        app.auto.add_response("aiAdvice.emptyGenerateSourcePlan", &btn, tl!("Generate Whole-Film Source List"));
+        app.auto.add_response("aiAdvice.emptyGenerateSourcePlan", &btn, tl!("Analyze"));
         if btn.clicked() {
-            request_whole_project_source_plan(app, ctx);
+            request_whole_project_source_plan(app, ctx, false);
         }
     });
 }
 
-fn draw_sources_tab(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, plan: &SourcePlanDoc) {
-    // Summary & local FilmLibrary status card
-    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            let summary = tlf!(
-                "{total} sources · {in_lib} in library · {to_dl} to download",
-                total = plan.summary.total_recommended,
-                in_lib = plan.summary.in_library_count,
-                to_dl = plan.summary.to_download_count
-            );
-            ui.label(RichText::new(summary).font(Tokens::semibold(12.0)).color(t.text));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !plan.film_library_url.is_empty() {
-                    let open_lib = ui.add(egui::Button::new(RichText::new(tl!("Open FilmLibrary")).size(10.5).color(t.hot_text)).frame(false));
-                    app.auto.add_response("aiAdvice.sources.openLibrary", &open_lib, tl!("Open FilmLibrary"));
-                    if open_lib.clicked() {
-                        crate::links::open(app, ctx, &plan.film_library_url);
-                    }
-                }
-            });
-        });
-
-        if !plan.editor_note.is_empty() {
-            ui.add_space(2.0);
-            ui.label(RichText::new(&plan.editor_note).size(11.5).color(t.text_dim));
-        }
-
-        if !plan.core_themes.is_empty() {
-            ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                for theme in &plan.core_themes {
-                    paint_subtle_tag(ui, theme, t.accent);
-                }
-            });
-        }
-
-        if !plan.film_library_dir.is_empty() {
-            ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                let dir_label = tlf!("Save downloads to: {dir}", dir = plan.film_library_dir);
-                let copy_dir = ui.add(egui::Button::new(RichText::new(&dir_label).font(Tokens::mono(10.5)).color(t.text_faint)).frame(false));
-                if copy_dir.on_hover_text(tl!("Click to copy folder path")).clicked() {
-                    ctx.copy_text(plan.film_library_dir.clone());
-                    app.ui.status = tlf!("Copied path: {path}", path = plan.film_library_dir);
-                }
-            });
-        }
-    });
-
-    draw_source_category_group(app, ctx, ui, t, ("src-movies", tl!("Movies & Series"), "#a855f7"), &plan.movies, &plan.film_library_url);
-    draw_source_category_group(app, ctx, ui, t, ("src-docs", tl!("Documentaries & Science"), "#38bdf8"), &plan.documentaries, &plan.film_library_url);
-    draw_source_category_group(app, ctx, ui, t, ("src-yt", tl!("YouTube & Public Videos"), "#ef4444"), &plan.youtube_videos, &plan.film_library_url);
-    draw_source_category_group(app, ctx, ui, t, ("src-talks", tl!("Interviews, Talks & News"), "#10b981"), &plan.interviews_talks, &plan.film_library_url);
+/// Extract the MAJI TV server project ID from `session.path` (`/server-projects/<id>/...`).
+pub fn active_server_project_id(session: &filmcraft_engine::Session) -> Option<String> {
+    let raw = session.path.as_deref()?;
+    let rest = raw.strip_prefix("/server-projects/")?;
+    let id = rest.split('/').next()?;
+    (!id.is_empty()).then(|| id.to_owned())
 }
 
-fn draw_source_category_group(
-    app: &mut FilmcraftApp,
-    ctx: &egui::Context,
-    ui: &mut egui::Ui,
-    t: &Tokens,
-    (group_key, heading, hex): (&str, &str, &str),
-    items: &[SourceRecommendation],
-    library_url: &str,
-) {
-    if items.is_empty() {
+fn sync_project_source_plan_cache(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let project_id = active_server_project_id(&app.session);
+    let cache_key = project_id.as_ref().map(|pid| format!("{}:{pid}", app.session.document_epoch));
+    if app.ai_advice.loaded_project_key == cache_key {
         return;
     }
-    let color = parse_hex_color(hex).unwrap_or(t.accent);
-    let done = items.iter().enumerate().filter(|(i, it)| it.in_local_library || app.ai_advice.downloaded_sources.contains(&format!("{group_key}-{i}"))).count();
-    if !draw_checklist_group_header(app, ui, t, group_key, heading, color, (done, items.len())) {
-        return;
-    }
+    app.ai_advice.loaded_project_key = cache_key;
+    app.ai_advice.source_plan = None;
+    app.ai_advice.source_error = None;
+    app.ai_advice.source_pending = None;
+    app.ai_advice.source_load_pending = None;
+    app.ai_advice.source_transcribing = false;
+    app.ai_advice.source_appending = false;
 
-    for (idx, item) in items.iter().enumerate() {
-        let item_key = format!("{group_key}-{idx}");
-        let mut downloaded = item.in_local_library || app.ai_advice.downloaded_sources.contains(&item_key);
-        let fill = if downloaded { t.app_bg } else { t.control_surface };
-
-        let frame_resp = egui::Frame::NONE
-            .fill(fill)
-            .stroke(Stroke::new(1.0, t.separator))
-            .corner_radius(6.0)
-            .inner_margin(egui::Margin { left: 12, right: 10, top: 8, bottom: 8 })
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
-
-                // Row 1: Checkbox + Priority + Local library badge + Title
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(!item.in_local_library, egui::Checkbox::without_text(&mut downloaded)).changed() {
-                        toggle_checked(&mut app.ai_advice.downloaded_sources, &item_key, downloaded);
-                    }
-                    if item.priority == "must" {
-                        paint_badge(ui, tl!("Must Download"), Color32::from_rgb(217, 119, 6));
-                    } else {
-                        paint_subtle_tag(ui, tl!("Recommended"), t.text_dim);
-                    }
-                    if item.in_local_library {
-                        paint_badge(ui, tl!("In FilmLibrary"), Color32::from_rgb(16, 185, 129));
-                    }
-                    let mut title_rt = RichText::new(&item.title).font(Tokens::semibold(12.0)).color(if downloaded { t.text_dim } else { t.text });
-                    if downloaded && !item.in_local_library {
-                        title_rt = title_rt.strikethrough();
-                    }
-                    ui.label(title_rt);
-                });
-
-                if !item.subtitle.is_empty() {
-                    ui.label(RichText::new(&item.subtitle).size(10.5).color(t.text_faint));
-                }
-
-                // Row 2: Specific scenes to clip (highlighted callout)
-                if !item.scenes_to_clip.is_empty() {
-                    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 5)).show(
-                        ui,
-                        |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(RichText::new(tlf!("Clips to pull: {scenes}", scenes = item.scenes_to_clip)).font(Tokens::semibold(11.5)).color(t.text));
-                        },
-                    );
-                }
-
-                if !item.why.is_empty() {
-                    ui.label(RichText::new(&item.why).size(11.0).color(t.text_dim));
-                }
-
-                // Row 3: Covered timeline timecodes (click to jump playhead!)
-                if !item.covered_timecodes.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                        ui.label(RichText::new(tl!("Covers:")).size(10.5).color(t.text_faint));
-                        for (ti, tc) in item.covered_timecodes.iter().enumerate() {
-                            draw_timecode_seek(app, ui, t, short_tc(tc), Tick::ZERO, &format!("aiAdvice.source.{item_key}.tc.{ti}"));
-                        }
-                    });
-                }
-
-                // Row 4: Quick search / download / copy actions
-                let query_owned = if !item.search_query.is_empty() { item.search_query.clone() } else { item.title.clone() };
-                let is_trailer_group = group_key == "src-movies" || group_key == "src-docs";
-                let dl_category = match group_key {
-                    "src-yt" => "youtube",
-                    "src-talks" => "interviews",
-                    _ => "trailers",
-                };
-                let search_query = if is_trailer_group { format!("{query_owned} official trailer clip") } else { query_owned.clone() };
-                let search_label = if is_trailer_group { tl!("Search Trailer / Clips") } else { tl!("Search & Download") };
-                let searching_this = app.ai_advice.media_search_pending.as_ref().is_some_and(|(k, _)| k == &item_key);
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-                    let can_search = app.hooks.packaging_analyze.is_some() && app.ai_advice.media_search_pending.is_none();
-                    let find_btn =
-                        ui.add_enabled(
-                            can_search,
-                            egui::Button::new(
-                                RichText::new(if searching_this { tl!("Searching…") } else { search_label })
-                                    .font(Tokens::semibold(10.5))
-                                    .color(if can_search { Color32::WHITE } else { t.text_dim }),
-                            )
-                            .fill(if can_search { if is_trailer_group { t.control_surface } else { t.accent } } else { t.field_bg })
-                            .stroke(if is_trailer_group { Stroke::new(1.0, t.accent) } else { Stroke::NONE })
-                            .corner_radius(4.0),
-                        );
-                    app.auto.add_response(&format!("aiAdvice.source.{item_key}.findDl"), &find_btn, search_label);
-                    if find_btn.clicked() {
-                        request_media_search(app, ctx, &item_key, &search_query, 5);
-                    }
-
-                    let copy_btn = ui.add(egui::Button::new(RichText::new(tl!("Copy Query")).size(10.5)).corner_radius(4.0));
-                    app.auto.add_response(&format!("aiAdvice.source.{item_key}.copy"), &copy_btn, tl!("Copy Query"));
-                    if copy_btn.on_hover_text(&query_owned).clicked() {
-                        ctx.copy_text(query_owned.clone());
-                        app.ui.status = tlf!("Copied search term: {term}", term = query_owned);
-                    }
-
-                    let encoded = url_encode_query(&query_owned);
-                    let yt_btn = ui.add(egui::Button::new(RichText::new("YouTube").size(10.5).color(t.hot_text)).frame(false));
-                    app.auto.add_response(&format!("aiAdvice.source.{item_key}.yt"), &yt_btn, "YouTube");
-                    if yt_btn.clicked() {
-                        crate::links::open(app, ctx, &format!("https://www.youtube.com/results?search_query={encoded}"));
-                    }
-
-                    let bili_btn = ui.add(egui::Button::new(RichText::new(tl!("Bilibili")).size(10.5).color(t.hot_text)).frame(false));
-                    app.auto.add_response(&format!("aiAdvice.source.{item_key}.bili"), &bili_btn, tl!("Bilibili"));
-                    if bili_btn.clicked() {
-                        crate::links::open(app, ctx, &format!("https://search.bilibili.com/all?keyword={encoded}"));
-                    }
-
-                    if !library_url.is_empty() {
-                        let lib_btn = ui.add(egui::Button::new(RichText::new(tl!("FilmLibrary")).size(10.5).color(t.hot_text)).frame(false));
-                        app.auto.add_response(&format!("aiAdvice.source.{item_key}.lib"), &lib_btn, tl!("FilmLibrary"));
-                        if lib_btn.clicked() {
-                            crate::links::open(app, ctx, library_url);
-                        }
-                    }
-                });
-
-                draw_media_candidates_drawer(app, ctx, ui, t, &item_key, dl_category);
-            });
-
-        let left_bar = Rect::from_min_size(frame_resp.response.rect.min, egui::vec2(3.5, frame_resp.response.rect.height()));
-        ui.painter().rect_filled(left_bar, 2.0, color);
-    }
-}
-
-fn draw_quick_media_downloader(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
-    if app.hooks.packaging_analyze.is_none() {
-        return;
-    }
-    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(tl!("Quick Download to FilmLibrary (YouTube / Talks / Official Trailers / Bilibili)")).font(Tokens::semibold(11.0)).color(t.text),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let ck_label = if app.ai_advice.cookies_configured {
-                    if app.ai_advice.cookies_count > 0 {
-                        tlf!("Cookie Configured ({count}) ✓", count = app.ai_advice.cookies_count)
-                    } else {
-                        tl!("Cookie Configured ✓").to_owned()
-                    }
-                } else {
-                    tl!("Configure YouTube Cookie").to_owned()
-                };
-                let ck_color = if app.ai_advice.cookies_configured { Color32::from_rgb(16, 185, 129) } else { t.hot_text };
-                let ck_btn = ui.add(
-                    egui::Button::new(RichText::new(&ck_label).size(10.5).color(ck_color))
-                        .fill(if app.ai_advice.show_cookie_drawer { t.control_surface } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if app.ai_advice.cookies_configured { Color32::from_rgba_unmultiplied(16, 185, 129, 120) } else { t.separator },
-                        ))
-                        .corner_radius(4.0),
-                );
-                app.auto.add_response("aiAdvice.media.toggleCookieConfig", &ck_btn, &ck_label);
-                if ck_btn.clicked() {
-                    app.ai_advice.show_cookie_drawer = !app.ai_advice.show_cookie_drawer;
-                    app.ai_advice.cookie_error = None;
-                }
-            });
-        });
-
-        if app.ai_advice.show_cookie_drawer {
-            draw_youtube_cookie_drawer(app, ctx, ui, t);
-        }
-
-        ui.add_space(4.0);
-        let edit = crate::widgets::accessible_name(
-            ui.add(
-                egui::TextEdit::singleline(&mut app.ai_advice.quick_media_input)
-                    .id(egui::Id::unique("ai-advice-quick-media-input"))
-                    .desired_width(ui.available_width())
-                    .hint_text(tl!("Paste public video URL or enter keywords to search…"))
-                    .font(Tokens::ui(11.5)),
-            ),
-            tl!("Public video URL or search keywords"),
-        );
-        app.auto.add_response("aiAdvice.media.quickInput", &edit, tl!("Public video URL or search keywords"));
-        ui.add_space(4.0);
-        let input_trimmed = app.ai_advice.quick_media_input.trim().to_owned();
-        let is_url = input_trimmed.starts_with("http://") || input_trimmed.starts_with("https://");
-        let searching_quick = app.ai_advice.media_search_pending.as_ref().is_some_and(|(k, _)| k == "__quick__");
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-            if is_url {
-                let can_dl = app.ai_advice.download_submit_pending.is_none();
-                let dl_btn = ui.add_enabled(
-                    can_dl,
-                    egui::Button::new(RichText::new(tl!("Download URL to Library")).font(Tokens::semibold(11.0)).color(Color32::WHITE))
-                        .fill(t.accent)
-                        .corner_radius(4.0),
-                );
-                app.auto.add_response("aiAdvice.media.quickDownloadUrl", &dl_btn, tl!("Download URL to Library"));
-                if dl_btn.clicked() {
-                    request_media_download(app, ctx, &input_trimmed, "", "");
-                    app.ai_advice.quick_media_input.clear();
-                }
-            } else {
-                let can_search = !input_trimmed.is_empty() && app.ai_advice.media_search_pending.is_none();
-                let srch_btn = ui.add_enabled(
-                    can_search,
-                    egui::Button::new(
-                        RichText::new(if searching_quick { tl!("Searching…") } else { tl!("Search Public Videos") })
-                            .font(Tokens::semibold(11.0))
-                            .color(if can_search { Color32::WHITE } else { t.text_dim }),
-                    )
-                    .fill(if can_search { t.accent } else { t.field_bg })
-                    .corner_radius(4.0),
-                );
-                app.auto.add_response("aiAdvice.media.quickSearch", &srch_btn, tl!("Search Public Videos"));
-                if srch_btn.clicked() || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && can_search) {
-                    request_media_search(app, ctx, "__quick__", &input_trimmed, 5);
-                }
-            }
-            ui.label(RichText::new(tl!("Auto-saves MP4 + SRT to Z:\\FilmLibrary\\Films")).size(10.0).color(t.text_faint));
-        });
-        if let Some(err) = app.ai_advice.download_error.clone() {
-            ui.add_space(4.0);
-            ui.label(RichText::new(err).size(10.5).color(Color32::from_rgb(239, 68, 68)));
-        }
-        draw_media_candidates_drawer(app, ctx, ui, t, "__quick__", "youtube");
-    });
-}
-
-fn draw_media_candidates_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, key: &str, category: &str) {
-    let is_searching = app.ai_advice.media_search_pending.as_ref().is_some_and(|(k, _)| k == key);
-    let err_msg = app.ai_advice.media_search_error.as_ref().and_then(|(k, e)| (k == key).then(|| e.clone()));
-    let candidates = app.ai_advice.media_search_results.get(key).cloned();
-
-    if !is_searching && err_msg.is_none() && candidates.is_none() {
-        return;
-    }
-
-    ui.add_space(4.0);
-    egui::Frame::NONE.fill(t.panel_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        if is_searching {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new(tl!("Searching public videos via yt-dlp…")).size(11.0).color(t.text_dim));
-            });
-            return;
-        }
-        if let Some(err) = err_msg {
-            ui.label(RichText::new(err).size(11.0).color(Color32::from_rgb(239, 68, 68)));
-            return;
-        }
-        let Some(list) = candidates else {
-            return;
-        };
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(tlf!("Candidates ({count})", count = list.len())).font(Tokens::semibold(10.5)).color(t.text_dim));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let close = ui.add(egui::Button::new(RichText::new(tl!("Hide")).size(10.0).color(t.text_faint)).frame(false));
-                if close.clicked() {
-                    app.ai_advice.media_search_results.remove(key);
-                }
-            });
-        });
-        if list.is_empty() {
-            ui.label(RichText::new(tl!("No matching public videos found.")).size(11.0).color(t.text_dim));
-            return;
-        }
-        for (ci, cand) in list.iter().enumerate() {
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
-                let existing_status = app.ai_advice.download_jobs.iter().find(|j| j.url == cand.url).map(|j| j.status.clone());
-                let (btn_text, btn_enabled) = match existing_status.as_deref() {
-                    Some("queued" | "downloading" | "moving") => (tl!("Downloading…"), false),
-                    Some("done") => (tl!("Saved ✓"), false),
-                    _ => (tl!("Download to Library"), app.ai_advice.download_submit_pending.is_none()),
-                };
-                let dl_btn = ui.add_enabled(
-                    btn_enabled,
-                    egui::Button::new(RichText::new(btn_text).size(10.5).color(if btn_enabled { Color32::WHITE } else { t.text_dim }))
-                        .fill(if btn_enabled { t.accent } else { t.field_bg })
-                        .corner_radius(3.0),
-                );
-                app.auto.add_response(&format!("aiAdvice.cand.{key}.{ci}.dl"), &dl_btn, btn_text);
-                if dl_btn.clicked() {
-                    request_media_download(app, ctx, &cand.url, &cand.title, category);
-                    if key != "__quick__" {
-                        app.ai_advice.downloaded_sources.insert(key.to_owned());
-                    }
-                }
-                if !cand.duration_tc.is_empty() {
-                    paint_subtle_tag(ui, &cand.duration_tc, t.text_dim);
-                }
-                if !cand.channel.is_empty() {
-                    ui.label(RichText::new(&cand.channel).size(10.5).color(t.text_faint));
-                }
-                let open_btn = ui.add(egui::Button::new(RichText::new(tl!("Preview")).size(10.0).color(t.hot_text)).frame(false));
-                if open_btn.clicked() {
-                    crate::links::open(app, ctx, &cand.url);
-                }
-            });
-            ui.label(RichText::new(&cand.title).size(11.0).color(t.text));
-        }
-    });
-}
-
-fn draw_download_queue_card(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
-    if app.ai_advice.download_jobs.is_empty() {
-        return;
-    }
-    let jobs = app.ai_advice.download_jobs.clone();
-    let active_count = jobs.iter().filter(|j| matches!(j.status.as_str(), "queued" | "downloading" | "moving")).count();
-    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            let title = if active_count > 0 {
-                tlf!("FilmLibrary Downloads ({active} active)", active = active_count)
-            } else {
-                tlf!("Recent FilmLibrary Downloads ({count})", count = jobs.len())
-            };
-            ui.label(RichText::new(title).font(Tokens::semibold(11.0)).color(t.text));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let refresh = ui.add(egui::Button::new(RichText::new(tl!("Refresh")).size(10.0).color(t.hot_text)).frame(false));
-                if refresh.clicked() {
-                    request_downloads_refresh(app, ctx);
-                }
-            });
-        });
-
-        for (ji, job) in jobs.iter().take(6).enumerate() {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                let (badge, color) = match job.status.as_str() {
-                    "queued" => (tl!("Queued"), Color32::from_rgb(100, 116, 139)),
-                    "downloading" => (tl!("Downloading"), Color32::from_rgb(56, 189, 248)),
-                    "moving" => (tl!("Indexing"), Color32::from_rgb(168, 85, 247)),
-                    "done" => (tl!("In Films/"), Color32::from_rgb(16, 185, 129)),
-                    _ => (tl!("Failed"), Color32::from_rgb(239, 68, 68)),
-                };
-                paint_badge(ui, badge, color);
-                ui.label(RichText::new(&job.title).size(11.0).color(t.text));
-                if job.status == "downloading" {
-                    let meta =
-                        if !job.speed.is_empty() { format!("{:.0}% · {} · ETA {}", job.percent, job.speed, job.eta) } else { format!("{:.0}%", job.percent) };
-                    ui.label(RichText::new(meta).font(Tokens::mono(10.0)).color(t.text_dim));
-                } else if job.status == "failed" {
-                    let retry = ui.add(egui::Button::new(RichText::new(tl!("Retry")).size(10.0)).corner_radius(3.0));
-                    app.auto.add_response(&format!("aiAdvice.dl.{ji}.retry"), &retry, tl!("Retry"));
-                    if retry.clicked() {
-                        request_media_download(app, ctx, &job.url, &job.title, &job.category);
-                    }
-                    if job.error.contains("Cookie") || job.error.contains("cookie") {
-                        let open_ck = ui.add(egui::Button::new(RichText::new(tl!("Configure Cookie")).size(10.0).color(t.hot_text)).frame(false));
-                        if open_ck.clicked() {
-                            app.ai_advice.show_cookie_drawer = true;
-                        }
-                    }
-                }
-            });
-            if matches!(job.status.as_str(), "downloading" | "moving") {
-                let frac = (job.percent / 100.0).clamp(0.0, 1.0);
-                let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
-                ui.painter().rect_filled(bar_rect, 2.0, t.separator);
-                let fill_rect = Rect::from_min_size(bar_rect.min, egui::vec2(bar_rect.width() * frac, bar_rect.height()));
-                ui.painter().rect_filled(fill_rect, 2.0, t.accent);
-            }
-            if job.status == "done" && !job.saved_path.is_empty() {
-                ui.label(RichText::new(tlf!("Saved to {path} (auto-indexing in FilmLibrary)", path = job.saved_path)).size(10.0).color(t.text_faint));
-            } else if job.status == "failed" && !job.error.is_empty() {
-                ui.label(RichText::new(&job.error).size(10.5).color(Color32::from_rgb(239, 68, 68)));
-            }
-        }
-    });
-}
-
-fn draw_youtube_cookie_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
-    ui.add_space(4.0);
-    egui::Frame::NONE.fill(t.panel_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new(tl!(
-                "Paste YouTube Cookie directly here (supports browser F12 Request Header Cookie string, Netscape cookies.txt, or Cookie-Editor JSON). Saved locally only and cleared from input after saving."
-            ))
-            .size(10.5)
-            .color(t.text_dim),
-        );
-        ui.add_space(4.0);
-        let edit = crate::widgets::accessible_name(
-            ui.add(
-                egui::TextEdit::multiline(&mut app.ai_advice.cookie_input)
-                    .id(egui::Id::unique("ai-advice-youtube-cookie-input"))
-                    .desired_rows(3)
-                    .desired_width(ui.available_width())
-                    .hint_text(tl!("Paste Cookie: VISITOR_INFO1_LIVE=...; SID=... or Netscape cookies.txt…"))
-                    .font(Tokens::mono(10.5)),
-            ),
-            tl!("YouTube Cookie input"),
-        );
-        app.auto.add_response("aiAdvice.media.cookieInput", &edit, tl!("YouTube Cookie input"));
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-            let busy = app.ai_advice.cookie_pending.is_some();
-            let can_save = !app.ai_advice.cookie_input.trim().is_empty() && !busy;
-            let save_btn = ui.add_enabled(
-                can_save,
-                egui::Button::new(RichText::new(tl!("Save Cookie")).font(Tokens::semibold(10.5)).color(if can_save { Color32::WHITE } else { t.text_dim }))
-                    .fill(if can_save { t.accent } else { t.field_bg })
-                    .corner_radius(4.0),
-            );
-            app.auto.add_response("aiAdvice.media.saveCookie", &save_btn, tl!("Save Cookie"));
-            if save_btn.clicked() {
-                let raw = app.ai_advice.cookie_input.clone();
-                request_save_cookies(app, ctx, &raw);
-            }
-
-            if app.ai_advice.cookies_configured {
-                let clear_btn = ui.add_enabled(!busy, egui::Button::new(RichText::new(tl!("Clear Saved")).size(10.5)).corner_radius(4.0));
-                app.auto.add_response("aiAdvice.media.clearCookie", &clear_btn, tl!("Clear Saved"));
-                if clear_btn.clicked() {
-                    request_clear_cookies(app, ctx);
-                }
-            }
-
-            let close_btn = ui.add(egui::Button::new(RichText::new(tl!("Hide")).size(10.5).color(t.text_dim)).frame(false));
-            if close_btn.clicked() {
-                app.ai_advice.show_cookie_drawer = false;
-                app.ai_advice.cookie_input.clear();
-            }
-        });
-        if let Some(err) = &app.ai_advice.cookie_error {
-            ui.add_space(3.0);
-            ui.label(RichText::new(err).size(10.5).color(Color32::from_rgb(239, 68, 68)));
-        }
-    });
-}
-
-fn request_save_cookies(app: &mut FilmcraftApp, ctx: &egui::Context, raw_cookies: &str) {
-    let Some(hook) = &app.hooks.packaging_analyze else {
-        app.ai_advice.cookie_error = Some(tl!("Public video download requires the MAJI TV web server.").to_owned());
+    let Some(pid) = project_id else {
         return;
     };
-    let (tx, rx) = mpsc::channel();
-    let ctx_clone = ctx.clone();
-    app.ai_advice.cookie_error = None;
-    app.ai_advice.cookie_pending = Some(rx);
-    hook(
-        "media-cookies".to_owned(),
-        json!({ "cookies": raw_cookies }),
-        Box::new(move |result| {
-            let parsed = result.and_then(|value| serde_json::from_value::<CookieStatusResponse>(value).map_err(|e| e.to_string()));
-            let _ = tx.send(parsed);
-            ctx_clone.request_repaint();
-        }),
-    );
-}
-
-fn request_clear_cookies(app: &mut FilmcraftApp, ctx: &egui::Context) {
     let Some(hook) = &app.hooks.packaging_analyze else {
         return;
     };
     let (tx, rx) = mpsc::channel();
     let ctx_clone = ctx.clone();
-    app.ai_advice.cookie_error = None;
-    app.ai_advice.cookie_pending = Some(rx);
+    app.ai_advice.source_load_pending = Some(rx);
     hook(
-        "media-cookies".to_owned(),
-        json!({ "action": "clear" }),
-        Box::new(move |result| {
-            let parsed = result.and_then(|value| serde_json::from_value::<CookieStatusResponse>(value).map_err(|e| e.to_string()));
-            let _ = tx.send(parsed);
-            ctx_clone.request_repaint();
-        }),
-    );
-}
-
-fn request_media_search(app: &mut FilmcraftApp, ctx: &egui::Context, key: &str, query: &str, limit: usize) {
-    let Some(hook) = &app.hooks.packaging_analyze else {
-        app.ai_advice.media_search_error = Some((key.to_owned(), tl!("Public video download requires the MAJI TV web server.").to_owned()));
-        return;
-    };
-    let (tx, rx) = mpsc::channel();
-    let ctx_clone = ctx.clone();
-    app.ai_advice.media_search_error = None;
-    app.ai_advice.media_search_pending = Some((key.to_owned(), rx));
-    hook(
-        "media-search".to_owned(),
-        json!({ "query": query, "limit": limit }),
+        "source-plan-load".to_owned(),
+        json!({ "project_id": pid }),
         Box::new(move |result| {
             let parsed = result.and_then(|value| {
-                serde_json::from_value::<MediaSearchResponse>(value).map_err(|e| tlf!("Invalid video search response: {error}", error = e.to_string()))
+                if !value.get("found").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+                    return Ok(None);
+                }
+                let plan_val = value.get("plan").cloned().unwrap_or(value);
+                serde_json::from_value::<SourcePlanDoc>(plan_val).map(Some).map_err(|e| e.to_string())
             });
             let _ = tx.send(parsed);
             ctx_clone.request_repaint();
@@ -3056,63 +2657,27 @@ fn request_media_search(app: &mut FilmcraftApp, ctx: &egui::Context, key: &str, 
     );
 }
 
-fn request_media_download(app: &mut FilmcraftApp, ctx: &egui::Context, url: &str, title: &str, category: &str) {
-    let Some(hook) = &app.hooks.packaging_analyze else {
-        app.ai_advice.download_error = Some(tl!("Public video download requires the MAJI TV web server.").to_owned());
-        return;
-    };
-    let (tx, rx) = mpsc::channel();
-    let ctx_clone = ctx.clone();
-    app.ai_advice.download_error = None;
-    app.ai_advice.download_submit_pending = Some(rx);
-    hook(
-        "media-download".to_owned(),
-        json!({ "url": url, "title": title, "category": category }),
-        Box::new(move |result| {
-            let parsed = result.and_then(|value| {
-                let job_val = value.get("job").cloned().unwrap_or(value);
-                serde_json::from_value::<DownloadJob>(job_val).map_err(|e| tlf!("Invalid download response: {error}", error = e.to_string()))
-            });
-            let _ = tx.send(parsed);
-            ctx_clone.request_repaint();
-        }),
-    );
-}
-
-fn request_downloads_refresh(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    let Some(hook) = &app.hooks.packaging_analyze else {
-        return;
-    };
-    let (tx, rx) = mpsc::channel();
-    let ctx_clone = ctx.clone();
-    app.ai_advice.last_downloads_poll_sec = ctx.input(|i| i.time);
-    app.ai_advice.downloads_pending = Some(rx);
-    hook(
-        "media-downloads".to_owned(),
-        json!({}),
-        Box::new(move |result| {
-            let parsed = result.and_then(|value| serde_json::from_value::<DownloadListResponse>(value).map_err(|e| e.to_string()));
-            let _ = tx.send(parsed);
-            ctx_clone.request_repaint();
-        }),
-    );
-}
-
-/// Request a whole-project downloadable source list for the entire active sequence.
-pub fn request_whole_project_source_plan(app: &mut FilmcraftApp, ctx: &egui::Context) {
+/// Request a fresh or appended whole-project recommendation list in the background.
+pub fn request_whole_project_source_plan(app: &mut FilmcraftApp, ctx: &egui::Context, append: bool) {
     let Some(seq_end) = active_sequence_end_tick(&app.session) else {
         app.ai_advice.source_error = Some(tl!("Open a sequence with media or captions first.").to_owned());
         return;
     };
 
     let title = active_title(app);
+    let project_id = active_server_project_id(&app.session).unwrap_or_default();
+    let mode = if append && app.ai_advice.source_plan.is_some() { "append" } else { "fresh" };
+    let cached_srt = app.ai_advice.source_plan.as_ref().map(|p| p.transcribed_srt.trim()).filter(|s| !s.is_empty()).map(str::to_owned);
+
     // Priority 1: full-sequence captions or transcript.
     let (payload, transcribing) = if let Some((srt, is_srt)) = extract_range_srt(&app.session, Tick::ZERO, seq_end) {
-        (json!({ "title": title, "text": srt, "is_srt": is_srt }), false)
+        (json!({ "title": title, "project_id": project_id, "mode": mode, "text": srt, "is_srt": is_srt }), false)
+    } else if let Some(srt) = cached_srt {
+        // Priority 2: reuse cached project transcription for instant append / re-analysis.
+        (json!({ "title": title, "project_id": project_id, "mode": mode, "text": srt, "is_srt": true }), false)
     } else if !app.ai_advice.input_text.trim().is_empty() && app.ai_advice.doc.as_ref().is_some_and(|d| d.total_duration_ms as f64 >= seq_end.seconds() * 800.0)
     {
-        // Priority 2: already transcribed/analyzed full sequence script in panel memory.
-        (json!({ "title": title, "text": app.ai_advice.input_text, "is_srt": app.ai_advice.input_is_srt }), false)
+        (json!({ "title": title, "project_id": project_id, "mode": mode, "text": app.ai_advice.input_text, "is_srt": app.ai_advice.input_is_srt }), false)
     } else {
         // Priority 3: send whole-sequence server clip timestamps for automatic GPU transcription.
         let server_segments: Vec<RangeSegment> =
@@ -3121,6 +2686,8 @@ pub fn request_whole_project_source_plan(app: &mut FilmcraftApp, ctx: &egui::Con
             (
                 json!({
                     "title": title,
+                    "project_id": project_id,
+                    "mode": mode,
                     "range_start_ms": 0,
                     "range_end_ms": tick_to_ms(seq_end),
                     "segments": server_segments,
@@ -3128,16 +2695,16 @@ pub fn request_whole_project_source_plan(app: &mut FilmcraftApp, ctx: &egui::Con
                 true,
             )
         } else if !app.ai_advice.input_text.trim().is_empty() {
-            (json!({ "title": title, "text": app.ai_advice.input_text, "is_srt": app.ai_advice.input_is_srt }), false)
+            (json!({ "title": title, "project_id": project_id, "mode": mode, "text": app.ai_advice.input_text, "is_srt": app.ai_advice.input_is_srt }), false)
         } else {
-            app.ai_advice.show_input = true;
-            app.ai_advice.source_error = Some(tl!("No captions or server media found in this sequence. Paste script / SRT first.").to_owned());
+            app.ai_advice.source_error = Some(tl!("No captions or server media found in this sequence.").to_owned());
             return;
         }
     };
 
     app.ai_advice.source_error = None;
     app.ai_advice.source_transcribing = transcribing;
+    app.ai_advice.source_appending = mode == "append";
 
     if let Some(hook) = &app.hooks.packaging_analyze {
         let (tx, rx) = mpsc::channel();
@@ -3170,22 +2737,6 @@ fn active_sequence_end_tick(session: &filmcraft_engine::Session) -> Option<Tick>
         .max()
         .unwrap_or(Tick::ZERO);
     (end > Tick::ZERO).then_some(end)
-}
-
-fn source_plan_markdown_url(plan_id: &str) -> String {
-    format!("/api/v1/packaging-analyzer/source-plan/{plan_id}.md")
-}
-
-fn url_encode_query(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        match *byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*byte as char),
-            b' ' => out.push('+'),
-            b => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
 }
 
 fn resolve_media_path(project: &Project, item: ItemId, depth: usize) -> Option<String> {
@@ -3999,24 +3550,34 @@ mod tests {
     }
 
     #[test]
-    fn deserializes_source_plan_and_encodes_utf8_search_queries() {
+    fn deserializes_five_category_source_plan_and_extracts_project_id() {
         let payload = json!({
-            "plan_id": "20261207-abc123",
+            "plan_id": "20261208-abc123",
+            "project_id": "20261207-proj01",
+            "analysis_rounds": 2,
             "title": "AI永生",
-            "film_library_online": true,
-            "film_library_url": "http://127.0.0.1:8765",
-            "film_library_dir": "Z:\\FilmLibrary\\Films",
             "core_themes": ["细胞衰老", "AI 医疗"],
             "editor_note": "优先下载 BBC 纪录片",
-            "summary": {"total_recommended": 2, "in_library_count": 1, "to_download_count": 1},
-            "movies": [{"title": "《超体》(Lucy)", "priority": "must", "covered_timecodes": ["00:00:00"], "scenes_to_clip": "细胞分裂", "search_query": "Lucy 2014", "in_local_library": false}],
-            "documentaries": [{"title": "《细胞》(The Cell)", "priority": "must", "in_local_library": true, "matched_local_film": "The.Cell.mp4"}]
+            "summary": {"total_recommended": 5, "in_library_count": 1, "to_download_count": 4},
+            "youtube_videos": [{"title": "Kurzgesagt Why Age", "priority": "must", "round": 1}],
+            "documentaries": [{"title": "《细胞》(The Cell)", "priority": "must", "in_local_library": true, "round": 1}],
+            "movies": [{"title": "《超体》(Lucy)", "priority": "must", "covered_timecodes": ["00:00:00"], "scenes_to_clip": "细胞分裂", "search_query": "Lucy 2014", "round": 1}],
+            "public_materials": [{"title": "David Sinclair TED", "priority": "recommended", "round": 1}],
+            "broll_videos": [{"title": "显微镜细胞分裂 4K", "priority": "must", "round": 2}]
         });
         let plan: SourcePlanDoc = serde_json::from_value(payload).unwrap();
-        assert_eq!(plan.summary.total_recommended, 2);
-        assert_eq!(plan.movies.len(), 1);
-        assert!(plan.documentaries[0].in_local_library);
-        assert_eq!(url_encode_query("BBC 细胞"), "BBC+%E7%BB%86%E8%83%9E");
+        assert_eq!(plan.analysis_rounds, 2);
+        assert_eq!(SourceCategoryTab::Youtube.items(&plan).len(), 1);
+        assert_eq!(SourceCategoryTab::Documentaries.items(&plan).len(), 1);
+        assert_eq!(SourceCategoryTab::Movies.items(&plan).len(), 1);
+        assert_eq!(SourceCategoryTab::PublicMaterials.items(&plan).len(), 1);
+        assert_eq!(SourceCategoryTab::BrollVideos.items(&plan).len(), 1);
+        assert_eq!(plan.broll_videos[0].round, 2);
+
+        let mut session = test_session();
+        assert_eq!(active_server_project_id(&session), None);
+        session.path = Some("/server-projects/20261207-proj01/AI永生.fcproj".into());
+        assert_eq!(active_server_project_id(&session), Some("20261207-proj01".into()));
     }
 
     #[test]
@@ -4056,46 +3617,6 @@ mod tests {
         assert!((segs[0].source_in_sec - 10.0).abs() < 1e-3);
         assert!((segs[0].duration_sec - 10.0).abs() < 1e-3);
         assert!((segs[0].timeline_offset_sec - 0.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn deserializes_media_search_and_download_queue_responses() {
-        let search: MediaSearchResponse = serde_json::from_value(json!({
-            "query": "Kurzgesagt aging",
-            "count": 1,
-            "cookies_configured": false,
-            "results": [{
-                "id": "MjdpR-TY6QU",
-                "title": "How to Cure Aging",
-                "channel": "Kurzgesagt",
-                "duration_sec": 441,
-                "duration_tc": "07:21",
-                "url": "https://www.youtube.com/watch?v=MjdpR-TY6QU",
-                "source": "youtube"
-            }]
-        }))
-        .unwrap();
-        assert_eq!(search.results.len(), 1);
-        assert_eq!(search.results[0].duration_tc, "07:21");
-
-        let queue: DownloadListResponse = serde_json::from_value(json!({
-            "has_active": true,
-            "films_dir": "Z:\\FilmLibrary\\Films",
-            "jobs": [{
-                "job_id": "20261207-abc123",
-                "url": "https://www.youtube.com/watch?v=MjdpR-TY6QU",
-                "title": "How to Cure Aging",
-                "category": "youtube",
-                "folder": "YouTube",
-                "status": "downloading",
-                "percent": 42.5,
-                "speed": "5.2MiB/s",
-                "eta": "00:12"
-            }]
-        }))
-        .unwrap();
-        assert!(queue.has_active);
-        assert_eq!(queue.jobs[0].status, "downloading");
     }
 
     #[test]

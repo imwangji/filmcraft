@@ -475,6 +475,23 @@ class Handler(SimpleHTTPRequestHandler):
                 raise gateway.Failure("无效的参考片段编号。", 400)
             return self.stream_video(f"{base}/api/clip/{case_id}.mp4", allow_range=True)
 
+        if sub == "/source-plan-load" and self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                raise gateway.Failure("请求类型须为 application/json。", 415)
+            length = self.read_content_length(64 * 1024)
+            raw_body = self.read_exact(length)
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise gateway.Failure("请求内容不是有效的 JSON。", 400) from None
+            if not isinstance(parsed, dict):
+                raise gateway.Failure("请求内容必须是 JSON 对象。", 400)
+            project_id = parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else ""
+            cached = source_planner.load_project_source_plan(self.server.storage.projects_root, project_id)
+            if cached is None:
+                return self.json({"found": False})
+            return self.json({"found": True, "plan": cached})
+
         if sub == "/source-plan" and self.command == "POST":
             if self.headers.get_content_type() != "application/json":
                 raise gateway.Failure("请求类型须为 application/json。", 415)
@@ -487,8 +504,15 @@ class Handler(SimpleHTTPRequestHandler):
             if not isinstance(parsed, dict):
                 raise gateway.Failure("请求内容必须是 JSON 对象。", 400)
             title = parsed.get("title") if isinstance(parsed.get("title"), str) and parsed.get("title").strip() else "FilmCraft 工程"
+            project_id = parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else ""
+            mode = parsed.get("mode") if isinstance(parsed.get("mode"), str) else "fresh"
             text = parsed.get("text") if isinstance(parsed.get("text"), str) else ""
             transcribed_srt = ""
+            if not text.strip() and project_id:
+                cached = source_planner.load_project_source_plan(self.server.storage.projects_root, project_id)
+                if cached and isinstance(cached.get("transcribed_srt"), str) and cached["transcribed_srt"].strip():
+                    transcribed_srt = cached["transcribed_srt"]
+                    text = transcribed_srt
             if not text.strip():
                 segments = parsed.get("segments")
                 range_start_ms = parsed.get("range_start_ms")
@@ -502,7 +526,14 @@ class Handler(SimpleHTTPRequestHandler):
                     range_end_ms,
                 )
                 text = transcribed_srt
-            plan = source_planner.generate_source_plan(title, text, transcribed_srt=transcribed_srt)
+            plan = source_planner.generate_source_plan(
+                title,
+                text,
+                transcribed_srt=transcribed_srt,
+                project_id=project_id,
+                projects_dir=self.server.storage.projects_root,
+                mode=mode,
+            )
             return self.json(plan)
 
         if sub == "/media-search" and self.command == "POST":

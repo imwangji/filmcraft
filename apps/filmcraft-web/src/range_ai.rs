@@ -37,6 +37,7 @@ async fn request_packaging_analyzer(endpoint: &str, body: Value, language: Langu
         "analyze" => "/api/v1/packaging-analyzer/analyze",
         "analyze-range" => "/api/v1/packaging-analyzer/analyze-range",
         "source-plan" => "/api/v1/packaging-analyzer/source-plan",
+        "source-plan-load" => "/api/v1/packaging-analyzer/source-plan-load",
         "media-search" => "/api/v1/packaging-analyzer/media-search",
         "media-download" => "/api/v1/packaging-analyzer/media-download",
         "media-downloads" => "/api/v1/packaging-analyzer/media-downloads",

@@ -905,6 +905,106 @@ class ServerApiTests(unittest.TestCase):
             self.assertAlmostEqual(doc["clips"][0]["shots"][0]["score"], 0.91)
             self.assertEqual(doc["clips"][1]["shots"][0]["shot_id"], "shot-city-1")
 
+    def test_source_plan_persists_per_project_and_supports_append_and_fresh_reanalysis(self):
+        from unittest import mock as umock
+        import source_planner
+
+        # Create a real server project directory so project_id persistence works end-to-end.
+        status, _, proj_raw = self.request(
+            "POST",
+            "/api/v1/storage/projects",
+            body=json.dumps({"name": "缓存测试工程"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 201)
+        project_id = json.loads(proj_raw)["project"]["id"]
+
+        fake_lib = {"online": True, "url": "http://127.0.0.1:8765", "films_dir": r"Z:\FilmLibrary\Films", "film_count": 1, "films": []}
+        round1 = {
+            "core_themes": ["细胞衰老"],
+            "editor_note": "第一轮策略",
+            "youtube_videos": [{"title": "Kurzgesagt Why Age", "subtitle": "Kurzgesagt", "priority": "must", "scenes_to_clip": "细胞动画", "why": "直观"}],
+            "documentaries": [{"title": "BBC《细胞》", "subtitle": "BBC · 2009", "priority": "must", "scenes_to_clip": "显微分裂", "why": "权威"}],
+            "movies": [{"title": "《超体》(Lucy)", "subtitle": "2014", "priority": "must", "scenes_to_clip": "神经网络", "why": "震撼"}],
+            "public_materials": [{"title": "David Sinclair TED Talk", "subtitle": "TED", "priority": "recommended", "scenes_to_clip": "演讲画面", "why": "背书"}],
+            "broll_videos": [{"title": "实验室显微镜细胞延时 4K", "subtitle": "Pexels · 微距", "priority": "must", "scenes_to_clip": "延时镜头", "why": "百搭空镜"}],
+        }
+        round2_append = {
+            "core_themes": ["AI 制药"],
+            "editor_note": "追加轮次",
+            "youtube_videos": [
+                {"title": "Kurzgesagt Why Age", "subtitle": "dup", "priority": "must"},
+                {"title": "Veritasium DNA Repair", "subtitle": "Veritasium", "priority": "recommended", "scenes_to_clip": "DNA 修复", "why": "补充原理"},
+            ],
+            "documentaries": [],
+            "movies": [{"title": "《千钧一发》(Gattaca)", "subtitle": "1997", "priority": "recommended", "scenes_to_clip": "基因检测", "why": "经典"}],
+            "public_materials": [],
+            "broll_videos": [{"title": "城市深夜车流延时 4K", "subtitle": "航拍", "priority": "recommended", "scenes_to_clip": "时间流逝", "why": "转场"}],
+        }
+
+        seen_prompts = []
+
+        def fake_llm(sys_p, user_p):
+            seen_prompts.append(user_p)
+            return (round1 if len(seen_prompts) == 1 else round2_append), "openai/mock"
+
+        with (
+            umock.patch.object(source_planner, "fetch_local_film_library", return_value=fake_lib),
+            umock.patch.object(source_planner, "_call_llm_for_plan", side_effect=fake_llm),
+        ):
+            # 1. Initially no cached plan
+            status, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/source-plan-load",
+                body=json.dumps({"project_id": project_id}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(json.loads(data)["found"])
+
+            # 2. First fresh analysis -> persisted in project folder
+            status, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/source-plan",
+                body=json.dumps({"title": "缓存测试工程", "project_id": project_id, "mode": "fresh", "text": "细胞衰老与人工智能医学"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200)
+            p1 = json.loads(data)
+            self.assertEqual(p1["analysis_rounds"], 1)
+            self.assertEqual(p1["summary"]["total_recommended"], 5)
+            self.assertEqual(len(p1["broll_videos"]), 1)
+            self.assertTrue((self.projects_dir / project_id / "source_plan.json").is_file())
+
+            # 3. Reopening project reloads the exact persisted plan
+            status, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/source-plan-load",
+                body=json.dumps({"project_id": project_id}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200)
+            loaded = json.loads(data)
+            self.assertTrue(loaded["found"])
+            self.assertEqual(loaded["plan"]["summary"]["total_recommended"], 5)
+
+            # 4. Append analysis passes previous titles to exclude, merges & deduplicates, increments round
+            status, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/source-plan",
+                body=json.dumps({"title": "缓存测试工程", "project_id": project_id, "mode": "append", "text": "细胞衰老与人工智能医学"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200)
+            p2 = json.loads(data)
+            self.assertEqual(p2["analysis_rounds"], 2)
+            self.assertIn("Kurzgesagt Why Age", seen_prompts[1])
+            self.assertEqual(len(p2["youtube_videos"]), 2)
+            self.assertEqual(p2["youtube_videos"][1]["round"], 2)
+            self.assertEqual(len(p2["movies"]), 2)
+            self.assertEqual(len(p2["broll_videos"]), 2)
+            self.assertEqual(p2["summary"]["total_recommended"], 8)
+
 
 if __name__ == "__main__":
     unittest.main()
