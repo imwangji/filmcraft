@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import site
 import subprocess
 import tempfile
 import threading
@@ -28,6 +29,49 @@ SERVER_FILE_RE = re.compile(r"^/server-files/([^/]+)/")
 
 _MODEL_LOCK = threading.Lock()
 _CACHED_MODEL: Any = None
+_CACHED_DEVICE: str = ""
+_DLL_HANDLES: list[Any] = []
+
+
+def _register_nvidia_dll_dirs() -> None:
+    """Register pip-installed nvidia/*/bin directories on Windows so cublas64_12 / cudnn64_9 load."""
+    if os.name != "nt":
+        return
+    roots: list[str] = []
+    try:
+        roots.extend(site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        user_site = site.getusersitepackages()
+        if isinstance(user_site, str):
+            roots.append(user_site)
+    except Exception:
+        pass
+    seen: set[str] = set()
+    path_parts = os.environ.get("PATH", "").split(os.pathsep)
+    added_to_path: list[str] = []
+    for root in roots:
+        nvidia_dir = Path(root) / "nvidia"
+        if not nvidia_dir.is_dir():
+            continue
+        for sub in nvidia_dir.iterdir():
+            bin_dir = sub / "bin"
+            if not bin_dir.is_dir():
+                continue
+            resolved = str(bin_dir.resolve())
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            if hasattr(os, "add_dll_directory"):
+                try:
+                    _DLL_HANDLES.append(os.add_dll_directory(resolved))
+                except OSError:
+                    pass
+            if resolved not in path_parts:
+                added_to_path.append(resolved)
+    if added_to_path:
+        os.environ["PATH"] = os.pathsep.join(added_to_path + path_parts)
 
 
 def format_srt_timestamp(ms: int) -> str:
@@ -149,11 +193,12 @@ def build_ffmpeg_extract_cmd(
     return cmd
 
 
-def _load_whisper_model():
-    global _CACHED_MODEL
+def _load_whisper_model(*, force_cpu: bool = False):
+    global _CACHED_MODEL, _CACHED_DEVICE
     with _MODEL_LOCK:
-        if _CACHED_MODEL is not None:
+        if _CACHED_MODEL is not None and (not force_cpu or _CACHED_DEVICE == "cpu"):
             return _CACHED_MODEL
+        _register_nvidia_dll_dirs()
         try:
             import ctranslate2
             from faster_whisper import WhisperModel
@@ -162,10 +207,11 @@ def _load_whisper_model():
 
         override = os.environ.get("FILMCRAFT_WHISPER_MODEL", "").strip()
         has_cuda = False
-        try:
-            has_cuda = ctranslate2.get_cuda_device_count() > 0
-        except Exception:
-            has_cuda = False
+        if not force_cpu:
+            try:
+                has_cuda = ctranslate2.get_cuda_device_count() > 0
+            except Exception:
+                has_cuda = False
 
         candidates: list[tuple[str, str, str]] = []
         if override:
@@ -188,24 +234,37 @@ def _load_whisper_model():
                     compute_type=compute_type,
                     local_files_only=True,
                 )
+                _CACHED_DEVICE = device
                 return _CACHED_MODEL
             except Exception as exc:
                 last_err = exc
         raise gateway.Failure(f"本机语音识别模型加载失败：{last_err}", 503) from None
 
 
+def _run_transcribe(model: Any, wav_path: Path) -> list[Any]:
+    segments_iter, _info = model.transcribe(
+        str(wav_path),
+        language="zh",
+        vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 400},
+        initial_prompt="以下是普通话口播视频，请使用简体中文和标准标点符号。",
+    )
+    return list(segments_iter)
+
+
 def transcribe_wav_to_srt(wav_path: Path, range_start_ms: int) -> str:
     """Transcribe a 16kHz mono WAV into SRT aligned to `range_start_ms` on the sequence timeline."""
     model = _load_whisper_model()
-    with _MODEL_LOCK:
-        segments_iter, _info = model.transcribe(
-            str(wav_path),
-            language="zh",
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 400},
-            initial_prompt="以下是普通话口播视频，请使用简体中文和标准标点符号。",
-        )
-        items = list(segments_iter)
+    try:
+        with _MODEL_LOCK:
+            items = _run_transcribe(model, wav_path)
+    except RuntimeError:
+        if _CACHED_DEVICE == "cuda":
+            model = _load_whisper_model(force_cpu=True)
+            with _MODEL_LOCK:
+                items = _run_transcribe(model, wav_path)
+        else:
+            raise
 
     entries: list[str] = []
     idx = 0
