@@ -107,6 +107,12 @@ pub struct State {
     download_error: Option<String>,
     last_downloads_poll_sec: f64,
     downloads_initialized: bool,
+    show_cookie_drawer: bool,
+    cookie_input: String,
+    cookies_configured: bool,
+    cookies_count: usize,
+    cookie_pending: Option<Receiver<Result<CookieStatusResponse, String>>>,
+    cookie_error: Option<String>,
     checked_tasks: HashSet<String>,
     expanded_refs: HashSet<String>,
     expanded_details: HashSet<String>,
@@ -202,6 +208,17 @@ pub struct DownloadListResponse {
     pub has_active: bool,
     pub films_dir: String,
     pub cookies_configured: bool,
+    pub cookies_count: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CookieStatusResponse {
+    pub configured: bool,
+    pub entry_count: usize,
+    pub source: String,
+    pub format: String,
+    pub updated_at: u64,
 }
 
 /// A lightweight timeline clip slice inside `[mark_in, mark_out]` sent to the server
@@ -695,6 +712,8 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 app.ai_advice.downloads_pending = None;
                 app.ai_advice.download_jobs = resp.jobs;
                 app.ai_advice.downloads_has_active = resp.has_active;
+                app.ai_advice.cookies_configured = resp.cookies_configured;
+                app.ai_advice.cookies_count = resp.cookies_count;
                 ctx.request_repaint();
             }
             Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
@@ -702,6 +721,41 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
             }
             Err(TryRecvError::Empty) => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
+    }
+
+    if let Some(rx) = &app.ai_advice.cookie_pending {
+        match rx.try_recv() {
+            Ok(Ok(resp)) => {
+                app.ai_advice.cookie_pending = None;
+                app.ai_advice.cookie_error = None;
+                app.ai_advice.cookies_configured = resp.configured;
+                app.ai_advice.cookies_count = resp.entry_count;
+                app.ai_advice.cookie_input.clear();
+                if resp.configured {
+                    app.ai_advice.show_cookie_drawer = false;
+                    app.ui.status = tlf!("Saved YouTube Cookie ({count} entries).", count = resp.entry_count);
+                } else {
+                    app.ui.status = tl!("Cleared saved YouTube Cookie.").to_owned();
+                }
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ai_advice.cookie_pending = None;
+                app.ai_advice.cookie_error = Some(error.clone());
+                app.ui.status = error;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                app.ai_advice.cookie_pending = None;
+                let error = tl!("Cookie configuration request stopped unexpectedly.").to_owned();
+                app.ai_advice.cookie_error = Some(error.clone());
+                app.ui.status = error;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
             }
         }
     }
@@ -2122,9 +2176,42 @@ fn draw_quick_media_downloader(app: &mut FilmcraftApp, ctx: &egui::Context, ui: 
     }
     egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new(tl!("Quick Download to FilmLibrary (YouTube / Talks / Official Trailers / Bilibili)")).font(Tokens::semibold(11.0)).color(t.text),
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(tl!("Quick Download to FilmLibrary (YouTube / Talks / Official Trailers / Bilibili)")).font(Tokens::semibold(11.0)).color(t.text),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let ck_label = if app.ai_advice.cookies_configured {
+                    if app.ai_advice.cookies_count > 0 {
+                        tlf!("Cookie Configured ({count}) ✓", count = app.ai_advice.cookies_count)
+                    } else {
+                        tl!("Cookie Configured ✓").to_owned()
+                    }
+                } else {
+                    tl!("Configure YouTube Cookie").to_owned()
+                };
+                let ck_color = if app.ai_advice.cookies_configured { Color32::from_rgb(16, 185, 129) } else { t.hot_text };
+                let ck_btn = ui.add(
+                    egui::Button::new(RichText::new(&ck_label).size(10.5).color(ck_color))
+                        .fill(if app.ai_advice.show_cookie_drawer { t.control_surface } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if app.ai_advice.cookies_configured { Color32::from_rgba_unmultiplied(16, 185, 129, 120) } else { t.separator },
+                        ))
+                        .corner_radius(4.0),
+                );
+                app.auto.add_response("aiAdvice.media.toggleCookieConfig", &ck_btn, &ck_label);
+                if ck_btn.clicked() {
+                    app.ai_advice.show_cookie_drawer = !app.ai_advice.show_cookie_drawer;
+                    app.ai_advice.cookie_error = None;
+                }
+            });
+        });
+
+        if app.ai_advice.show_cookie_drawer {
+            draw_youtube_cookie_drawer(app, ctx, ui, t);
+        }
+
         ui.add_space(4.0);
         let edit = crate::widgets::accessible_name(
             ui.add(
@@ -2306,6 +2393,12 @@ fn draw_download_queue_card(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mu
                     if retry.clicked() {
                         request_media_download(app, ctx, &job.url, &job.title, &job.category);
                     }
+                    if job.error.contains("Cookie") || job.error.contains("cookie") {
+                        let open_ck = ui.add(egui::Button::new(RichText::new(tl!("Configure Cookie")).size(10.0).color(t.hot_text)).frame(false));
+                        if open_ck.clicked() {
+                            app.ai_advice.show_cookie_drawer = true;
+                        }
+                    }
                 }
             });
             if matches!(job.status.as_str(), "downloading" | "moving") {
@@ -2322,6 +2415,107 @@ fn draw_download_queue_card(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mu
             }
         }
     });
+}
+
+fn draw_youtube_cookie_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
+    ui.add_space(4.0);
+    egui::Frame::NONE.fill(t.panel_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new(tl!(
+                "Paste YouTube Cookie directly here (supports browser F12 Request Header Cookie string, Netscape cookies.txt, or Cookie-Editor JSON). Saved locally only and cleared from input after saving."
+            ))
+            .size(10.5)
+            .color(t.text_dim),
+        );
+        ui.add_space(4.0);
+        let edit = crate::widgets::accessible_name(
+            ui.add(
+                egui::TextEdit::multiline(&mut app.ai_advice.cookie_input)
+                    .id(egui::Id::unique("ai-advice-youtube-cookie-input"))
+                    .desired_rows(3)
+                    .desired_width(ui.available_width())
+                    .hint_text(tl!("Paste Cookie: VISITOR_INFO1_LIVE=...; SID=... or Netscape cookies.txt…"))
+                    .font(Tokens::mono(10.5)),
+            ),
+            tl!("YouTube Cookie input"),
+        );
+        app.auto.add_response("aiAdvice.media.cookieInput", &edit, tl!("YouTube Cookie input"));
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+            let busy = app.ai_advice.cookie_pending.is_some();
+            let can_save = !app.ai_advice.cookie_input.trim().is_empty() && !busy;
+            let save_btn = ui.add_enabled(
+                can_save,
+                egui::Button::new(RichText::new(tl!("Save Cookie")).font(Tokens::semibold(10.5)).color(if can_save { Color32::WHITE } else { t.text_dim }))
+                    .fill(if can_save { t.accent } else { t.field_bg })
+                    .corner_radius(4.0),
+            );
+            app.auto.add_response("aiAdvice.media.saveCookie", &save_btn, tl!("Save Cookie"));
+            if save_btn.clicked() {
+                let raw = app.ai_advice.cookie_input.clone();
+                request_save_cookies(app, ctx, &raw);
+            }
+
+            if app.ai_advice.cookies_configured {
+                let clear_btn = ui.add_enabled(!busy, egui::Button::new(RichText::new(tl!("Clear Saved")).size(10.5)).corner_radius(4.0));
+                app.auto.add_response("aiAdvice.media.clearCookie", &clear_btn, tl!("Clear Saved"));
+                if clear_btn.clicked() {
+                    request_clear_cookies(app, ctx);
+                }
+            }
+
+            let close_btn = ui.add(egui::Button::new(RichText::new(tl!("Hide")).size(10.5).color(t.text_dim)).frame(false));
+            if close_btn.clicked() {
+                app.ai_advice.show_cookie_drawer = false;
+                app.ai_advice.cookie_input.clear();
+            }
+        });
+        if let Some(err) = &app.ai_advice.cookie_error {
+            ui.add_space(3.0);
+            ui.label(RichText::new(err).size(10.5).color(Color32::from_rgb(239, 68, 68)));
+        }
+    });
+}
+
+fn request_save_cookies(app: &mut FilmcraftApp, ctx: &egui::Context, raw_cookies: &str) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        app.ai_advice.cookie_error = Some(tl!("Public video download requires the MAJI TV web server.").to_owned());
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.cookie_error = None;
+    app.ai_advice.cookie_pending = Some(rx);
+    hook(
+        "media-cookies".to_owned(),
+        json!({ "cookies": raw_cookies }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| serde_json::from_value::<CookieStatusResponse>(value).map_err(|e| e.to_string()));
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn request_clear_cookies(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.cookie_error = None;
+    app.ai_advice.cookie_pending = Some(rx);
+    hook(
+        "media-cookies".to_owned(),
+        json!({ "action": "clear" }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| serde_json::from_value::<CookieStatusResponse>(value).map_err(|e| e.to_string()));
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
 }
 
 fn request_media_search(app: &mut FilmcraftApp, ctx: &egui::Context, key: &str, query: &str, limit: usize) {

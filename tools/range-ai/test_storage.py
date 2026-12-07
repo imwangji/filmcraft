@@ -739,7 +739,90 @@ class ServerApiTests(unittest.TestCase):
             ["ERROR: [youtube] xyz: Sign in to confirm you're not a bot."],
             1,
         )
-        self.assertIn("cookies.txt", err)
+        self.assertIn("Cookie", err)
+
+    def test_in_app_youtube_cookies_save_parse_clear_and_redaction(self):
+        from http.cookiejar import MozillaCookieJar
+        import media_downloader
+
+        lib_root = Path(self.tmp.name) / "cookie_filmlib"
+        lib_root.mkdir(parents=True, exist_ok=True)
+        prev_root = os.environ.get("FILMCRAFT_FILM_LIBRARY_ROOT")
+        os.environ["FILMCRAFT_FILM_LIBRARY_ROOT"] = str(lib_root)
+        try:
+            # 1. Initially unconfigured
+            status, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/media-cookies",
+                body=b"{}",
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200)
+            info = json.loads(data)
+            self.assertFalse(info["configured"])
+
+            # 2. Reject invalid garbage
+            status, _, _ = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/media-cookies",
+                body=json.dumps({"cookies": "not a cookie string"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 400)
+
+            # 3. Save raw browser DevTools Cookie header -> converted to valid MozillaCookieJar format
+            secret_token = "SUPER_SECRET_SID_VALUE_98765"
+            status, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/media-cookies",
+                body=json.dumps({"cookies": f"Cookie: VISITOR_INFO1_LIVE=abc123; SID={secret_token}; HSID=def456"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200)
+            saved_text = data.decode("utf-8")
+            self.assertNotIn(secret_token, saved_text, "API response must never echo raw cookie secrets")
+            saved = json.loads(saved_text)
+            self.assertTrue(saved["configured"])
+            self.assertEqual(saved["entry_count"], 3)
+            self.assertEqual(saved["format"], "header")
+
+            # Verify yt-dlp's MozillaCookieJar parses the saved file cleanly
+            jar = MozillaCookieJar(str(lib_root / "Data" / "cookies.txt"))
+            jar.load(ignore_discard=True, ignore_expires=True)
+            names = {c.name for c in jar}
+            self.assertEqual(names, {"VISITOR_INFO1_LIVE", "SID", "HSID"})
+
+            # 4. Save JSON array format
+            json_cookies = json.dumps([
+                {"name": "SAPISID", "value": "val1", "domain": ".youtube.com", "path": "/", "secure": True},
+                {"name": "PREF", "value": "tz=Asia.Shanghai", "domain": ".youtube.com", "path": "/", "secure": True},
+            ])
+            status, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/media-cookies",
+                body=json.dumps({"cookies": json_cookies}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200)
+            saved_json = json.loads(data)
+            self.assertEqual(saved_json["entry_count"], 2)
+            self.assertEqual(saved_json["format"], "json")
+
+            # 5. Clear cookies
+            status, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/media-cookies",
+                body=json.dumps({"action": "clear"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(json.loads(data)["configured"])
+            self.assertFalse((lib_root / "Data" / "cookies.txt").exists())
+        finally:
+            if prev_root is None:
+                os.environ.pop("FILMCRAFT_FILM_LIBRARY_ROOT", None)
+            else:
+                os.environ["FILMCRAFT_FILM_LIBRARY_ROOT"] = prev_root
 
 
 if __name__ == "__main__":

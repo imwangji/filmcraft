@@ -78,13 +78,169 @@ def detect_proxy() -> str:
     return ""
 
 
+COOKIE_ATTR_NAMES = {"path", "domain", "expires", "max-age", "samesite", "secure", "httponly", "priority", "partitioned"}
+COOKIE_FUTURE_EXPIRY = 2147483647
+
+
+def default_cookies_path() -> Path:
+    return library_root() / "Data" / "cookies.txt"
+
+
+def _sanitize_cookie_token(value: str) -> str:
+    return value.replace("\t", "").replace("\r", "").replace("\n", "").strip()
+
+
+def _count_netscape_entries(text: str) -> int:
+    count = 0
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#") and not line.startswith("#HttpOnly_"):
+            continue
+        if len(line.split("\t")) == 7:
+            count += 1
+    return count
+
+
+def parse_and_normalize_cookies(raw_text: str) -> tuple[str, int, str]:
+    """Parse pasted YouTube cookies (Netscape txt, DevTools Cookie header, or JSON array) into Netscape format."""
+    text = (raw_text or "").lstrip("\ufeff").strip()
+    if not text:
+        raise gateway.Failure("请先粘贴浏览器 Cookie 内容后再保存。", 400)
+    if len(text) > 512 * 1024:
+        raise gateway.Failure("Cookie 文本过大（上限 512 KB），请只粘贴 YouTube 相关 Cookie。", 400)
+
+    # Format 1: JSON cookie array (e.g. Cookie-Editor / EditThisCookie export)
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            lines = ["# Netscape HTTP Cookie File", "# Saved via FilmCraft MAJI TV"]
+            count = 0
+            for item in parsed:
+                if not isinstance(item, dict):
+                    continue
+                name = _sanitize_cookie_token(str(item.get("name") or ""))
+                val = _sanitize_cookie_token(str(item.get("value") or ""))
+                if not name:
+                    continue
+                domain = _sanitize_cookie_token(str(item.get("domain") or ".youtube.com")) or ".youtube.com"
+                include_sub = "TRUE" if domain.startswith(".") else "FALSE"
+                path = _sanitize_cookie_token(str(item.get("path") or "/")) or "/"
+                secure = "TRUE" if item.get("secure", True) else "FALSE"
+                exp_raw = item.get("expirationDate", COOKIE_FUTURE_EXPIRY)
+                try:
+                    exp = int(float(exp_raw))
+                    if exp <= 0:
+                        exp = COOKIE_FUTURE_EXPIRY
+                except (TypeError, ValueError):
+                    exp = COOKIE_FUTURE_EXPIRY
+                lines.append(f"{domain}\t{include_sub}\t{path}\t{secure}\t{exp}\t{name}\t{val}")
+                count += 1
+            if count > 0:
+                return "\n".join(lines) + "\n", count, "json"
+
+    # Format 2: Netscape cookies.txt (7 tab-separated columns per line)
+    netscape_lines = ["# Netscape HTTP Cookie File"]
+    netscape_count = 0
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#") and not line.startswith("#HttpOnly_"):
+            continue
+        cols = line.split("\t")
+        if len(cols) == 7 and cols[0] and cols[5]:
+            netscape_lines.append("\t".join(_sanitize_cookie_token(c) for c in cols))
+            netscape_count += 1
+    if netscape_count > 0:
+        return "\n".join(netscape_lines) + "\n", netscape_count, "netscape"
+
+    # Format 3: Raw browser DevTools Cookie header (`Cookie: name=value; name2=value2`)
+    cleaned = re.sub(r"^\s*cookie\s*:\s*", "", text, flags=re.IGNORECASE)
+    header_lines = ["# Netscape HTTP Cookie File", "# Converted from browser Cookie header via FilmCraft MAJI TV"]
+    header_count = 0
+    seen_names: set[str] = set()
+    for part in re.split(r"[;\r\n]+", cleaned):
+        segment = part.strip()
+        if not segment or "=" not in segment:
+            continue
+        name, val = segment.split("=", 1)
+        name = _sanitize_cookie_token(name)
+        val = _sanitize_cookie_token(val)
+        if not name or name.lower() in COOKIE_ATTR_NAMES or name in seen_names:
+            continue
+        if any(ch.isspace() for ch in name):
+            continue
+        seen_names.add(name)
+        header_lines.append(f".youtube.com\tTRUE\t/\tTRUE\t{COOKIE_FUTURE_EXPIRY}\t{name}\t{val}")
+        header_count += 1
+    if header_count > 0:
+        return "\n".join(header_lines) + "\n", header_count, "header"
+
+    raise gateway.Failure(
+        "未识别到有效的 Cookie 内容：请粘贴浏览器 F12 请求头中的 Cookie 字符串、Netscape cookies.txt 或 Cookie-Editor JSON。",
+        400,
+    )
+
+
+def get_cookies_status() -> dict[str, Any]:
+    """Return sanitized YouTube cookie configuration status (never echoes raw cookie values)."""
+    file_override = os.environ.get("FILMCRAFT_YTDLP_COOKIES_FILE", "").strip()
+    if file_override:
+        p = Path(file_override)
+        if p.is_file() and p.stat().st_size > 0:
+            st = p.stat()
+            cnt = _count_netscape_entries(p.read_text(encoding="utf-8", errors="replace"))
+            return {"configured": True, "entry_count": cnt, "source": "env", "updated_at": int(st.st_mtime)}
+    saved = default_cookies_path()
+    if saved.is_file() and saved.stat().st_size > 0:
+        st = saved.stat()
+        cnt = _count_netscape_entries(saved.read_text(encoding="utf-8", errors="replace"))
+        return {"configured": True, "entry_count": cnt, "source": "saved", "updated_at": int(st.st_mtime)}
+    browser = os.environ.get("FILMCRAFT_YTDLP_COOKIES_BROWSER", "").strip()
+    if browser and re.fullmatch(r"[A-Za-z0-9_.:-]+", browser):
+        return {"configured": True, "entry_count": 0, "source": "browser", "updated_at": 0}
+    return {"configured": False, "entry_count": 0, "source": "none", "updated_at": 0}
+
+
+def save_cookies(raw_text: str) -> dict[str, Any]:
+    normalized, count, detected_fmt = parse_and_normalize_cookies(raw_text)
+    target = default_cookies_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".txt.tmp")
+    tmp.write_text(normalized, encoding="utf-8")
+    if os.name != "nt":
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+    os.replace(tmp, target)
+    status = get_cookies_status()
+    status["entry_count"] = count
+    status["format"] = detected_fmt
+    return status
+
+
+def clear_cookies() -> dict[str, Any]:
+    target = default_cookies_path()
+    try:
+        target.unlink(missing_ok=True)
+    except OSError as exc:
+        raise gateway.Failure(f"清空 Cookie 失败：{exc}", 500) from None
+    return get_cookies_status()
+
+
 def cookies_args() -> list[str]:
     file_override = os.environ.get("FILMCRAFT_YTDLP_COOKIES_FILE", "").strip()
     if file_override:
         p = Path(file_override)
         if p.is_file() and p.stat().st_size > 0:
             return ["--cookies", str(p)]
-    default_cookies = library_root() / "Data" / "cookies.txt"
+    default_cookies = default_cookies_path()
     if default_cookies.is_file() and default_cookies.stat().st_size > 0:
         return ["--cookies", str(default_cookies)]
     browser = os.environ.get("FILMCRAFT_YTDLP_COOKIES_BROWSER", "").strip()
@@ -239,11 +395,13 @@ def list_downloads() -> dict[str, Any]:
     with _JOBS_LOCK:
         jobs = [_snapshot_job(_JOBS[jid]) for jid in reversed(_JOB_ORDER) if jid in _JOBS]
     has_active = any(j["status"] in {"queued", "downloading", "moving"} for j in jobs)
+    ck = get_cookies_status()
     return {
         "jobs": jobs,
         "has_active": has_active,
         "films_dir": str(films_dir()),
-        "cookies_configured": bool(cookies_args()),
+        "cookies_configured": ck["configured"],
+        "cookies_count": ck["entry_count"],
     }
 
 
@@ -252,9 +410,8 @@ def _friendly_download_error(stderr_lines: list[str], returncode: int) -> str:
     lower = joined.lower()
     if "sign in to confirm you" in lower or "confirm you're not a bot" in lower or "confirm you’re not a bot" in lower:
         return (
-            "YouTube 代理出口触发账号登录验证：请将已登录 YouTube 的浏览器导出 cookies.txt "
-            "放到 Z:\\FilmLibrary\\Data\\cookies.txt（或设置环境变量 FILMCRAFT_YTDLP_COOKIES_BROWSER=edge）后重试，"
-            "也可直接粘贴 B 站等公开链接下载。"
+            "YouTube 代理出口触发账号登录验证：请点击上方「配置 YouTube Cookie」"
+            "直接粘贴浏览器 Cookie 保存后点「重试」，也可直接粘贴 B 站等公开链接下载。"
         )
     if "unable to download webpage" in lower or "timed out" in lower or "proxyerror" in lower:
         return "下载网络连接失败或超时，请检查本机代理连接状态后重试。"

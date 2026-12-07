@@ -542,6 +542,24 @@ class Handler(SimpleHTTPRequestHandler):
                     self.read_exact(min(length, 16 * 1024))
             return self.json(media_downloader.list_downloads())
 
+        if sub == "/media-cookies" and self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                raise gateway.Failure("请求类型须为 application/json。", 415)
+            length = self.read_content_length(512 * 1024)
+            raw_body = self.read_exact(length)
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise gateway.Failure("请求内容不是有效的 JSON。", 400) from None
+            if not isinstance(parsed, dict):
+                raise gateway.Failure("请求内容必须是 JSON 对象。", 400)
+            action = str(parsed.get("action") or "").strip().lower()
+            if action == "clear":
+                return self.json(media_downloader.clear_cookies())
+            if "cookies" in parsed and isinstance(parsed.get("cookies"), str):
+                return self.json(media_downloader.save_cookies(parsed["cookies"]))
+            return self.json(media_downloader.get_cookies_status())
+
         if sub.startswith("/source-plan/") and sub.endswith(".md") and self.command in {"GET", "HEAD"}:
             plan_id = sub.removeprefix("/source-plan/").removesuffix(".md")
             if not ANALYZER_ID.fullmatch(plan_id):

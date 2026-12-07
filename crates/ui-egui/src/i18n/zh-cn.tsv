@@ -4056,3 +4056,15 @@
 	Public video download requires the MAJI TV web server.	公开视频搜下入库功能需连接 MAJI TV 服务端。
 	Invalid video search response: {error}	视频搜索返回格式无效：{error}
 	Invalid download response: {error}	下载任务返回格式无效：{error}
+	Saved YouTube Cookie ({count} entries).	YouTube Cookie 已保存（共 {count} 条），现在可直接重试下载。
+	Cleared saved YouTube Cookie.	已清空保存的 YouTube Cookie。
+	Cookie configuration request stopped unexpectedly.	Cookie 配置请求意外中断。
+	Cookie Configured ({count}) ✓	Cookie 已配置（{count}）✓
+	Cookie Configured ✓	Cookie 已配置 ✓
+	Configure YouTube Cookie	配置 YouTube Cookie
+	Configure Cookie	配置 Cookie
+	Paste YouTube Cookie directly here (supports browser F12 Request Header Cookie string, Netscape cookies.txt, or Cookie-Editor JSON). Saved locally only and cleared from input after saving.	在此直接粘贴 YouTube Cookie（支持浏览器 F12 请求头中的 Cookie 字符串、Netscape cookies.txt 文本或 Cookie-Editor JSON）；仅保存在本机，保存后自动清空输入框。
+	Paste Cookie: VISITOR_INFO1_LIVE=...; SID=... or Netscape cookies.txt…	直接粘贴 Cookie: VISITOR_INFO1_LIVE=...; SID=... 或 Netscape cookies.txt 文本…
+	YouTube Cookie input	YouTube Cookie 输入框
+	Save Cookie	保存 Cookie
+	Clear Saved	清空已保存
