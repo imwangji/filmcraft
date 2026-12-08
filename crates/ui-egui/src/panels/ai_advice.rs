@@ -71,7 +71,7 @@ impl SourceCategoryTab {
 
     fn id(self) -> &'static str {
         match self {
-            Self::Youtube => "youtube",
+            Self::Youtube => "youtube_videos",
             Self::Documentaries => "documentaries",
             Self::Movies => "movies",
             Self::PublicMaterials => "public_materials",
@@ -4654,7 +4654,7 @@ mod tests {
 
         let job = SourceIngestJob {
             job_id: "j1".into(),
-            card_key: "youtube_videos:0".into(),
+            card_key: format!("{}:0", SourceCategoryTab::Youtube.id()),
             status: "done".into(),
             file_id: "20261208-abc123".into(),
             name: "AlphaFold.mp4".into(),
