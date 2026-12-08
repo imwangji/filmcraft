@@ -4120,3 +4120,33 @@
 	Appended recommended film list: {total} items total (round {rounds}).	追加分析完成：当前共 {total} 项推荐（第 {rounds} 轮）。
 	Recommended film list ready: {total} items.	剪辑推荐片单已就绪：共推荐 {total} 项。
 	AI Assistant	AI 助手
+	In Project ✓	已入工程 ✓
+	Importing media & 720p proxy into project bin…	正在导入素材与 720p 代理到工程素材箱…
+	Open in Source	源监视器打开
+	Saving…	存入中…
+	Save to Library	存入镜头库
+	Close Picker	收起候选
+	Change Video	换一条
+	Get Video	获取视频
+	Subtitle Highlight Cues (click to jump in Source)	字幕高光定位（点击在源监视器跳转）
+	Open clip in Source Monitor and jump to this timestamp	在源监视器打开该视频并跳转到此时间点
+	Configure YouTube Cookie	配置 YouTube Cookie
+	Paste browser Cookie header (F12 -> Network -> Cookie), cookies.txt, or Cookie-Editor JSON:	粘贴浏览器 F12 请求头 Cookie、cookies.txt 或 Cookie-Editor JSON：
+	Paste YouTube cookies here…	在此粘贴 YouTube Cookie…
+	Save Cookie & Retry	保存 Cookie 并重试
+	Downloading…	正在下载…
+	Select a candidate to download (1080p) & import into project	选择候选视频（1080p 下载并导入当前工程）
+	Searching YouTube candidates…	正在搜索 YouTube 候选视频…
+	No matches found. Paste a video URL below to import directly.	未搜到匹配视频，可在下方直接粘贴视频链接导入。
+	Cached Locally	本地已缓存
+	Reuse & Import	复用并导入
+	Download & Import	下载入工程
+	Or paste YouTube / Bilibili URL…	或粘贴 YouTube / B 站链接…
+	Import URL	导入链接
+	AI Assets	AI 素材
+	Server media import hook is unavailable in this build.	当前构建不支持服务端素材直接导入。
+	Candidate search stopped unexpectedly.	候选视频搜索意外中断。
+	Download request stopped unexpectedly.	下载请求意外中断。
+	Imported video into project Media Bin (AI Assets).	视频已自动导入工程素材箱（AI 素材）。
+	Saved video to local FilmLibrary (Z:\FilmLibrary\Films).	已将该视频存入本地镜头库（Z:\FilmLibrary\Films）。
+	Saved YouTube cookies ({count} entries). Retrying download…	已保存 YouTube Cookie（{count} 条），正在重新下载…

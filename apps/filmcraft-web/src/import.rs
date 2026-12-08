@@ -152,6 +152,61 @@ pub async fn import_files(files: Vec<web_sys::File>) -> Value {
     import_entries(entries).await
 }
 
+/// Register an already-staged server media file (and optional 720p proxy), import it into the
+/// requested nested project bin (reusing an existing project item if already imported), and
+/// trigger an immediate server project autosave.
+pub async fn import_server_media_into_bin(req: filmcraft_ui_egui::ServerMediaImport) -> Result<u64, String> {
+    if req.virtual_path.is_empty() || req.file_url.is_empty() || req.bytes == 0 {
+        return Err("服务端媒体信息不完整，无法导入工程。".to_owned());
+    }
+    fs::register_remote(&req.virtual_path, req.file_url.clone(), req.bytes);
+
+    let vpath_check = req.virtual_path.clone();
+    let existing = on_ui(move |w, _| {
+        w.app.session.project.items.values().find_map(|item| match &item.kind {
+            filmcraft_engine::project::ItemKind::Media(clip) => match &clip.media {
+                filmcraft_engine::project::MediaRef::File { path } if path == &vpath_check => Some(item.id.0),
+                _ => None,
+            },
+            _ => None,
+        })
+    })
+    .await;
+
+    let item_id = if let Some(id) = existing {
+        id
+    } else {
+        prewarm(&req.virtual_path, req.bytes).await;
+        let bin_dirs = req.bin_path.clone();
+        let target_bin = on_ui(move |w, _| {
+            let root = w.app.session.project.root.id.0;
+            ensure_bin_path(&mut w.app, root, &bin_dirs)
+        })
+        .await;
+        let res = import_path(req.virtual_path.clone(), target_bin).await?;
+        res.get("items").and_then(Value::as_array).and_then(|arr| arr.first()).and_then(Value::as_u64).ok_or_else(|| {
+            res.get("errors")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| "导入媒体到工程失败。".to_owned())
+        })?
+    };
+
+    if let (Some(p_path), Some(p_url)) = (req.proxy_path.filter(|s| !s.is_empty()), req.proxy_url.filter(|s| !s.is_empty()))
+        && req.proxy_bytes > 0
+    {
+        fs::register_remote(&p_path, p_url.clone(), req.proxy_bytes);
+        crate::proxy_cache::ensure_cached(p_path.clone(), p_url, req.proxy_bytes);
+        prewarm(&p_path, req.proxy_bytes).await;
+        let _ = crate::server_storage::attach_proxy_to_item(item_id, &p_path).await;
+    }
+
+    crate::server_storage::request_immediate_save();
+    Ok(item_id)
+}
+
 /// Import browser files with optional relative folder hierarchies (`dirs` -> nested project bins).
 ///
 /// In MAJI TV server-storage mode, every entry point (double-clicking the Media Bin, Upload Media

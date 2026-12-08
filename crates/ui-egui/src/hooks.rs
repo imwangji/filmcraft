@@ -108,6 +108,8 @@ pub struct HostHooks {
     pub range_ai_media: Option<RangeAiMedia>,
     /// Browser transport for the local AI editing & packaging analyzer proxy.
     pub packaging_analyze: Option<PackagingAnalyzeRequest>,
+    /// Import an already-staged server media file (with optional 720p proxy) into a nested project bin.
+    pub import_server_media: Option<ServerMediaImportFn>,
     /// Server-side project storage transport for the MAJI TV web edition.
     pub server_storage: Option<ServerStorageHooks>,
 }
@@ -120,6 +122,22 @@ pub type PackagingAnalyzeRequest = Box<dyn Fn(String, serde_json::Value, Packagi
 
 /// Callback delivered when an asynchronous server storage request finishes.
 pub type ServerStorageDone<T> = Box<dyn FnOnce(Result<T, String>)>;
+
+/// A server-resident media file (plus optional ready 720p proxy) ready to import directly
+/// into a nested project bin without browser upload.
+#[derive(Clone, Debug, Default)]
+pub struct ServerMediaImport {
+    pub virtual_path: String,
+    pub file_url: String,
+    pub bytes: u64,
+    pub proxy_path: Option<String>,
+    pub proxy_url: Option<String>,
+    pub proxy_bytes: u64,
+    pub bin_path: Vec<String>,
+}
+
+/// Transport hook importing a server-staged file directly into a project bin and returning its `ItemId`.
+pub type ServerMediaImportFn = Box<dyn Fn(ServerMediaImport, ServerStorageDone<u64>)>;
 
 /// Transport hooks for server-backed project listing, creation, opening, upload, deletion,
 /// and original-media caching when toggling out of 720p proxy playback.

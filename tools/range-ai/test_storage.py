@@ -1005,6 +1005,214 @@ class ServerApiTests(unittest.TestCase):
             self.assertEqual(len(p2["broll_videos"]), 2)
             self.assertEqual(p2["summary"]["total_recommended"], 8)
 
+    def test_source_ingest_dedups_extracts_cues_persists_and_promotes_to_library(self):
+        import media_downloader
+        import project_media_ingest
+        import source_planner
+        import time
+        from unittest import mock as umock
+
+        # Create a real project and seed a persisted source_plan.json
+        status, _, data = self.request(
+            "POST",
+            "/api/v1/storage/projects",
+            body=json.dumps({"name": "YouTube入库测试"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 201)
+        project_id = json.loads(data)["project"]["id"]
+
+        films_root = Path(self.tmp.name) / "film_lib_promote"
+        films_root.mkdir(parents=True, exist_ok=True)
+        fake_lib = {"online": True, "url": "http://127.0.0.1:8765", "films_dir": str(films_root), "film_count": 0, "films": []}
+        plan_doc = {
+            "plan_id": "20261208-test",
+            "project_id": project_id,
+            "analysis_rounds": 1,
+            "title": "YouTube入库测试",
+            "youtube_videos": [{
+                "category": "youtube_videos",
+                "title": "AlphaFold Explained",
+                "subtitle": "Kurzgesagt · 科普",
+                "priority": "must",
+                "covered_timecodes": ["00:05:08"],
+                "scenes_to_clip": "AlphaFold protein folding 3D animation",
+                "why": "核心讲解",
+                "search_query": "AlphaFold protein folding",
+                "in_local_library": False,
+                "matched_local_film": "",
+                "round": 1,
+            }],
+            "documentaries": [],
+            "movies": [],
+            "public_materials": [],
+            "broll_videos": [],
+            "summary": {"total_recommended": 1, "in_library_count": 0, "to_download_count": 1},
+        }
+        source_planner.save_project_source_plan(self.projects_dir, project_id, plan_doc)
+
+        sample_srt = (
+            "1\n00:00:12,000 --> 00:00:22,000\nWelcome to our video about biology.\n\n"
+            "2\n00:01:12,000 --> 00:01:28,000\nHere AlphaFold predicts protein folding in 3D animation.\n\n"
+            "3\n00:03:05,000 --> 00:03:20,000\nThanks for watching.\n"
+        )
+        download_calls = []
+
+        def fake_ytdlp(job_id, url, stage_dir):
+            download_calls.append(url)
+            mp4 = stage_dir / "AlphaFold_Explained_[dQw4w9WgXcQ].mp4"
+            mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 64)
+            return mp4, sample_srt
+
+        fake_search = {
+            "query": "AlphaFold protein folding",
+            "count": 1,
+            "results": [{
+                "id": "dQw4w9WgXcQ",
+                "title": "AlphaFold Explained",
+                "channel": "Kurzgesagt",
+                "duration_sec": 480,
+                "duration_tc": "08:00",
+                "view_count": 1000000,
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "source": "youtube",
+            }],
+            "cookies_configured": False,
+        }
+
+        with (
+            umock.patch.dict(os.environ, {"FILMCRAFT_FILM_LIBRARY_DIR": str(films_root)}),
+            umock.patch.object(source_planner, "fetch_local_film_library", return_value=fake_lib),
+            umock.patch.object(source_planner, "_call_llm_for_plan", side_effect=RuntimeError("offline fallback")),
+            umock.patch.object(media_downloader, "search_videos", return_value=fake_search),
+            umock.patch.object(project_media_ingest, "_download_with_ytdlp", side_effect=fake_ytdlp),
+        ):
+            # 1. Search candidates: not yet downloaded
+            status, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/source-candidates",
+                body=json.dumps({"query": "AlphaFold protein folding", "limit": 3}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200)
+            cand_resp = json.loads(data)
+            self.assertEqual(cand_resp["count"], 1)
+            self.assertFalse(cand_resp["results"][0]["already_downloaded"])
+
+            # 2. Enqueue ingest -> downloads once, extracts subtitle highlight cues, persists to source_plan.json
+            status, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/source-ingest",
+                body=json.dumps({
+                    "project_id": project_id,
+                    "card_key": "youtube_videos:0",
+                    "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "title": "AlphaFold Explained",
+                    "scenes_to_clip": "AlphaFold protein folding 3D animation",
+                    "category": "youtube_videos",
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 202)
+            job_id = json.loads(data)["job"]["job_id"]
+
+            finished = None
+            for _ in range(40):
+                st, _, body = self.request(
+                    "POST",
+                    "/api/v1/packaging-analyzer/source-ingest-status",
+                    body=json.dumps({"project_id": project_id}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 200)
+                jobs = json.loads(body)["jobs"]
+                match = next((j for j in jobs if j["job_id"] == job_id), None)
+                if match and match["status"] in {"done", "failed"}:
+                    finished = match
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(finished)
+            self.assertEqual(finished["status"], "done", finished.get("error"))
+            self.assertFalse(finished["reused_cache"])
+            self.assertEqual(len(download_calls), 1)
+            self.assertTrue(finished["virtual_path"].startswith("/server-files/"))
+            self.assertGreaterEqual(len(finished["highlight_cues"]), 1)
+            self.assertEqual(finished["highlight_cues"][0]["timecode"], "01:12")
+
+            # 3. Search candidates again -> now shows already_downloaded == True
+            status, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/source-candidates",
+                body=json.dumps({"query": "AlphaFold protein folding", "limit": 3}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(data)["results"][0]["already_downloaded"])
+
+            # 4. Second ingest for same YouTube ID -> 0s cache reuse, download_calls stays 1!
+            status, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/source-ingest",
+                body=json.dumps({
+                    "project_id": project_id,
+                    "card_key": "youtube_videos:0",
+                    "url": "https://youtu.be/dQw4w9WgXcQ",
+                    "title": "AlphaFold Explained",
+                    "scenes_to_clip": "AlphaFold protein folding 3D animation",
+                    "category": "youtube_videos",
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 202)
+            job2_id = json.loads(data)["job"]["job_id"]
+            finished2 = None
+            for _ in range(40):
+                _, _, body = self.request(
+                    "POST",
+                    "/api/v1/packaging-analyzer/source-ingest-status",
+                    body=json.dumps({"project_id": project_id}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                match = next((j for j in json.loads(body)["jobs"] if j["job_id"] == job2_id), None)
+                if match and match["status"] in {"done", "failed"}:
+                    finished2 = match
+                    break
+                time.sleep(0.05)
+            self.assertEqual(finished2["status"], "done")
+            self.assertTrue(finished2["reused_cache"])
+            self.assertEqual(len(download_calls), 1)
+
+            # 5. Promote to local FilmLibrary -> copies MP4 + SRT atomically and marks in_local_library
+            status, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/source-promote-library",
+                body=json.dumps({
+                    "project_id": project_id,
+                    "card_key": "youtube_videos:0",
+                    "file_id": finished["file_id"],
+                    "category": "youtube_videos",
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200)
+            promoted = json.loads(data)
+            self.assertTrue(promoted["ok"])
+            self.assertTrue(Path(promoted["saved_path"]).is_file())
+            self.assertTrue(Path(promoted["saved_path"]).with_suffix(".srt").is_file())
+
+            # 6. Reload persisted source plan -> has imported_file_id, highlight_cues, AND in_local_library == True
+            status, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/source-plan-load",
+                body=json.dumps({"project_id": project_id}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200)
+            reloaded = json.loads(data)["plan"]["youtube_videos"][0]
+            self.assertEqual(reloaded["imported_file_id"], finished["file_id"])
+            self.assertTrue(reloaded["in_local_library"])
+            self.assertEqual(reloaded["highlight_cues"][0]["timecode"], "01:12")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -93,7 +93,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $filmFontRoot 'NotoSansSC-Medium.otf') -Destination $filmWeb
     Copy-Item -LiteralPath (Join-Path $filmFontRoot 'NotoSansSC-Bold.otf') -Destination $filmWeb
     Copy-Item -LiteralPath (Join-Path $filmFontRoot 'OFL.txt') -Destination (Join-Path $filmStage 'OFL-NotoSansSC.txt')
-    foreach ($filmFile in @('majitv_server.py', 'storage.py', 'proxies.py', 'range_transcribe.py', 'source_planner.py', 'media_downloader.py', 'clip_asset_search.py', 'gateway.py', 'mcp_tools.py')) {
+    foreach ($filmFile in @('majitv_server.py', 'storage.py', 'proxies.py', 'range_transcribe.py', 'source_planner.py', 'media_downloader.py', 'project_media_ingest.py', 'clip_asset_search.py', 'gateway.py', 'mcp_tools.py')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $filmFile) -Destination $filmStage
     }
     foreach ($filmFile in @('NOTICE', 'ATTRIBUTION.md', 'LICENSE-APACHE', 'LICENSE-MIT')) {

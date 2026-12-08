@@ -17,6 +17,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 import clip_asset_search
 import gateway
 import media_downloader
+import project_media_ingest
 import range_transcribe
 import source_planner
 import storage
@@ -535,6 +536,80 @@ class Handler(SimpleHTTPRequestHandler):
                 mode=mode,
             )
             return self.json(plan)
+
+        if sub == "/source-candidates" and self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                raise gateway.Failure("请求类型须为 application/json。", 415)
+            length = self.read_content_length(64 * 1024)
+            raw_body = self.read_exact(length)
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise gateway.Failure("请求内容不是有效的 JSON。", 400) from None
+            if not isinstance(parsed, dict):
+                raise gateway.Failure("请求内容必须是 JSON 对象。", 400)
+            query = parsed.get("query") if isinstance(parsed.get("query"), str) else ""
+            limit = parsed.get("limit", 3)
+            return self.json(project_media_ingest.search_candidates(self.server.storage, query, limit=limit))
+
+        if sub == "/source-ingest" and self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                raise gateway.Failure("请求类型须为 application/json。", 415)
+            length = self.read_content_length(64 * 1024)
+            raw_body = self.read_exact(length)
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise gateway.Failure("请求内容不是有效的 JSON。", 400) from None
+            if not isinstance(parsed, dict):
+                raise gateway.Failure("请求内容必须是 JSON 对象。", 400)
+            result = project_media_ingest.enqueue_project_ingest(
+                self.server.storage,
+                project_id=parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else "",
+                card_key=parsed.get("card_key") if isinstance(parsed.get("card_key"), str) else "",
+                url=parsed.get("url") if isinstance(parsed.get("url"), str) else "",
+                title=parsed.get("title") if isinstance(parsed.get("title"), str) else "",
+                scenes_to_clip=parsed.get("scenes_to_clip") if isinstance(parsed.get("scenes_to_clip"), str) else "",
+                category=parsed.get("category") if isinstance(parsed.get("category"), str) else "youtube_videos",
+            )
+            return self.json(result, 202)
+
+        if sub == "/source-ingest-status" and self.command in {"GET", "POST"}:
+            project_id = ""
+            if self.command == "POST":
+                length = int(self.headers.get("Content-Length") or "0")
+                if length > 0:
+                    raw_body = self.read_exact(min(length, 64 * 1024))
+                    try:
+                        parsed = json.loads(raw_body.decode("utf-8"))
+                        if isinstance(parsed, dict) and isinstance(parsed.get("project_id"), str):
+                            project_id = parsed["project_id"]
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        pass
+            return self.json(project_media_ingest.list_project_ingest_jobs(project_id))
+
+        if sub == "/source-promote-library" and self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                raise gateway.Failure("请求类型须为 application/json。", 415)
+            length = self.read_content_length(64 * 1024)
+            raw_body = self.read_exact(length)
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise gateway.Failure("请求内容不是有效的 JSON。", 400) from None
+            if not isinstance(parsed, dict):
+                raise gateway.Failure("请求内容必须是 JSON 对象。", 400)
+            file_id = parsed.get("file_id") if isinstance(parsed.get("file_id"), str) else ""
+            if not file_id:
+                raise gateway.Failure("缺少要存入镜头库的文件标识。", 400)
+            result = project_media_ingest.promote_to_film_library(
+                self.server.storage,
+                project_id=parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else "",
+                card_key=parsed.get("card_key") if isinstance(parsed.get("card_key"), str) else "",
+                file_id=file_id,
+                category=parsed.get("category") if isinstance(parsed.get("category"), str) else "youtube_videos",
+            )
+            return self.json(result)
 
         if sub == "/media-search" and self.command == "POST":
             if self.headers.get_content_type() != "application/json":

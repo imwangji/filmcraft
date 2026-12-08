@@ -30,6 +30,11 @@ pub(crate) fn install_hooks(app: &mut FilmcraftApp) {
             );
         });
     }));
+    app.hooks.import_server_media = Some(Box::new(|req, done| {
+        spawn_local(async move {
+            done(crate::import::import_server_media_into_bin(req).await);
+        });
+    }));
 }
 
 async fn request_packaging_analyzer(endpoint: &str, body: Value, language: Language) -> Result<Value, JsValue> {
@@ -38,6 +43,10 @@ async fn request_packaging_analyzer(endpoint: &str, body: Value, language: Langu
         "analyze-range" => "/api/v1/packaging-analyzer/analyze-range",
         "source-plan" => "/api/v1/packaging-analyzer/source-plan",
         "source-plan-load" => "/api/v1/packaging-analyzer/source-plan-load",
+        "source-candidates" => "/api/v1/packaging-analyzer/source-candidates",
+        "source-ingest" => "/api/v1/packaging-analyzer/source-ingest",
+        "source-ingest-status" => "/api/v1/packaging-analyzer/source-ingest-status",
+        "source-promote-library" => "/api/v1/packaging-analyzer/source-promote-library",
         "media-search" => "/api/v1/packaging-analyzer/media-search",
         "media-download" => "/api/v1/packaging-analyzer/media-download",
         "media-downloads" => "/api/v1/packaging-analyzer/media-downloads",

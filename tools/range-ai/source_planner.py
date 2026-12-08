@@ -394,8 +394,16 @@ def _refresh_plan_library_matches(doc: dict[str, Any], lib: dict[str, Any]) -> d
             if not isinstance(it, dict):
                 continue
             matched = match_local_film(str(it.get("title") or ""), str(it.get("search_query") or ""), local_films)
-            it["in_local_library"] = matched is not None
-            it["matched_local_film"] = matched or ""
+            if matched is not None:
+                it["in_local_library"] = True
+                it["matched_local_film"] = matched
+            else:
+                prev_rel = str(it.get("matched_local_film") or "").strip()
+                films_root = Path(lib["films_dir"])
+                still_on_disk = bool(prev_rel) and (films_root / prev_rel).is_file()
+                it["in_local_library"] = still_on_disk
+                if not still_on_disk:
+                    it["matched_local_film"] = ""
             it.setdefault("round", 1)
         doc[cat] = items
         total += len(items)

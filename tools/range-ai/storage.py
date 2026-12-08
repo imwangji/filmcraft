@@ -452,6 +452,48 @@ class Storage:
             "proxy": proxy_status,
         }
 
+    def ingest_local_file(self, source_path: Path, filename: str | None = None, *, move: bool = False) -> dict:
+        """Register an already-staged local server file into `files_root` and trigger 720p proxy generation."""
+        src = Path(source_path).resolve()
+        if not src.is_file():
+            raise gateway.Failure("本地媒体文件不存在，无法导入。", 404)
+        size = src.stat().st_size
+        if size <= 0:
+            raise gateway.Failure("媒体文件为空。", 400)
+        if size > self.max_upload_bytes:
+            limit_mb = self.max_upload_bytes // (1024 * 1024)
+            raise gateway.Failure(f"媒体文件超出了大小上限（{limit_mb} MB）。", 413)
+        clean_name = sanitize_filename(filename or src.name)
+        file_id = new_id()
+        folder = self._file_dir(file_id)
+        folder.mkdir(parents=True, exist_ok=False)
+        target = folder / clean_name
+        tmp = folder / f".ingest-{secrets.token_hex(6)}.tmp"
+        try:
+            if move:
+                try:
+                    os.replace(src, target)
+                except OSError:
+                    shutil.copy2(src, tmp)
+                    os.replace(tmp, target)
+                    src.unlink(missing_ok=True)
+            else:
+                shutil.copy2(src, tmp)
+                os.replace(tmp, target)
+        except OSError:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise gateway.Failure("导入本地媒体文件到服务器存储失败。", 500) from None
+        proxy_status = self.proxies.ensure(file_id, target, clean_name)
+        return {
+            "id": file_id,
+            "name": clean_name,
+            "path": virtual_file_path(file_id, clean_name),
+            "url": file_api_url(file_id, clean_name),
+            "bytes": target.stat().st_size,
+            "updated_at": utc_now(),
+            "proxy": proxy_status,
+        }
+
     def get_proxy_status(self, file_id: str) -> dict:
         source_name = None
         try:
