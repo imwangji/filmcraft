@@ -110,7 +110,7 @@ impl PanelKind {
             PanelKind::ReferenceMonitor => "Reference Monitor",
             PanelKind::Timecode => "Timecode",
             PanelKind::ProjectNotes => "Project Notes",
-            PanelKind::AiAdvice => "AI Editing Advice",
+            PanelKind::AiAdvice => "AI Assistant",
         }
     }
     pub fn id(self) -> String {
@@ -124,7 +124,7 @@ impl PanelKind {
         if n == "videoscopes" || n == "lumetriscopes" {
             return Some(PanelKind::LumetriScopes);
         }
-        if n == "aiadvice" || n == "aieditingadvice" {
+        if n == "aiadvice" || n == "aieditingadvice" || n == "aiassistant" {
             return Some(PanelKind::AiAdvice);
         }
         Self::ALL.iter().copied().find(|p| format!("{p:?}").to_ascii_lowercase() == n || p.title().to_ascii_lowercase().replace(' ', "") == n)
@@ -689,7 +689,11 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
             hsplit(
                 Ratio(0.5),
                 tabs(&[Source, EffectControls, AudioClipMixer, Metadata, LumetriScopes, Text], 0),
-                hsplit(Ratio(0.6), tabs(&[Program], 0), tabs(&[LumetriColor, EssentialGraphics, EssentialSound, TextToSpeech, Properties, AudioTrackMixer], 0)),
+                hsplit(
+                    Ratio(0.6),
+                    tabs(&[Program], 0),
+                    tabs(&[AiAdvice, LumetriColor, EssentialGraphics, EssentialSound, TextToSpeech, Properties, AudioTrackMixer], 0),
+                ),
             ),
             hsplit(Ratio(0.26), tabs(&[Project, MediaBrowser, Libraries, Info, Effects, Markers, History], 0), bottom_editing()),
         ),
@@ -700,7 +704,7 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
             hsplit(
                 Ratio(0.72),
                 hsplit(Ratio(0.5), tabs(&[Source, EffectControls, AudioClipMixer, Metadata], 0), tabs(&[Program], 0)),
-                tabs(&[Properties, EssentialGraphics, Text], 0),
+                tabs(&[AiAdvice, Properties, EssentialGraphics, Text], 0),
             ),
             hsplit(Ratio(0.29), tabs(&[Project, MediaBrowser, Libraries, Info, Effects, Markers, History], 0), bottom_editing()),
         ),
@@ -1350,5 +1354,16 @@ mod naming_tests {
             let loaded: PanelKind = serde_json::from_value(saved).unwrap();
             assert_eq!(loaded, panel);
         }
+    }
+
+    #[test]
+    fn ai_assistant_panel_keeps_aliases_and_is_visible_by_default() {
+        use super::{LayoutExt, workspace};
+        assert_eq!(PanelKind::AiAdvice.title(), "AI Assistant");
+        for name in ["AI Assistant", "AI Editing Advice", "AiAdvice"] {
+            assert_eq!(PanelKind::from_name(name), Some(PanelKind::AiAdvice));
+        }
+        let editing = workspace("Editing");
+        assert!(editing.is_visible(PanelKind::AiAdvice), "AI Assistant must be visible and active by default in Editing workspace");
     }
 }

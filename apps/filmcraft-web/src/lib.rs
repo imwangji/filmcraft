@@ -274,6 +274,7 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
                     app.session.media.set_use_proxies(true);
                     server_storage::install_hooks(&mut app);
                     server_storage::install_unload_flush();
+                    app.show_panel(filmcraft_ui_egui::dock::PanelKind::AiAdvice);
                     if !recovered_opened {
                         app.server_projects.open = true;
                     }

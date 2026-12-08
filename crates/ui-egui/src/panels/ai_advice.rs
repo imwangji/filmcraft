@@ -1170,7 +1170,7 @@ fn draw_empty_state(app: &mut FilmcraftApp, _ctx: &egui::Context, ui: &mut egui:
         .corner_radius(6.0)
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
-            ui.label(RichText::new(tl!("AI Editing Advice")).font(Tokens::semibold(13.5)).color(t.text));
+            ui.label(RichText::new(tl!("AI Assistant")).font(Tokens::semibold(13.5)).color(t.text));
             ui.add_space(4.0);
             ui.label(
                 RichText::new(tl!(
