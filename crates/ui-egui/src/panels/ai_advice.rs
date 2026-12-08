@@ -46,6 +46,7 @@ enum TopTab {
     #[default]
     IoAnalysis,
     RecommendedSources,
+    AgentHub,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -179,12 +180,51 @@ pub struct State {
     ingest_poll_pending: Option<Receiver<Result<Vec<SourceIngestJob>, String>>>,
     ingest_last_poll_secs: f64,
     imported_job_ids: HashSet<String>,
-    pending_project_imports: VecDeque<SourceIngestJob>,
-    project_import_pending: Option<(String, Option<f64>, Receiver<Result<u64, String>>)>,
+    pending_project_imports: VecDeque<PendingProjectImport>,
+    project_import_pending: Option<(String, PostImportAction, Receiver<Result<u64, String>>)>,
     promote_pending: Option<(String, Receiver<Result<String, String>>)>,
     cookie_drawer_card: Option<String>,
     cookie_input: String,
     cookie_save_pending: Option<(String, String, Receiver<Result<usize, String>>)>,
+    ia_open_card: Option<String>,
+    ia_by_card: BTreeMap<String, Vec<VideoCandidate>>,
+    ia_loading_card: Option<String>,
+    ia_pending: Option<(String, Receiver<Result<Vec<VideoCandidate>, String>>)>,
+    ia_error: Option<(String, String)>,
+    watch_status: Option<WatchFolderStatus>,
+    watch_pending: Option<Receiver<Result<WatchFolderStatus, String>>>,
+    watch_last_poll_secs: f64,
+    watch_imported_ids: HashSet<String>,
+    watch_initialized: bool,
+    lib_open_card: Option<String>,
+    lib_shots_by_card: BTreeMap<String, Vec<LibraryShotHit>>,
+    lib_loading_card: Option<String>,
+    lib_search_pending: Option<(String, Receiver<Result<Vec<LibraryShotHit>, String>>)>,
+    lib_search_error: Option<(String, String)>,
+    lib_shot_ingest_busy: Option<String>,
+    lib_shot_ingest_pending: Option<(String, bool, Option<Tick>, Receiver<Result<LibraryShotIngestResult, String>>)>,
+    agent_hub_initialized: bool,
+    mcp_servers: Vec<McpServerInfo>,
+    mcp_config_found: bool,
+    mcp_servers_pending: Option<Receiver<Result<(Vec<McpServerInfo>, bool), String>>>,
+    mcp_selected_server: String,
+    mcp_tools_by_server: BTreeMap<String, Vec<McpToolInfo>>,
+    mcp_tools_loading: Option<String>,
+    mcp_tools_pending: Option<(String, Receiver<Result<Vec<McpToolInfo>, String>>)>,
+    mcp_selected_tool: String,
+    mcp_query_input: String,
+    mcp_call_pending: Option<Receiver<Result<McpCallResult, String>>>,
+    mcp_last_result: Option<McpCallResult>,
+    mcp_error: Option<String>,
+    agent_selected: String,
+    agent_skip_context: bool,
+    agent_prompt_input: String,
+    agent_available: AgentAvailability,
+    agent_tasks: Vec<AgentTask>,
+    agent_dispatch_pending: Option<Receiver<Result<AgentTask, String>>>,
+    agent_poll_pending: Option<Receiver<Result<AgentTasksResponse, String>>>,
+    agent_last_poll_secs: f64,
+    agent_error: Option<String>,
     assets_doc: Option<ClipAssetSearchDoc>,
     assets_pending: Option<Receiver<Result<ClipAssetSearchDoc, String>>>,
     assets_error: Option<String>,
@@ -237,6 +277,19 @@ pub struct HighlightCue {
     pub label: String,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PostImportAction {
+    None,
+    OpenInSource(Option<f64>),
+    PlaceOnV2(Option<Tick>),
+}
+
+struct PendingProjectImport {
+    card_key: String,
+    req: crate::hooks::ServerMediaImport,
+    post_action: PostImportAction,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct VideoCandidate {
@@ -246,8 +299,108 @@ pub struct VideoCandidate {
     pub duration_sec: u64,
     pub duration_tc: String,
     pub view_count: u64,
+    pub size_mb: f64,
     pub url: String,
+    pub page_url: String,
+    pub source: String,
     pub already_downloaded: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WatchFolderItem {
+    pub watch_id: String,
+    pub project_id: String,
+    pub file_id: String,
+    pub name: String,
+    pub virtual_path: String,
+    pub file_url: String,
+    pub bytes: u64,
+    pub proxy_path: String,
+    pub proxy_url: String,
+    pub proxy_bytes: u64,
+    pub ingested_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WatchFolderStatus {
+    pub enabled: bool,
+    pub folder: String,
+    pub project_id: String,
+    pub ingested_count: usize,
+    pub items: Vec<WatchFolderItem>,
+    pub last_error: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct LibraryShotIngestResult {
+    pub shot_id: String,
+    pub reused_cache: bool,
+    pub file_id: String,
+    pub name: String,
+    pub virtual_path: String,
+    pub file_url: String,
+    pub bytes: u64,
+    pub proxy_path: String,
+    pub proxy_url: String,
+    pub proxy_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct McpServerInfo {
+    pub name: String,
+    pub transport: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct McpToolInfo {
+    pub name: String,
+    pub description: String,
+    pub param_names: Vec<String>,
+    pub required_params: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct McpCallResult {
+    pub ok: bool,
+    pub server: String,
+    pub tool: String,
+    pub is_error: bool,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct AgentAvailability {
+    pub agy: bool,
+    pub codex: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct AgentTask {
+    pub task_id: String,
+    pub project_id: String,
+    pub agent: String,
+    pub prompt: String,
+    pub status: String,
+    pub elapsed_sec: f64,
+    pub output: String,
+    pub error: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct AgentTasksResponse {
+    pub tasks: Vec<AgentTask>,
+    pub has_active: bool,
+    pub available_agents: AgentAvailability,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -962,6 +1115,7 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
     }
 
     poll_source_ingest_tasks(app, ctx);
+    poll_integrations_and_agents(app, ctx);
 }
 
 /// Draw the AI Editing Advice panel body.
@@ -983,6 +1137,10 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
     if app.ai_advice.top_tab == TopTab::RecommendedSources {
         draw_recommended_sources_view(app, &ctx, &mut child, &t);
+        return;
+    }
+    if app.ai_advice.top_tab == TopTab::AgentHub {
+        draw_agent_hub_view(app, &ctx, &mut child, &t);
         return;
     }
 
@@ -1038,10 +1196,11 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 fn draw_top_tabs_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let source_total = app.ai_advice.source_plan.as_ref().map_or(0, |p| p.summary.total_recommended);
     let source_busy = app.ai_advice.source_pending.is_some();
+    let agent_busy = app.ai_advice.agent_tasks.iter().any(|tk| matches!(tk.status.as_str(), "queued" | "running")) || app.ai_advice.mcp_call_pending.is_some();
 
     egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(7.0).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
         let avail_w = ui.available_width();
-        let seg_w = ((avail_w - 4.0) / 2.0).max(80.0);
+        let seg_w = ((avail_w - 8.0) / 3.0).max(58.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let src_label = if source_busy {
@@ -1051,13 +1210,17 @@ fn draw_top_tabs_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             } else {
                 tl!("Recommended Film List").to_owned()
             };
-            let tabs =
-                [(TopTab::IoAnalysis, "aiAdvice.topTab.io", tl!("Analyze I/O").to_owned()), (TopTab::RecommendedSources, "aiAdvice.topTab.sources", src_label)];
+            let agent_label = if agent_busy { tl!("Agent Dispatch · …").to_owned() } else { tl!("Agent Dispatch").to_owned() };
+            let tabs = [
+                (TopTab::IoAnalysis, "aiAdvice.topTab.io", tl!("Analyze I/O").to_owned()),
+                (TopTab::RecommendedSources, "aiAdvice.topTab.sources", src_label),
+                (TopTab::AgentHub, "aiAdvice.topTab.agents", agent_label),
+            ];
             for (kind, auto_id, label) in tabs {
                 let active = app.ai_advice.top_tab == kind;
                 let btn = ui.add_sized(
                     egui::vec2(seg_w, 28.0),
-                    egui::Button::new(RichText::new(&label).font(if active { Tokens::semibold(12.0) } else { Tokens::ui(12.0) }).color(if active {
+                    egui::Button::new(RichText::new(&label).font(if active { Tokens::semibold(11.5) } else { Tokens::ui(11.5) }).color(if active {
                         t.text
                     } else {
                         t.text_dim
@@ -2383,19 +2546,46 @@ fn draw_library_shot_card(
         }
 
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+            let shot_busy = app.ai_advice.lib_shot_ingest_busy.as_deref() == Some(shot.shot_id.as_str());
+            let any_shot_busy = app.ai_advice.lib_shot_ingest_pending.is_some();
+            let place_label = if shot_busy { tl!("Importing…") } else { tl!("Place on V2") };
+            let place_btn = ui.add_enabled(
+                !any_shot_busy && app.session.active_sequence().is_some(),
+                egui::Button::new(RichText::new(place_label).font(Tokens::semibold(10.5)).color(if any_shot_busy { t.text_dim } else { Color32::WHITE }))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .fill(if any_shot_busy { t.field_bg } else { t.accent })
+                    .corner_radius(3.0),
+            );
+            app.auto.add_response(&format!("aiAdvice.shot.{clip_idx}.{shot_idx}.placeV2"), &place_btn, place_label);
+            if place_btn.clicked() {
+                request_library_shot_ingest(app, ctx, shot, true, Some(ms_to_tick(clip_start_ms)));
+            }
+
+            let imp_btn = ui.add_enabled(
+                !any_shot_busy,
+                egui::Button::new(RichText::new(tl!("Import to Bin")).size(10.5).color(t.text))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .fill(t.control_surface)
+                    .stroke(Stroke::new(1.0, t.field_border))
+                    .corner_radius(3.0),
+            );
+            app.auto.add_response(&format!("aiAdvice.shot.{clip_idx}.{shot_idx}.importBin"), &imp_btn, tl!("Import to Bin"));
+            if imp_btn.clicked() {
+                request_library_shot_ingest(app, ctx, shot, false, None);
+            }
+
             if !shot.clip_url.is_empty() {
-                let prev = ui.add(egui::Button::new(RichText::new(tl!("Preview Shot")).size(10.5).color(Color32::WHITE)).fill(t.accent).corner_radius(3.0));
+                let prev = ui.add(
+                    egui::Button::new(RichText::new(tl!("Preview Shot")).size(10.5).color(t.text_dim))
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .fill(t.app_bg)
+                        .stroke(Stroke::new(1.0, t.separator))
+                        .corner_radius(3.0),
+                );
                 app.auto.add_response(&format!("aiAdvice.shot.{clip_idx}.{shot_idx}.preview"), &prev, tl!("Preview Shot"));
                 if prev.clicked() {
                     crate::links::open(app, ctx, &shot.clip_url);
-                }
-            }
-            if !shot.download_url.is_empty() {
-                let dl = ui.add(egui::Button::new(RichText::new(tl!("Download Clip")).size(10.5)).corner_radius(3.0));
-                app.auto.add_response(&format!("aiAdvice.shot.{clip_idx}.{shot_idx}.download"), &dl, tl!("Download Clip"));
-                if dl.clicked() {
-                    crate::links::open(app, ctx, &shot.download_url);
                 }
             }
             let jump = ui.add(egui::Button::new(RichText::new(tl!("Jump to Clip")).size(10.5).color(t.hot_text)).frame(false));
@@ -2520,6 +2710,11 @@ fn draw_recommended_sources_view(app: &mut FilmcraftApp, ctx: &egui::Context, ui
     // 1-click batch download strip for YouTube Videos / Public Materials
     if matches!(active_cat, SourceCategoryTab::Youtube | SourceCategoryTab::PublicMaterials) && !items.is_empty() {
         draw_category_batch_download_bar(app, ctx, ui, t, active_cat.id(), items);
+    }
+
+    // Storyblocks / Browser Downloads auto-ingest watch bar for B-Roll Videos
+    if active_cat == SourceCategoryTab::BrollVideos {
+        draw_broll_watch_folder_bar(app, ctx, ui, t);
     }
 
     let scroll_h = ui.available_height().max(80.0);
@@ -2704,6 +2899,7 @@ fn draw_source_recommendation_card(
 
             if supports_direct_ingest {
                 let picker_open = app.ai_advice.candidates_open_card.as_deref() == Some(card_key.as_str());
+                let ia_open = app.ai_advice.ia_open_card.as_deref() == Some(card_key.as_str());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
                     if is_imported {
@@ -2749,6 +2945,7 @@ fn draw_source_recommendation_card(
                         );
                         app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.swap"), &swap, swap_label);
                         if swap.clicked() {
+                            app.ai_advice.ia_open_card = None;
                             toggle_candidate_picker(app, ctx, &card_key, query);
                         }
                     } else {
@@ -2767,6 +2964,7 @@ fn draw_source_recommendation_card(
                         app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.quickDownload"), &dl_now, tl!("One-Click Download"));
                         if dl_now.clicked() {
                             app.ai_advice.candidates_open_card = None;
+                            app.ai_advice.ia_open_card = None;
                             start_source_ingest(app, ctx, (&card_key, cat_id), ("", query), &item.title, &item.scenes_to_clip);
                         }
 
@@ -2782,7 +2980,26 @@ fn draw_source_recommendation_card(
                         );
                         app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.getVideo"), &get_btn, btn_label);
                         if get_btn.clicked() {
+                            app.ai_advice.ia_open_card = None;
                             toggle_candidate_picker(app, ctx, &card_key, query);
+                        }
+                    }
+
+                    if cat_id == "public_materials" {
+                        let ia_label = if ia_open { tl!("Close IA") } else { tl!("Search IA Archive") };
+                        let ia_btn = ui.add_enabled(
+                            !job_active,
+                            egui::Button::new(RichText::new(ia_label).size(10.5).color(Color32::from_rgb(16, 185, 129)))
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .min_size(egui::vec2(0.0, 23.0))
+                                .fill(t.app_bg)
+                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 185, 129, 120)))
+                                .corner_radius(4.0),
+                        );
+                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.iaSearch"), &ia_btn, ia_label);
+                        if ia_btn.clicked() {
+                            app.ai_advice.candidates_open_card = None;
+                            toggle_ia_drawer(app, ctx, &card_key, query);
                         }
                     }
 
@@ -2805,6 +3022,84 @@ fn draw_source_recommendation_card(
 
                 if picker_open {
                     draw_card_candidate_drawer(app, ctx, ui, t, (&card_key, cat_id), item);
+                }
+                if ia_open {
+                    draw_card_ia_drawer(app, ctx, ui, t, &card_key, item);
+                }
+            } else if cat_id == "broll_videos" {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+                    let sb_btn = ui.add(
+                        egui::Button::new(RichText::new(tl!("Search on Storyblocks")).font(Tokens::semibold(10.5)).color(Color32::WHITE))
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .min_size(egui::vec2(0.0, 23.0))
+                            .fill(Color32::from_rgb(217, 119, 6))
+                            .corner_radius(4.0),
+                    );
+                    app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.storyblocks"), &sb_btn, tl!("Search on Storyblocks"));
+                    if sb_btn.on_hover_text(query).clicked() {
+                        let url = storyblocks_search_url(query);
+                        crate::links::open(app, ctx, &url);
+                    }
+                    if !query.is_empty() {
+                        let copy_btn = ui.add(
+                            egui::Button::new(RichText::new(tl!("Copy Query")).size(10.5).color(t.text_dim))
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .min_size(egui::vec2(0.0, 23.0))
+                                .fill(t.app_bg)
+                                .stroke(Stroke::new(1.0, t.separator))
+                                .corner_radius(4.0),
+                        );
+                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.copy"), &copy_btn, tl!("Copy Query"));
+                        if copy_btn.on_hover_text(query).clicked() {
+                            ctx.copy_text(query.to_owned());
+                            app.ui.status = tlf!("Copied search term: {term}", term = query);
+                        }
+                    }
+                });
+            } else if matches!(cat_id, "movies" | "documentaries") {
+                let lib_open = app.ai_advice.lib_open_card.as_deref() == Some(card_key.as_str());
+                let lib_query = if !item.scenes_to_clip.trim().is_empty() { item.scenes_to_clip.as_str() } else { query };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+                    let lib_label = if lib_open { tl!("Close FilmLibrary") } else { tl!("Search FilmLibrary") };
+                    let lib_btn = ui.add(
+                        egui::Button::new(RichText::new(lib_label).font(Tokens::semibold(10.5)).color(if item.in_local_library {
+                            Color32::WHITE
+                        } else {
+                            t.text
+                        }))
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .min_size(egui::vec2(0.0, 23.0))
+                        .fill(if item.in_local_library { Color32::from_rgb(16, 185, 129) } else { t.app_bg })
+                        .stroke(if item.in_local_library { Stroke::NONE } else { Stroke::new(1.0, t.field_border) })
+                        .corner_radius(4.0),
+                    );
+                    app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.libSearch"), &lib_btn, lib_label);
+                    if lib_btn.clicked() {
+                        toggle_library_shots_drawer(app, ctx, &card_key, lib_query, &item.matched_local_film);
+                    }
+
+                    if !query.is_empty() {
+                        let copy_btn = ui.add(
+                            egui::Button::new(RichText::new(tl!("Copy Query")).size(10.5).color(t.text_dim))
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .min_size(egui::vec2(0.0, 23.0))
+                                .fill(t.app_bg)
+                                .stroke(Stroke::new(1.0, t.separator))
+                                .corner_radius(4.0),
+                        );
+                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.copy"), &copy_btn, tl!("Copy Query"));
+                        if copy_btn.on_hover_text(query).clicked() {
+                            ctx.copy_text(query.to_owned());
+                            app.ui.status = tlf!("Copied search term: {term}", term = query);
+                        }
+                    }
+                });
+
+                if lib_open {
+                    let target_tick = item.covered_timecodes.first().and_then(|tc| parse_tc_start_ms(tc)).map(ms_to_tick);
+                    draw_card_library_shots_drawer(app, ctx, ui, t, &card_key, target_tick);
                 }
             } else if !query.is_empty() {
                 ui.horizontal(|ui| {
@@ -3145,6 +3440,18 @@ fn sync_project_source_plan_cache(app: &mut FilmcraftApp, ctx: &egui::Context) {
     app.ai_advice.project_import_pending = None;
     app.ai_advice.promote_pending = None;
     app.ai_advice.cookie_drawer_card = None;
+    app.ai_advice.ia_open_card = None;
+    app.ai_advice.ia_by_card.clear();
+    app.ai_advice.ia_loading_card = None;
+    app.ai_advice.ia_pending = None;
+    app.ai_advice.ia_error = None;
+    app.ai_advice.lib_open_card = None;
+    app.ai_advice.lib_shots_by_card.clear();
+    app.ai_advice.lib_loading_card = None;
+    app.ai_advice.lib_search_pending = None;
+    app.ai_advice.lib_search_error = None;
+    app.ai_advice.watch_initialized = false;
+    app.ai_advice.watch_imported_ids.clear();
 
     let Some(pid) = project_id else {
         return;
@@ -3436,18 +3743,29 @@ fn find_project_item_by_path(session: &filmcraft_engine::Session, virtual_path: 
 }
 
 fn bin_path_for_category(cat_id: &str) -> Vec<String> {
-    let sub = if cat_id == "public_materials" { tl!("Public Materials") } else { tl!("YouTube Videos") };
+    let sub = match cat_id {
+        "public_materials" => tl!("Public Materials"),
+        "broll_videos" => tl!("B-Roll Videos"),
+        "film_library" => tl!("FilmLibrary"),
+        _ => tl!("YouTube Videos"),
+    };
     vec![tl!("AI Assets").to_owned(), sub.to_owned()]
 }
 
-fn trigger_project_media_import(app: &mut FilmcraftApp, ctx: &egui::Context, card_key: &str, req: crate::hooks::ServerMediaImport, open_seek: Option<f64>) {
+fn trigger_project_media_import(
+    app: &mut FilmcraftApp,
+    ctx: &egui::Context,
+    card_key: &str,
+    req: crate::hooks::ServerMediaImport,
+    post_action: PostImportAction,
+) {
     let Some(hook) = &app.hooks.import_server_media else {
         app.ui.status = tl!("Server media import hook is unavailable in this build.").to_owned();
         return;
     };
     let (tx, rx) = mpsc::channel();
     let ctx_clone = ctx.clone();
-    app.ai_advice.project_import_pending = Some((card_key.to_owned(), open_seek, rx));
+    app.ai_advice.project_import_pending = Some((card_key.to_owned(), post_action, rx));
     hook(
         req,
         Box::new(move |result| {
@@ -3485,7 +3803,7 @@ fn open_imported_item_in_source(app: &mut FilmcraftApp, ctx: &egui::Context, car
             proxy_bytes: item.imported_proxy_bytes,
             bin_path: bin_path_for_category(cat_id),
         };
-        trigger_project_media_import(app, ctx, card_key, req, Some(seek_sec.unwrap_or(0.0)));
+        trigger_project_media_import(app, ctx, card_key, req, PostImportAction::OpenInSource(Some(seek_sec.unwrap_or(0.0))));
     }
 }
 
@@ -3623,7 +3941,19 @@ fn poll_source_ingest_tasks(app: &mut FilmcraftApp, ctx: &egui::Context) {
                             apply_ingest_job_to_plan(plan, job);
                         }
                         if find_project_item_by_path(&app.session, &job.virtual_path).is_none() {
-                            app.ai_advice.pending_project_imports.push_back(job.clone());
+                            app.ai_advice.pending_project_imports.push_back(PendingProjectImport {
+                                card_key: job.card_key.clone(),
+                                req: crate::hooks::ServerMediaImport {
+                                    virtual_path: job.virtual_path.clone(),
+                                    file_url: job.file_url.clone(),
+                                    bytes: job.bytes,
+                                    proxy_path: (!job.proxy_path.is_empty()).then(|| job.proxy_path.clone()),
+                                    proxy_url: (!job.proxy_url.is_empty()).then(|| job.proxy_url.clone()),
+                                    proxy_bytes: job.proxy_bytes,
+                                    bin_path: bin_path_for_category(&job.category),
+                                },
+                                post_action: PostImportAction::None,
+                            });
                         }
                     }
                 }
@@ -3638,20 +3968,11 @@ fn poll_source_ingest_tasks(app: &mut FilmcraftApp, ctx: &egui::Context) {
         }
     }
 
-    // Drain completed downloads into the active project's Media Bin one by one without dropping any.
+    // Drain completed downloads / watch-folder hits / FilmLibrary clips into the active project's Media Bin one by one.
     if app.ai_advice.project_import_pending.is_none()
-        && let Some(job) = app.ai_advice.pending_project_imports.pop_front()
+        && let Some(item) = app.ai_advice.pending_project_imports.pop_front()
     {
-        let req = crate::hooks::ServerMediaImport {
-            virtual_path: job.virtual_path.clone(),
-            file_url: job.file_url.clone(),
-            bytes: job.bytes,
-            proxy_path: (!job.proxy_path.is_empty()).then(|| job.proxy_path.clone()),
-            proxy_url: (!job.proxy_url.is_empty()).then(|| job.proxy_url.clone()),
-            proxy_bytes: job.proxy_bytes,
-            bin_path: bin_path_for_category(&job.category),
-        };
-        trigger_project_media_import(app, ctx, &job.card_key, req, None);
+        trigger_project_media_import(app, ctx, &item.card_key, item.req, item.post_action);
     }
 
     let has_active_ingest =
@@ -3665,12 +3986,26 @@ fn poll_source_ingest_tasks(app: &mut FilmcraftApp, ctx: &egui::Context) {
         }
     }
 
-    if let Some((card_key, open_seek, rx)) = app.ai_advice.project_import_pending.take() {
+    if let Some((card_key, post_action, rx)) = app.ai_advice.project_import_pending.take() {
         match rx.try_recv() {
             Ok(Ok(item_id)) => {
-                app.ui.status = tl!("Imported video into project Media Bin (AI Assets).").to_owned();
-                if let Some(sec) = open_seek {
-                    let _ = open_item_in_source_at(app, ItemId(item_id), Some(sec));
+                match post_action {
+                    PostImportAction::None => {
+                        app.ui.status = tl!("Imported video into project Media Bin (AI Assets).").to_owned();
+                    }
+                    PostImportAction::OpenInSource(seek) => {
+                        app.ui.status = tl!("Imported video into project Media Bin (AI Assets).").to_owned();
+                        let _ = open_item_in_source_at(app, ItemId(item_id), seek);
+                    }
+                    PostImportAction::PlaceOnV2(target_tick) => match place_item_on_v2(&mut app.session, ItemId(item_id), target_tick) {
+                        Ok(at) => {
+                            app.session.set_playhead(at);
+                            app.ui.status = tl!("Placed shot on V2 track (video-only, Ctrl+Z to undo).").to_owned();
+                        }
+                        Err(e) => {
+                            app.ui.status = e;
+                        }
+                    },
                 }
                 ctx.request_repaint();
             }
@@ -3683,7 +4018,7 @@ fn poll_source_ingest_tasks(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 ctx.request_repaint();
             }
             Err(TryRecvError::Empty) => {
-                app.ai_advice.project_import_pending = Some((card_key, open_seek, rx));
+                app.ai_advice.project_import_pending = Some((card_key, post_action, rx));
                 ctx.request_repaint_after(std::time::Duration::from_millis(120));
             }
         }
@@ -3737,6 +4072,1232 @@ fn poll_source_ingest_tasks(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 app.ai_advice.cookie_save_pending = Some((meta, retry_url, rx));
                 ctx.request_repaint_after(std::time::Duration::from_millis(120));
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MAJI-41: Internet Archive, Storyblocks Watch-Folder, FilmLibrary V2 Bridge,
+// Direct Local MCP Client & Non-blocking AGY/Codex Agent Dispatch
+// ---------------------------------------------------------------------------
+
+fn url_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else if *b == b' ' {
+            out.push_str("%20");
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn storyblocks_search_url(query: &str) -> String {
+    let clean = query.trim();
+    if clean.is_empty() {
+        "https://www.storyblocks.com/video".to_owned()
+    } else {
+        format!("https://www.storyblocks.com/video/search/{}", url_encode_component(clean))
+    }
+}
+
+/// Place an imported project item onto track `V2` (creating a new video track if the active sequence
+/// has fewer than 2 video tracks) with video-only (`audio: false`) so it never overwrites host audio.
+pub fn place_item_on_v2(session: &mut filmcraft_engine::Session, item_id: ItemId, target_tick: Option<Tick>) -> Result<Tick, String> {
+    let (track_arg, at) = {
+        let seq = session.active_sequence().ok_or_else(|| tl!("No active sequence.").to_owned())?;
+        let track = if seq.video_tracks.len() >= 2 { json!(seq.video_tracks[1].id.0) } else { json!("new") };
+        let tick = target_tick.unwrap_or_else(|| session.playhead());
+        (track, tick.max(Tick::ZERO))
+    };
+    session
+        .execute(
+            "timeline.place",
+            json!({
+                "item": item_id.0,
+                "track": track_arg,
+                "time": at.0,
+                "video": true,
+                "audio": false,
+            }),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(at)
+}
+
+fn toggle_ia_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, card_key: &str, query: &str) {
+    if app.ai_advice.ia_open_card.as_deref() == Some(card_key) {
+        app.ai_advice.ia_open_card = None;
+        return;
+    }
+    app.ai_advice.ia_open_card = Some(card_key.to_owned());
+    if !app.ai_advice.ia_by_card.contains_key(card_key) && !query.trim().is_empty() {
+        request_ia_search(app, ctx, card_key, query);
+    }
+}
+
+fn request_ia_search(app: &mut FilmcraftApp, ctx: &egui::Context, card_key: &str, query: &str) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        app.ai_advice.ia_error = Some((card_key.to_owned(), tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned()));
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.ia_loading_card = Some(card_key.to_owned());
+    app.ai_advice.ia_error = None;
+    app.ai_advice.ia_pending = Some((card_key.to_owned(), rx));
+    hook(
+        "ia-search".to_owned(),
+        json!({ "query": query, "limit": 3 }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| {
+                let arr = value.get("results").cloned().unwrap_or_else(|| json!([]));
+                serde_json::from_value::<Vec<VideoCandidate>>(arr).map_err(|e| e.to_string())
+            });
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn start_ia_ingest(app: &mut FilmcraftApp, ctx: &egui::Context, card_key: &str, cand: &VideoCandidate) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        app.ui.status = tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned();
+        return;
+    };
+    let project_id = active_server_project_id(&app.session).unwrap_or_default();
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.ingest_start_pending = Some((card_key.to_owned(), rx));
+    hook(
+        "ia-ingest".to_owned(),
+        json!({
+            "project_id": project_id,
+            "card_key": card_key,
+            "identifier": cand.id,
+            "url": cand.url,
+            "title": cand.title,
+        }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| {
+                let job_val = value.get("job").cloned().unwrap_or(value);
+                serde_json::from_value::<SourceIngestJob>(job_val).map_err(|e| e.to_string())
+            });
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn draw_card_ia_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, card_key: &str, item: &SourceRecommendation) {
+    let loading = app.ai_advice.ia_loading_card.as_deref() == Some(card_key);
+    let err = app.ai_advice.ia_error.as_ref().filter(|(ck, _)| ck == card_key).map(|(_, e)| e.clone());
+    let list = app.ai_advice.ia_by_card.get(card_key).cloned().unwrap_or_default();
+
+    egui::Frame::NONE
+        .fill(t.app_bg)
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 185, 129, 110)))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(9, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 6.0);
+            ui.label(
+                RichText::new(tl!("Internet Archive Public Domain Footage (archive.org)")).font(Tokens::semibold(10.5)).color(Color32::from_rgb(16, 185, 129)),
+            );
+            if loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(tl!("Searching Internet Archive…")).size(11.0).color(t.text_dim));
+                });
+            } else if let Some(msg) = err {
+                ui.add(egui::Label::new(RichText::new(msg).size(10.5).color(Color32::from_rgb(248, 113, 113))).wrap());
+            } else if list.is_empty() {
+                ui.label(RichText::new(tl!("No playable MP4 archives found for this query on archive.org.")).size(10.5).color(t.text_dim));
+            } else {
+                for (ci, cand) in list.iter().enumerate() {
+                    egui::Frame::NONE
+                        .fill(t.control_surface)
+                        .stroke(Stroke::new(1.0, t.separator))
+                        .corner_radius(5.0)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                            ui.add(egui::Label::new(RichText::new(&cand.title).font(Tokens::semibold(11.0)).color(t.text)).wrap());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
+                                let mut meta = cand.channel.clone();
+                                if !cand.duration_tc.is_empty() {
+                                    if !meta.is_empty() {
+                                        meta.push_str(" · ");
+                                    }
+                                    meta.push_str(&cand.duration_tc);
+                                }
+                                if cand.size_mb > 0.0 {
+                                    if !meta.is_empty() {
+                                        meta.push_str(" · ");
+                                    }
+                                    meta.push_str(&format!("{:.1} MB", cand.size_mb));
+                                }
+                                if !meta.is_empty() {
+                                    ui.label(RichText::new(meta).size(10.0).color(t.text_faint));
+                                }
+                                if cand.already_downloaded {
+                                    paint_subtle_tag(ui, tl!("Cached Locally"), Color32::from_rgb(34, 197, 94));
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                let dl_label = if cand.already_downloaded { tl!("Reuse & Import") } else { tl!("Download & Import") };
+                                let dl_btn = ui.add(
+                                    egui::Button::new(RichText::new(dl_label).font(Tokens::semibold(10.5)).color(Color32::WHITE))
+                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                        .min_size(egui::vec2(0.0, 22.0))
+                                        .fill(Color32::from_rgb(16, 185, 129))
+                                        .corner_radius(4.0),
+                                );
+                                app.auto.add_response(&format!("aiAdvice.src.{card_key}.ia.{ci}.download"), &dl_btn, dl_label);
+                                if dl_btn.clicked() {
+                                    app.ai_advice.ia_open_card = None;
+                                    start_ia_ingest(app, ctx, card_key, cand);
+                                }
+                                if !cand.page_url.is_empty() {
+                                    let open_btn = ui.add(egui::Button::new(RichText::new(tl!("Open Page")).size(10.5).color(t.hot_text)).frame(false));
+                                    if open_btn.clicked() {
+                                        crate::links::open(app, ctx, &cand.page_url);
+                                    }
+                                }
+                            });
+                        });
+                }
+            }
+            let _ = item;
+        });
+}
+
+fn request_watch_folder(app: &mut FilmcraftApp, ctx: &egui::Context, action: &str) {
+    if app.ai_advice.watch_pending.is_some() && action == "status" {
+        return;
+    }
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        return;
+    };
+    let project_id = active_server_project_id(&app.session).unwrap_or_default();
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.watch_last_poll_secs = ctx.input(|i| i.time);
+    app.ai_advice.watch_pending = Some(rx);
+    hook(
+        "watch-folder".to_owned(),
+        json!({ "action": action, "project_id": project_id }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| serde_json::from_value::<WatchFolderStatus>(value).map_err(|e| e.to_string()));
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn draw_broll_watch_folder_bar(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
+    if !app.ai_advice.watch_initialized {
+        app.ai_advice.watch_initialized = true;
+        request_watch_folder(app, ctx, "status");
+    }
+    let status = app.ai_advice.watch_status.clone();
+    let enabled = status.as_ref().is_some_and(|s| s.enabled);
+    let folder = status.as_ref().map(|s| s.folder.as_str()).filter(|s| !s.is_empty()).unwrap_or("Downloads");
+    let count = status.as_ref().map_or(0, |s| s.ingested_count);
+    let busy = app.ai_advice.watch_pending.is_some();
+
+    let border = if enabled { Color32::from_rgb(34, 197, 94) } else { t.separator };
+    let bg = if enabled { Color32::from_rgba_unmultiplied(34, 197, 94, 18) } else { t.app_bg };
+    egui::Frame::NONE.fill(bg).stroke(Stroke::new(1.0, border)).corner_radius(6.0).inner_margin(egui::Margin::symmetric(9, 7)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+        ui.horizontal_wrapped(|ui| {
+            let toggle_label = if enabled { tlf!("Watching Downloads ● ({count})", count = count) } else { tl!("Enable Auto-Ingest Downloads").to_owned() };
+            let btn = ui.add_enabled(
+                !busy,
+                egui::Button::new(RichText::new(&toggle_label).font(Tokens::semibold(10.5)).color(if enabled { Color32::WHITE } else { t.text }))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .min_size(egui::vec2(0.0, 23.0))
+                    .fill(if enabled { Color32::from_rgb(22, 163, 74) } else { t.control_surface })
+                    .stroke(if enabled { Stroke::NONE } else { Stroke::new(1.0, t.field_border) })
+                    .corner_radius(4.0),
+            );
+            app.auto.add_response("aiAdvice.broll.watchToggle", &btn, &toggle_label);
+            if btn.clicked() {
+                request_watch_folder(app, ctx, if enabled { "stop" } else { "start" });
+            }
+            ui.label(RichText::new(folder).font(Tokens::mono(10.0)).color(t.text_dim));
+        });
+        ui.add(
+            egui::Label::new(
+                RichText::new(tl!("Click Search on Storyblocks below and download any 4K MP4 — new files auto-import into AI Assets / B-Roll Videos."))
+                    .size(10.5)
+                    .color(t.text_faint),
+            )
+            .wrap(),
+        );
+        if let Some(err) = status.as_ref().map(|s| s.last_error.as_str()).filter(|e| !e.is_empty()) {
+            ui.add(egui::Label::new(RichText::new(err).size(10.5).color(Color32::from_rgb(248, 113, 113))).wrap());
+        }
+    });
+}
+
+fn toggle_library_shots_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, card_key: &str, query: &str, matched_film: &str) {
+    if app.ai_advice.lib_open_card.as_deref() == Some(card_key) {
+        app.ai_advice.lib_open_card = None;
+        return;
+    }
+    app.ai_advice.lib_open_card = Some(card_key.to_owned());
+    if !app.ai_advice.lib_shots_by_card.contains_key(card_key) {
+        request_library_shots_search(app, ctx, card_key, query, matched_film);
+    }
+}
+
+fn request_library_shots_search(app: &mut FilmcraftApp, ctx: &egui::Context, card_key: &str, query: &str, matched_film: &str) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        app.ai_advice.lib_search_error = Some((card_key.to_owned(), tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned()));
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.lib_loading_card = Some(card_key.to_owned());
+    app.ai_advice.lib_search_error = None;
+    app.ai_advice.lib_search_pending = Some((card_key.to_owned(), rx));
+    hook(
+        "library-shots-search".to_owned(),
+        json!({ "query": query, "film": matched_film, "limit": 5 }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| {
+                let arr = value.get("shots").cloned().unwrap_or_else(|| json!([]));
+                serde_json::from_value::<Vec<LibraryShotHit>>(arr).map_err(|e| e.to_string())
+            });
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn request_library_shot_ingest(app: &mut FilmcraftApp, ctx: &egui::Context, shot: &LibraryShotHit, place_on_v2: bool, target_tick: Option<Tick>) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        app.ui.status = tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned();
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.lib_shot_ingest_busy = Some(shot.shot_id.clone());
+    app.ai_advice.lib_shot_ingest_pending = Some((shot.shot_id.clone(), place_on_v2, target_tick, rx));
+    app.ui.status = tl!("Fetching source MP4 shot from local FilmLibrary…").to_owned();
+    hook(
+        "library-shot-ingest".to_owned(),
+        json!({
+            "shot_id": shot.shot_id,
+            "film": shot.film,
+            "timecode": shot.timecode,
+        }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| serde_json::from_value::<LibraryShotIngestResult>(value).map_err(|e| e.to_string()));
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn draw_card_library_shots_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, card_key: &str, target_tick: Option<Tick>) {
+    let loading = app.ai_advice.lib_loading_card.as_deref() == Some(card_key);
+    let err = app.ai_advice.lib_search_error.as_ref().filter(|(ck, _)| ck == card_key).map(|(_, e)| e.clone());
+    let shots = app.ai_advice.lib_shots_by_card.get(card_key).cloned().unwrap_or_default();
+
+    egui::Frame::NONE
+        .fill(t.app_bg)
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 185, 129, 110)))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(9, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 6.0);
+            ui.label(
+                RichText::new(tl!("Matched Shots from Local FilmLibrary (127.0.0.1:8765)")).font(Tokens::semibold(10.5)).color(Color32::from_rgb(16, 185, 129)),
+            );
+            if loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(tl!("Searching local FilmLibrary shots…")).size(11.0).color(t.text_dim));
+                });
+            } else if let Some(msg) = err {
+                ui.add(egui::Label::new(RichText::new(msg).size(10.5).color(Color32::from_rgb(248, 113, 113))).wrap());
+            } else if shots.is_empty() {
+                ui.label(
+                    RichText::new(tl!("No matching shots in local FilmLibrary yet. You can search torrents via Agent Dispatch -> MCP."))
+                        .size(10.5)
+                        .color(t.text_dim),
+                );
+            } else {
+                let any_shot_busy = app.ai_advice.lib_shot_ingest_pending.is_some();
+                for (si, shot) in shots.iter().enumerate() {
+                    let shot_busy = app.ai_advice.lib_shot_ingest_busy.as_deref() == Some(shot.shot_id.as_str());
+                    egui::Frame::NONE
+                        .fill(t.control_surface)
+                        .stroke(Stroke::new(1.0, t.separator))
+                        .corner_radius(5.0)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let pct = (shot.score * 100.0).round().clamp(0.0, 100.0) as u32;
+                                paint_badge(ui, &format!("{pct}%"), Color32::from_rgb(16, 185, 129));
+                                ui.label(RichText::new(&shot.film).font(Tokens::semibold(11.0)).color(t.text));
+                                if !shot.timecode.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("{} · {:.1}s", shot.timecode, shot.duration_sec)).font(Tokens::mono(10.0)).color(t.text_faint),
+                                    );
+                                }
+                            });
+                            if !shot.description.is_empty() {
+                                ui.add(egui::Label::new(RichText::new(&shot.description).size(10.5).color(t.text_dim)).wrap());
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                                let v2_label = if shot_busy { tl!("Importing…") } else { tl!("Place on V2") };
+                                let v2_btn = ui.add_enabled(
+                                    !any_shot_busy && app.session.active_sequence().is_some(),
+                                    egui::Button::new(RichText::new(v2_label).font(Tokens::semibold(10.5)).color(if any_shot_busy {
+                                        t.text_dim
+                                    } else {
+                                        Color32::WHITE
+                                    }))
+                                    .wrap_mode(egui::TextWrapMode::Extend)
+                                    .min_size(egui::vec2(0.0, 22.0))
+                                    .fill(if any_shot_busy { t.field_bg } else { t.accent })
+                                    .corner_radius(4.0),
+                                );
+                                app.auto.add_response(&format!("aiAdvice.src.{card_key}.lib.{si}.placeV2"), &v2_btn, v2_label);
+                                if v2_btn.clicked() {
+                                    request_library_shot_ingest(app, ctx, shot, true, target_tick);
+                                }
+
+                                let bin_btn = ui.add_enabled(
+                                    !any_shot_busy,
+                                    egui::Button::new(RichText::new(tl!("Import to Bin")).size(10.5).color(t.text))
+                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                        .min_size(egui::vec2(0.0, 22.0))
+                                        .fill(t.app_bg)
+                                        .stroke(Stroke::new(1.0, t.field_border))
+                                        .corner_radius(4.0),
+                                );
+                                app.auto.add_response(&format!("aiAdvice.src.{card_key}.lib.{si}.importBin"), &bin_btn, tl!("Import to Bin"));
+                                if bin_btn.clicked() {
+                                    request_library_shot_ingest(app, ctx, shot, false, None);
+                                }
+
+                                if !shot.clip_url.is_empty() {
+                                    let prev = ui.add(egui::Button::new(RichText::new(tl!("Preview Shot")).size(10.5).color(t.hot_text)).frame(false));
+                                    if prev.clicked() {
+                                        crate::links::open(app, ctx, &shot.clip_url);
+                                    }
+                                }
+                            });
+                        });
+                }
+            }
+        });
+}
+
+fn build_mcp_arguments(tool: Option<&McpToolInfo>, raw_input: &str) -> Result<serde_json::Value, String> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return Ok(json!({}));
+    }
+    if trimmed.starts_with('{') {
+        let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| tlf!("Invalid JSON arguments: {error}", error = e.to_string()))?;
+        if !val.is_object() {
+            return Err(tl!("MCP arguments JSON must be an object ({...}).").to_owned());
+        }
+        return Ok(val);
+    }
+    let param_key = tool.and_then(|t| t.required_params.first().or_else(|| t.param_names.first())).map(String::as_str).unwrap_or("query");
+    let mut map = serde_json::Map::new();
+    map.insert(param_key.to_owned(), serde_json::Value::String(trimmed.to_owned()));
+    Ok(serde_json::Value::Object(map))
+}
+
+fn request_mcp_servers(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.mcp_servers_pending = Some(rx);
+    app.ai_advice.mcp_error = None;
+    hook(
+        "mcp-servers".to_owned(),
+        json!({}),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| {
+                let servers =
+                    serde_json::from_value::<Vec<McpServerInfo>>(value.get("servers").cloned().unwrap_or_else(|| json!([]))).map_err(|e| e.to_string())?;
+                let found = value.get("config_found").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                Ok((servers, found))
+            });
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn request_mcp_tools(app: &mut FilmcraftApp, ctx: &egui::Context, server: &str) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.mcp_tools_loading = Some(server.to_owned());
+    app.ai_advice.mcp_error = None;
+    app.ai_advice.mcp_tools_pending = Some((server.to_owned(), rx));
+    hook(
+        "mcp-tools".to_owned(),
+        json!({ "server": server }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| {
+                let arr = value.get("tools").cloned().unwrap_or_else(|| json!([]));
+                serde_json::from_value::<Vec<McpToolInfo>>(arr).map_err(|e| e.to_string())
+            });
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn request_mcp_call(app: &mut FilmcraftApp, ctx: &egui::Context, server: &str, tool: &str, args: serde_json::Value) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.mcp_error = None;
+    app.ai_advice.mcp_call_pending = Some(rx);
+    hook(
+        "mcp-call".to_owned(),
+        json!({ "server": server, "tool": tool, "arguments": args }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| serde_json::from_value::<McpCallResult>(value).map_err(|e| e.to_string()));
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn build_project_agent_context(app: &FilmcraftApp) -> String {
+    let title = active_title(app);
+    let mut lines = vec![format!("工程名称：{title}")];
+    if let Some(pid) = active_server_project_id(&app.session) {
+        lines.push(format!("工程 ID：{pid}"));
+    }
+    if let Some(seq) = app.session.active_sequence() {
+        let rate = seq.settings.frame_rate;
+        let df = seq.settings.drop_frame;
+        let ph = format_time(app.session.playhead(), rate, df, TimeDisplay::Timecode, 48_000);
+        lines.push(format!("当前播放头：{ph}（视频轨数：{}）", seq.video_tracks.len()));
+        if let Some(end) = active_sequence_end_tick(&app.session) {
+            let dur = format_time(end, rate, df, TimeDisplay::Timecode, 48_000);
+            lines.push(format!("序列总时长：{dur}"));
+        }
+    }
+    if let Some(plan) = &app.ai_advice.source_plan
+        && !plan.core_themes.is_empty()
+    {
+        lines.push(format!("核心主题：{}", plan.core_themes.join(" / ")));
+    }
+    lines.join("\n")
+}
+
+fn request_agent_tasks(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if app.ai_advice.agent_poll_pending.is_some() {
+        return;
+    }
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        return;
+    };
+    let project_id = active_server_project_id(&app.session).unwrap_or_default();
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.agent_last_poll_secs = ctx.input(|i| i.time);
+    app.ai_advice.agent_poll_pending = Some(rx);
+    hook(
+        "agent-tasks".to_owned(),
+        json!({ "project_id": project_id }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| serde_json::from_value::<AgentTasksResponse>(value).map_err(|e| e.to_string()));
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn request_agent_dispatch(app: &mut FilmcraftApp, ctx: &egui::Context, agent: &str, prompt: &str) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        app.ai_advice.agent_error = Some(tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned());
+        return;
+    };
+    let project_id = active_server_project_id(&app.session).unwrap_or_default();
+    let project_context = if !app.ai_advice.agent_skip_context { build_project_agent_context(app) } else { String::new() };
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.agent_error = None;
+    app.ai_advice.agent_dispatch_pending = Some(rx);
+    hook(
+        "agent-dispatch".to_owned(),
+        json!({
+            "agent": agent,
+            "prompt": prompt,
+            "project_context": project_context,
+            "project_id": project_id,
+        }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| {
+                let task_val = value.get("task").cloned().unwrap_or(value);
+                serde_json::from_value::<AgentTask>(task_val).map_err(|e| e.to_string())
+            });
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn draw_agent_hub_view(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
+    if !app.ai_advice.agent_hub_initialized {
+        app.ai_advice.agent_hub_initialized = true;
+        request_mcp_servers(app, ctx);
+        request_agent_tasks(app, ctx);
+    }
+
+    let scroll_h = ui.available_height().max(80.0);
+    egui::ScrollArea::vertical()
+        .id_salt("ai-advice-agent-hub-scroll")
+        .max_height(scroll_h)
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 8.0).max(120.0));
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 10.0);
+
+            draw_mcp_toolbox_card(app, ctx, ui, t);
+            draw_agent_dispatch_card(app, ctx, ui, t);
+            ui.add_space(6.0);
+        });
+}
+
+fn draw_mcp_toolbox_card(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
+    let accent = Color32::from_rgb(56, 189, 248);
+    let frame_resp = egui::Frame::NONE
+        .fill(t.control_surface)
+        .stroke(Stroke::new(1.0, t.separator))
+        .corner_radius(7.0)
+        .inner_margin(egui::Margin { left: 14, right: 12, top: 10, bottom: 10 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 7.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tl!("Direct Local MCP Toolbox")).font(Tokens::semibold(12.5)).color(t.text));
+                paint_subtle_tag(ui, tl!("0 Token"), accent);
+                let refresh = ui.add_enabled(
+                    app.ai_advice.mcp_servers_pending.is_none(),
+                    egui::Button::new(RichText::new(tl!("Refresh")).size(10.5).color(t.text_dim))
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .fill(t.app_bg)
+                        .stroke(Stroke::new(1.0, t.separator))
+                        .corner_radius(4.0),
+                );
+                app.auto.add_response("aiAdvice.mcp.refresh", &refresh, tl!("Refresh"));
+                if refresh.clicked() {
+                    app.ai_advice.mcp_tools_by_server.clear();
+                    request_mcp_servers(app, ctx);
+                }
+            });
+
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tl!(
+                        "Reads ~/.codex/config.toml directly and invokes local MCP tools (e.g. torrent-search, brave-search) in ~1–2s without LLM overhead."
+                    ))
+                    .size(10.5)
+                    .color(t.text_dim),
+                )
+                .wrap(),
+            );
+
+            if app.ai_advice.mcp_servers_pending.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(tl!("Loading configured MCP servers…")).size(11.0).color(t.text_dim));
+                });
+            } else if app.ai_advice.mcp_servers.is_empty() {
+                ui.add(egui::Label::new(RichText::new(tl!("No MCP servers found in ~/.codex/config.toml.")).size(11.0).color(t.text_dim)).wrap());
+            } else {
+                // Server selector pills
+                let servers = app.ai_advice.mcp_servers.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    for srv in &servers {
+                        let active = app.ai_advice.mcp_selected_server == srv.name;
+                        let label = format!("{} ({})", srv.name, srv.transport);
+                        let btn = ui.add(
+                            egui::Button::new(RichText::new(&label).font(if active { Tokens::semibold(10.5) } else { Tokens::ui(10.5) }).color(if active {
+                                t.text
+                            } else {
+                                t.text_dim
+                            }))
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .min_size(egui::vec2(0.0, 22.0))
+                            .fill(if active { Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44) } else { t.app_bg })
+                            .stroke(if active { Stroke::new(1.0, accent) } else { Stroke::new(1.0, t.separator) })
+                            .corner_radius(11.0),
+                        );
+                        app.auto.add_response(&format!("aiAdvice.mcp.server.{}", srv.name), &btn, &srv.name);
+                        if btn.clicked() {
+                            app.ai_advice.mcp_selected_server = srv.name.clone();
+                            app.ai_advice.mcp_selected_tool.clear();
+                            app.ai_advice.mcp_last_result = None;
+                            if !app.ai_advice.mcp_tools_by_server.contains_key(&srv.name) {
+                                request_mcp_tools(app, ctx, &srv.name);
+                            } else if let Some(first) = app.ai_advice.mcp_tools_by_server.get(&srv.name).and_then(|v| v.first()) {
+                                app.ai_advice.mcp_selected_tool = first.name.clone();
+                            }
+                        }
+                    }
+                });
+
+                let selected_srv = app.ai_advice.mcp_selected_server.clone();
+                if !selected_srv.is_empty() {
+                    if app.ai_advice.mcp_tools_loading.as_deref() == Some(selected_srv.as_str()) {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new(tlf!("Connecting to MCP server {name}…", name = selected_srv)).size(11.0).color(t.text_dim));
+                        });
+                    } else if let Some(tools) = app.ai_advice.mcp_tools_by_server.get(&selected_srv).cloned() {
+                        if tools.is_empty() {
+                            ui.label(RichText::new(tl!("This MCP server exposed no tools.")).size(10.5).color(t.text_dim));
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                for tool in &tools {
+                                    let active = app.ai_advice.mcp_selected_tool == tool.name;
+                                    let btn = ui.add(
+                                        egui::Button::new(RichText::new(&tool.name).font(Tokens::mono(10.5)).color(if active {
+                                            Color32::WHITE
+                                        } else {
+                                            t.text_dim
+                                        }))
+                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                        .min_size(egui::vec2(0.0, 22.0))
+                                        .fill(if active { t.accent } else { t.app_bg })
+                                        .stroke(Stroke::new(1.0, t.separator))
+                                        .corner_radius(4.0),
+                                    );
+                                    app.auto.add_response(&format!("aiAdvice.mcp.tool.{}", tool.name), &btn, &tool.name);
+                                    if btn.clicked() {
+                                        app.ai_advice.mcp_selected_tool = tool.name.clone();
+                                    }
+                                }
+                            });
+
+                            let active_tool = tools.iter().find(|tl| tl.name == app.ai_advice.mcp_selected_tool).or_else(|| tools.first());
+                            if let Some(tool) = active_tool {
+                                if !tool.description.is_empty() {
+                                    ui.add(egui::Label::new(RichText::new(&tool.description).size(10.5).color(t.text_dim)).wrap());
+                                }
+                                let param_hint = tool
+                                    .required_params
+                                    .first()
+                                    .or_else(|| tool.param_names.first())
+                                    .map(|p| tlf!("Enter {param} value or JSON {{...}}…", param = p))
+                                    .unwrap_or_else(|| tl!("Enter query or JSON {...}…").to_owned());
+                                ui.horizontal(|ui| {
+                                    let edit_w = (ui.available_width() - 82.0).max(90.0);
+                                    let edit = ui.add(
+                                        egui::TextEdit::singleline(&mut app.ai_advice.mcp_query_input)
+                                            .id(egui::Id::unique("ai-advice-mcp-query"))
+                                            .desired_width(edit_w)
+                                            .hint_text(&param_hint)
+                                            .font(Tokens::ui(11.0)),
+                                    );
+                                    app.auto.add_response("aiAdvice.mcp.queryInput", &edit, &param_hint);
+                                    let calling = app.ai_advice.mcp_call_pending.is_some();
+                                    let run = ui.add_enabled(
+                                        !calling,
+                                        egui::Button::new(RichText::new(tl!("Run Tool")).font(Tokens::semibold(10.5)).color(if calling {
+                                            t.text_dim
+                                        } else {
+                                            Color32::WHITE
+                                        }))
+                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                        .min_size(egui::vec2(72.0, 24.0))
+                                        .fill(if calling { t.field_bg } else { t.accent })
+                                        .corner_radius(4.0),
+                                    );
+                                    app.auto.add_response("aiAdvice.mcp.run", &run, tl!("Run Tool"));
+                                    if run.clicked() || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !calling) {
+                                        match build_mcp_arguments(Some(tool), &app.ai_advice.mcp_query_input) {
+                                            Ok(args) => request_mcp_call(app, ctx, &selected_srv, &tool.name, args),
+                                            Err(e) => app.ai_advice.mcp_error = Some(e),
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            if app.ai_advice.mcp_call_pending.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(tl!("Executing local MCP tool…")).size(11.0).color(t.text));
+                });
+            }
+            if let Some(err) = &app.ai_advice.mcp_error {
+                ui.add(egui::Label::new(RichText::new(err).size(10.5).color(Color32::from_rgb(248, 113, 113))).wrap());
+            }
+            if let Some(res) = app.ai_advice.mcp_last_result.clone() {
+                egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(5.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        let status_color = if res.ok { Color32::from_rgb(34, 197, 94) } else { Color32::from_rgb(239, 68, 68) };
+                        paint_subtle_tag(ui, &format!("{}:{}", res.server, res.tool), status_color);
+                        let cp = ui.add(egui::Button::new(RichText::new(tl!("Copy Output")).size(10.5).color(t.hot_text)).frame(false));
+                        if cp.clicked() {
+                            ctx.copy_text(res.text.clone());
+                            app.ui.status = tl!("Copied output to clipboard.").to_owned();
+                        }
+                    });
+                    egui::ScrollArea::vertical().id_salt("ai-advice-mcp-output").max_height(180.0).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(&res.text).font(Tokens::mono(10.5)).color(t.text)).wrap());
+                    });
+                });
+            }
+        });
+    let left_bar = Rect::from_min_size(frame_resp.response.rect.min, egui::vec2(3.5, frame_resp.response.rect.height()));
+    ui.painter().rect_filled(left_bar, 2.0, accent);
+}
+
+fn draw_agent_dispatch_card(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
+    let accent = Color32::from_rgb(168, 85, 247);
+    if app.ai_advice.agent_selected.is_empty() {
+        app.ai_advice.agent_selected =
+            if app.ai_advice.agent_available.codex || !app.ai_advice.agent_available.agy { "codex".to_owned() } else { "agy".to_owned() };
+    }
+
+    let frame_resp = egui::Frame::NONE
+        .fill(t.control_surface)
+        .stroke(Stroke::new(1.0, t.separator))
+        .corner_radius(7.0)
+        .inner_margin(egui::Margin { left: 14, right: 12, top: 10, bottom: 10 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 7.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tl!("Dispatch to Local AGY / Codex")).font(Tokens::semibold(12.5)).color(t.text));
+                paint_subtle_tag(ui, tl!("Background"), accent);
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                for (id, name, avail) in [("codex", "Codex CLI", app.ai_advice.agent_available.codex), ("agy", "AGY CLI", app.ai_advice.agent_available.agy)] {
+                    let active = app.ai_advice.agent_selected == id;
+                    let dot = if avail { "●" } else { "○" };
+                    let label = format!("{dot} {name}");
+                    let btn = ui.add(
+                        egui::Button::new(RichText::new(&label).font(if active { Tokens::semibold(10.5) } else { Tokens::ui(10.5) }).color(if active {
+                            t.text
+                        } else {
+                            t.text_dim
+                        }))
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .min_size(egui::vec2(0.0, 23.0))
+                        .fill(if active { Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44) } else { t.app_bg })
+                        .stroke(if active { Stroke::new(1.0, accent) } else { Stroke::new(1.0, t.separator) })
+                        .corner_radius(11.0),
+                    );
+                    app.auto.add_response(&format!("aiAdvice.agent.select.{id}"), &btn, &label);
+                    if btn.clicked() {
+                        app.ai_advice.agent_selected = id.to_owned();
+                    }
+                }
+                let mut attach = !app.ai_advice.agent_skip_context;
+                if ui.checkbox(&mut attach, tl!("Attach Project Context")).changed() {
+                    app.ai_advice.agent_skip_context = !attach;
+                }
+            });
+
+            let edit = ui.add(
+                egui::TextEdit::multiline(&mut app.ai_advice.agent_prompt_input)
+                    .id(egui::Id::unique("ai-advice-agent-prompt"))
+                    .desired_rows(3)
+                    .desired_width(ui.available_width())
+                    .hint_text(tl!("Describe a research, footage sourcing, or editing automation task for AGY / Codex…"))
+                    .font(Tokens::ui(11.5)),
+            );
+            app.auto.add_response("aiAdvice.agent.promptInput", &edit, tl!("Agent prompt"));
+
+            ui.horizontal(|ui| {
+                let busy = app.ai_advice.agent_dispatch_pending.is_some();
+                let can_send = !busy && !app.ai_advice.agent_prompt_input.trim().is_empty();
+                let send_btn = ui.add_enabled(
+                    can_send,
+                    egui::Button::new(RichText::new(tl!("Dispatch Task")).font(Tokens::semibold(11.0)).color(if can_send {
+                        Color32::WHITE
+                    } else {
+                        t.text_dim
+                    }))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .min_size(egui::vec2(88.0, 25.0))
+                    .fill(if can_send { accent } else { t.field_bg })
+                    .corner_radius(4.0),
+                );
+                app.auto.add_response("aiAdvice.agent.dispatch", &send_btn, tl!("Dispatch Task"));
+                if send_btn.clicked() {
+                    let prompt = std::mem::take(&mut app.ai_advice.agent_prompt_input);
+                    let agent = app.ai_advice.agent_selected.clone();
+                    request_agent_dispatch(app, ctx, &agent, &prompt);
+                }
+            });
+
+            if let Some(err) = &app.ai_advice.agent_error {
+                ui.add(egui::Label::new(RichText::new(err).size(10.5).color(Color32::from_rgb(248, 113, 113))).wrap());
+            }
+
+            for task in app.ai_advice.agent_tasks.clone() {
+                let running = matches!(task.status.as_str(), "queued" | "running");
+                let badge_color = match task.status.as_str() {
+                    "done" => Color32::from_rgb(34, 197, 94),
+                    "failed" => Color32::from_rgb(239, 68, 68),
+                    _ => accent,
+                };
+                egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(5.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if running {
+                            ui.spinner();
+                        }
+                        paint_subtle_tag(ui, &format!("{} · {}", task.agent.to_uppercase(), task.status), badge_color);
+                        if task.elapsed_sec > 0.0 {
+                            ui.label(RichText::new(format!("{:.1}s", task.elapsed_sec)).font(Tokens::mono(10.0)).color(t.text_faint));
+                        }
+                        if !task.output.is_empty() {
+                            let cp = ui.add(egui::Button::new(RichText::new(tl!("Copy Output")).size(10.5).color(t.hot_text)).frame(false));
+                            if cp.clicked() {
+                                ctx.copy_text(task.output.clone());
+                                app.ui.status = tl!("Copied output to clipboard.").to_owned();
+                            }
+                        }
+                    });
+                    ui.add(egui::Label::new(RichText::new(&task.prompt).font(Tokens::semibold(11.0)).color(t.text)).wrap());
+                    if !task.error.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(&task.error).size(10.5).color(Color32::from_rgb(248, 113, 113))).wrap());
+                    }
+                    if !task.output.is_empty() {
+                        egui::ScrollArea::vertical().id_salt(("ai-advice-agent-out", &task.task_id)).max_height(160.0).show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&task.output).font(Tokens::mono(10.5)).color(t.text_dim)).wrap());
+                        });
+                    }
+                });
+            }
+        });
+    let left_bar = Rect::from_min_size(frame_resp.response.rect.min, egui::vec2(3.5, frame_resp.response.rect.height()));
+    ui.painter().rect_filled(left_bar, 2.0, accent);
+}
+
+fn poll_integrations_and_agents(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    poll_media_integrations(app, ctx);
+    poll_agent_mcp_hub(app, ctx);
+}
+
+fn poll_media_integrations(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    // 1. Internet Archive candidate search
+    if let Some((card_key, rx)) = app.ai_advice.ia_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(list)) => {
+                app.ai_advice.ia_loading_card = None;
+                app.ai_advice.ia_error = None;
+                app.ai_advice.ia_by_card.insert(card_key, list);
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ai_advice.ia_loading_card = None;
+                app.ai_advice.ia_error = Some((card_key, error));
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                app.ai_advice.ia_loading_card = None;
+                app.ai_advice.ia_error = Some((card_key, tl!("Internet Archive search stopped unexpectedly.").to_owned()));
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.ia_pending = Some((card_key, rx));
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    // 2. Storyblocks Watch-Folder poll + auto-import into project bin
+    if let Some(rx) = app.ai_advice.watch_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(status)) => {
+                for item in &status.items {
+                    if !item.watch_id.is_empty() && !item.virtual_path.is_empty() && !app.ai_advice.watch_imported_ids.contains(&item.watch_id) {
+                        app.ai_advice.watch_imported_ids.insert(item.watch_id.clone());
+                        if find_project_item_by_path(&app.session, &item.virtual_path).is_none() {
+                            app.ai_advice.pending_project_imports.push_back(PendingProjectImport {
+                                card_key: format!("watch:{}", item.watch_id),
+                                req: crate::hooks::ServerMediaImport {
+                                    virtual_path: item.virtual_path.clone(),
+                                    file_url: item.file_url.clone(),
+                                    bytes: item.bytes,
+                                    proxy_path: (!item.proxy_path.is_empty()).then(|| item.proxy_path.clone()),
+                                    proxy_url: (!item.proxy_url.is_empty()).then(|| item.proxy_url.clone()),
+                                    proxy_bytes: item.proxy_bytes,
+                                    bin_path: bin_path_for_category("broll_videos"),
+                                },
+                                post_action: PostImportAction::None,
+                            });
+                            app.ui.status = tlf!("Auto-ingested B-Roll from Downloads: {name}", name = item.name);
+                        }
+                    }
+                }
+                app.ai_advice.watch_status = Some(status);
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ui.status = error;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {}
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.watch_pending = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            }
+        }
+    }
+    if app.ai_advice.watch_status.as_ref().is_some_and(|s| s.enabled) && app.ai_advice.watch_pending.is_none() {
+        let now = ctx.input(|i| i.time);
+        if now - app.ai_advice.watch_last_poll_secs >= 2.0 {
+            request_watch_folder(app, ctx, "status");
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+    }
+
+    // 3. Local FilmLibrary inline shot search
+    if let Some((card_key, rx)) = app.ai_advice.lib_search_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(shots)) => {
+                app.ai_advice.lib_loading_card = None;
+                app.ai_advice.lib_search_error = None;
+                app.ai_advice.lib_shots_by_card.insert(card_key, shots);
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ai_advice.lib_loading_card = None;
+                app.ai_advice.lib_search_error = Some((card_key, error));
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                app.ai_advice.lib_loading_card = None;
+                app.ai_advice.lib_search_error = Some((card_key, tl!("FilmLibrary shot search stopped unexpectedly.").to_owned()));
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.lib_search_pending = Some((card_key, rx));
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    // 4. Local FilmLibrary 0.5s shot ingest -> Media Bin & optional V2 placement
+    if let Some((shot_id, place_on_v2, target_tick, rx)) = app.ai_advice.lib_shot_ingest_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(res)) => {
+                app.ai_advice.lib_shot_ingest_busy = None;
+                if let Some(existing_id) = find_project_item_by_path(&app.session, &res.virtual_path) {
+                    if place_on_v2 {
+                        match place_item_on_v2(&mut app.session, existing_id, target_tick) {
+                            Ok(at) => {
+                                app.session.set_playhead(at);
+                                app.ui.status = tl!("Placed shot on V2 track (video-only, Ctrl+Z to undo).").to_owned();
+                            }
+                            Err(e) => app.ui.status = e,
+                        }
+                    } else {
+                        app.ui.status = tl!("Shot is already in project Media Bin (AI Assets).").to_owned();
+                    }
+                } else {
+                    app.ai_advice.pending_project_imports.push_back(PendingProjectImport {
+                        card_key: format!("fl:{shot_id}"),
+                        req: crate::hooks::ServerMediaImport {
+                            virtual_path: res.virtual_path,
+                            file_url: res.file_url,
+                            bytes: res.bytes,
+                            proxy_path: (!res.proxy_path.is_empty()).then_some(res.proxy_path),
+                            proxy_url: (!res.proxy_url.is_empty()).then_some(res.proxy_url),
+                            proxy_bytes: res.proxy_bytes,
+                            bin_path: bin_path_for_category("film_library"),
+                        },
+                        post_action: if place_on_v2 { PostImportAction::PlaceOnV2(target_tick) } else { PostImportAction::None },
+                    });
+                }
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ai_advice.lib_shot_ingest_busy = None;
+                app.ui.status = error;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                app.ai_advice.lib_shot_ingest_busy = None;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.lib_shot_ingest_pending = Some((shot_id, place_on_v2, target_tick, rx));
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    // 5. Direct MCP Client polling
+}
+
+fn poll_agent_mcp_hub(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if let Some(rx) = app.ai_advice.mcp_servers_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok((servers, found))) => {
+                app.ai_advice.mcp_servers = servers;
+                app.ai_advice.mcp_config_found = found;
+                if app.ai_advice.mcp_selected_server.is_empty()
+                    && let Some(first) = app.ai_advice.mcp_servers.iter().find(|s| s.name.contains("torrent")).or_else(|| app.ai_advice.mcp_servers.first())
+                {
+                    let name = first.name.clone();
+                    app.ai_advice.mcp_selected_server = name.clone();
+                    request_mcp_tools(app, ctx, &name);
+                }
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ai_advice.mcp_error = Some(error);
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {}
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.mcp_servers_pending = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    if let Some((srv, rx)) = app.ai_advice.mcp_tools_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(tools)) => {
+                app.ai_advice.mcp_tools_loading = None;
+                if app.ai_advice.mcp_selected_server == srv
+                    && app.ai_advice.mcp_selected_tool.is_empty()
+                    && let Some(first) = tools.first()
+                {
+                    app.ai_advice.mcp_selected_tool = first.name.clone();
+                }
+                app.ai_advice.mcp_tools_by_server.insert(srv, tools);
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ai_advice.mcp_tools_loading = None;
+                app.ai_advice.mcp_error = Some(error);
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                app.ai_advice.mcp_tools_loading = None;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.mcp_tools_pending = Some((srv, rx));
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    if let Some(rx) = app.ai_advice.mcp_call_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(res)) => {
+                app.ai_advice.mcp_last_result = Some(res);
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ai_advice.mcp_error = Some(error);
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                app.ai_advice.mcp_error = Some(tl!("MCP tool call stopped unexpectedly.").to_owned());
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.mcp_call_pending = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    // 6. Non-blocking AGY / Codex task dispatcher polling
+    if let Some(rx) = app.ai_advice.agent_dispatch_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(task)) => {
+                app.ai_advice.agent_tasks.retain(|t| t.task_id != task.task_id);
+                app.ai_advice.agent_tasks.insert(0, task);
+                request_agent_tasks(app, ctx);
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ai_advice.agent_error = Some(error);
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                app.ai_advice.agent_error = Some(tl!("Agent dispatch stopped unexpectedly.").to_owned());
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.agent_dispatch_pending = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    if let Some(rx) = app.ai_advice.agent_poll_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(resp)) => {
+                app.ai_advice.agent_available = resp.available_agents;
+                app.ai_advice.agent_tasks = resp.tasks;
+                ctx.request_repaint();
+            }
+            Ok(Err(_)) | Err(TryRecvError::Disconnected) => {}
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.agent_poll_pending = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            }
+        }
+    }
+
+    let has_active_agent = app.ai_advice.agent_tasks.iter().any(|t| matches!(t.status.as_str(), "queued" | "running"));
+    if has_active_agent && app.ai_advice.agent_poll_pending.is_none() {
+        let now = ctx.input(|i| i.time);
+        if now - app.ai_advice.agent_last_poll_secs >= 1.2 {
+            request_agent_tasks(app, ctx);
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(350));
         }
     }
 }
@@ -4841,5 +6402,48 @@ mod tests {
             }
         }
         assert_eq!(find_project_item_by_path(&session, "/server-files/20261208-abc123/AlphaFold.mp4"), Some(ItemId(id)));
+    }
+
+    #[test]
+    fn place_item_on_v2_creates_v2_video_only_and_undoes_cleanly() {
+        let mut session = test_session();
+        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
+        let shot_id = session.execute("file.newColorMatte", json!({"name": "Interstellar_shot.mp4", "color": "#223344"})).unwrap()["item"].as_u64().unwrap();
+        let initial_tracks = session.active_sequence().unwrap().video_tracks.len();
+        assert!(initial_tracks >= 1);
+
+        let target = Tick::from_seconds_f64(4.0);
+        let placed_at = place_item_on_v2(&mut session, ItemId(shot_id), Some(target)).unwrap();
+        assert_eq!(placed_at, target);
+
+        let seq = session.active_sequence().unwrap();
+        assert!(seq.video_tracks.len() >= 2, "must have a V2 track");
+        let v2 = &seq.video_tracks[1];
+        assert_eq!(v2.items.len(), 1, "shot must land on V2");
+        assert!((v2.items[0].start.seconds() - 4.0).abs() < 0.05);
+        assert!(seq.audio_tracks.iter().all(|tr| tr.items.is_empty()), "V2 placement must be video-only");
+
+        assert!(session.undo().is_some());
+        let after_undo = session.active_sequence().unwrap();
+        assert!(after_undo.video_tracks.get(1).is_none_or(|tr| tr.items.is_empty()));
+    }
+
+    #[test]
+    fn storyblocks_url_and_mcp_argument_builder_handle_queries_and_json() {
+        let url = storyblocks_search_url("cell division 4K");
+        assert_eq!(url, "https://www.storyblocks.com/video/search/cell%20division%204K");
+
+        let tool = McpToolInfo {
+            name: "search_torrents".into(),
+            description: "Search magnet links".into(),
+            param_names: vec!["query".into(), "limit".into()],
+            required_params: vec!["query".into()],
+        };
+        let simple = build_mcp_arguments(Some(&tool), "Interstellar 2014 1080p").unwrap();
+        assert_eq!(simple, json!({"query": "Interstellar 2014 1080p"}));
+
+        let custom = build_mcp_arguments(Some(&tool), r#"{"query":"Matrix","limit":5}"#).unwrap();
+        assert_eq!(custom, json!({"query": "Matrix", "limit": 5}));
+        assert!(build_mcp_arguments(Some(&tool), "{invalid").is_err());
     }
 }

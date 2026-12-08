@@ -1,6 +1,7 @@
 """Tests for separated server storage and HTTP endpoints in FilmCraft MAJI TV."""
 
 from http.client import HTTPConnection
+import io
 import json
 import os
 from pathlib import Path
@@ -1329,6 +1330,172 @@ class ServerApiTests(unittest.TestCase):
                     break
                 time.sleep(0.05)
             self.assertEqual(done_ids, job_ids)
+
+    def test_watch_folder_library_shot_ingest_and_direct_stdio_mcp_bridge(self):
+        import agent_mcp_bridge
+        import media_integrations
+        import sys
+        import time
+        from unittest import mock as umock
+
+        # 1. Watch folder auto-ingests newly dropped MP4 while ignoring baseline files
+        watch_dir = Path(self.tmp.name) / "storyblocks_watch"
+        watch_dir.mkdir(parents=True, exist_ok=True)
+        (watch_dir / "old_before_start.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 5000)
+
+        st, _, data = self.request(
+            "POST",
+            "/api/v1/packaging-analyzer/watch-folder",
+            body=json.dumps({"action": "start", "project_id": "proj_watch", "folder": str(watch_dir)}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(data)["enabled"])
+
+        try:
+            # Drop a brand-new simulated Storyblocks 4K MP4
+            (watch_dir / "storyblocks_cell_4k.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 8192)
+            # Trigger two quick scans directly so test doesn't wait multiple seconds
+            media_integrations._scan_watch_once(self.server.storage)
+            media_integrations._scan_watch_once(self.server.storage)
+
+            st, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/watch-folder",
+                body=json.dumps({"action": "status", "project_id": "proj_watch"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 200)
+            wstatus = json.loads(data)
+            self.assertEqual(wstatus["ingested_count"], 1)
+            self.assertEqual(wstatus["items"][0]["name"], "storyblocks_cell_4k.mp4")
+            self.assertTrue(wstatus["items"][0]["virtual_path"].startswith("/server-files/"))
+        finally:
+            self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/watch-folder",
+                body=json.dumps({"action": "stop"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+
+        # 2. Local Z:\FilmLibrary shot search & 0.5s server-local ingest + cache reuse
+        fake_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 2048
+
+        class _FakeResp:
+            def __init__(self, payload: bytes):
+                self._buf = io.BytesIO(payload)
+
+            def read(self, n=-1):
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class _FakeOpener:
+            def __init__(self):
+                self.urls = []
+
+            def open(self, url, timeout=10):
+                self.urls.append(str(url))
+                if "/api/search" in str(url):
+                    return _FakeResp(
+                        json.dumps({
+                            "shots": [{
+                                "id": "shot_abc123",
+                                "film": "Interstellar.2014",
+                                "start": 120.0,
+                                "end": 126.5,
+                                "duration": 6.5,
+                                "description": "航天员凝视黑洞吸积盘",
+                                "score": 0.89,
+                            }]
+                        }).encode("utf-8")
+                    )
+                return _FakeResp(fake_mp4)
+
+        fake_opener = _FakeOpener()
+        with umock.patch.object(media_integrations, "_direct_local_opener", return_value=fake_opener):
+            st, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/library-shots-search",
+                body=json.dumps({"query": "黑洞", "film": "Interstellar", "limit": 5}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 200)
+            sresp = json.loads(data)
+            self.assertEqual(sresp["count"], 1)
+            self.assertEqual(sresp["shots"][0]["shot_id"], "shot_abc123")
+
+            st, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/library-shot-ingest",
+                body=json.dumps({"shot_id": "shot_abc123", "film": "Interstellar", "timecode": "02:00"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 200)
+            ing = json.loads(data)
+            self.assertFalse(ing["reused_cache"])
+            self.assertTrue(ing["virtual_path"].startswith("/server-files/"))
+
+            # Second call hits fl:shot_abc123 cache directly
+            st, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/library-shot-ingest",
+                body=json.dumps({"shot_id": "shot_abc123", "film": "Interstellar", "timecode": "02:00"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(data)["reused_cache"])
+
+        # 3. Direct stdio MCP Client reads config.toml without leaking secrets and invokes tools/list + tools/call
+        mock_mcp_script = Path(self.tmp.name) / "mock_mcp.py"
+        mock_mcp_script.write_text(
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    m = msg.get('method')\n"
+            "    if m == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':'2024-11-05','capabilities':{}}}), flush=True)\n"
+            "    elif m == 'tools/list':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'tools':[{'name':'echo_query','description':'Echo test','inputSchema':{'properties':{'query':{'type':'string'}},'required':['query']}}]}}), flush=True)\n"
+            "    elif m == 'tools/call':\n"
+            "        q = msg['params']['arguments'].get('query','')\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'content':[{'type':'text','text':'HIT:' + q}]}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        cfg_file = Path(self.tmp.name) / "codex_config.toml"
+        exe_esc = sys.executable.replace("\\", "\\\\")
+        script_esc = str(mock_mcp_script).replace("\\", "\\\\")
+        cfg_file.write_text(
+            f'[mcp_servers.demo_search]\ncommand = "{exe_esc}"\nargs = ["{script_esc}"]\n\n[mcp_servers.demo_search.env]\nSECRET_KEY = "super-secret-value"\n',
+            encoding="utf-8",
+        )
+        with umock.patch.dict(os.environ, {"FILMCRAFT_MCP_CONFIG_PATH": str(cfg_file)}):
+            st, _, data = self.request("POST", "/api/v1/packaging-analyzer/mcp-servers", body=b"{}", headers={"Content-Type": "application/json"})
+            self.assertEqual(st, 200)
+            self.assertNotIn(b"super-secret-value", data)
+            self.assertEqual(json.loads(data)["servers"][0]["name"], "demo_search")
+
+            st, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/mcp-tools",
+                body=json.dumps({"server": "demo_search"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(data)["tools"][0]["name"], "echo_query")
+
+            st, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/mcp-call",
+                body=json.dumps({"server": "demo_search", "tool": "echo_query", "arguments": {"query": "AlphaFold"}}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(data)["text"], "HIT:AlphaFold")
 
 
 if __name__ == "__main__":

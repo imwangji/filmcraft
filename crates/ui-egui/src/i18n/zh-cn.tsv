@@ -4156,3 +4156,54 @@
 	Downloading {active} in background ({done}/{total} imported)	后台下载中 {active} 项（已入工程 {done}/{total}）
 	All Imported ✓	本类已全部入工程 ✓
 	Queued {count} video(s) to download & import in the background.	已将 {count} 个视频加入后台一键下载队列，完成后将自动导入工程。
+	Agent Dispatch	Agent 派单
+	Agent Dispatch · …	Agent 派单 · …
+	Importing…	导入中…
+	Place on V2	贴到 V2 轨
+	Import to Bin	导入素材箱
+	Close IA	收起 IA
+	Search IA Archive	搜 IA 档案馆
+	Search on Storyblocks	去 Storyblocks 搜
+	Close FilmLibrary	收起镜头库
+	Search FilmLibrary	搜镜头库
+	FilmLibrary	镜头库
+	Placed shot on V2 track (video-only, Ctrl+Z to undo).	已将镜头贴到 V2 轨（仅画面，按 Ctrl+Z 可撤销）。
+	Internet Archive Public Domain Footage (archive.org)	Internet Archive 公共档案馆影像（archive.org）
+	Searching Internet Archive…	正在搜索 Internet Archive 公共档案…
+	No playable MP4 archives found for this query on archive.org.	未在 archive.org 搜到可播放的 MP4 公共档案。
+	Open Page	打开详情页
+	Watching Downloads ● ({count})	监听下载目录中 ●（已吸入 {count}）
+	Enable Auto-Ingest Downloads	开启下载自动吸入
+	Click Search on Storyblocks below and download any 4K MP4 — new files auto-import into AI Assets / B-Roll Videos.	点击下方「去 Storyblocks 搜」下载任意 4K MP4，新文件将自动吸入工程「AI 素材 / B-Roll 空镜」并生成 720p 代理。
+	Fetching source MP4 shot from local FilmLibrary…	正在从本地镜头库零上传切取源画质镜头…
+	Matched Shots from Local FilmLibrary (127.0.0.1:8765)	本地电影镜头库匹配片段（127.0.0.1:8765）
+	Searching local FilmLibrary shots…	正在检索本地电影镜头库…
+	No matching shots in local FilmLibrary yet. You can search torrents via Agent Dispatch -> MCP.	本地镜头库暂无匹配镜头，可切到「Agent 派单」直连磁力 MCP 搜索。
+	Invalid JSON arguments: {error}	JSON 参数格式有误：{error}
+	MCP arguments JSON must be an object ({...}).	MCP 参数 JSON 必须是对象（{...}）。
+	Direct Local MCP Toolbox	本机 MCP 直连工具箱
+	0 Token	零 Token 直连
+	Refresh	刷新
+	Reads ~/.codex/config.toml directly and invokes local MCP tools (e.g. torrent-search, brave-search) in ~1–2s without LLM overhead.	直接读取 ~/.codex/config.toml 中的本地 MCP 工具（如磁力搜索、Brave 搜索），1～2 秒直出结果不耗大模型 Token。
+	Loading configured MCP servers…	正在读取本机 MCP 服务配置…
+	No MCP servers found in ~/.codex/config.toml.	未在 ~/.codex/config.toml 中发现已配置的 MCP 服务。
+	Connecting to MCP server {name}…	正在连接本地 MCP 服务 {name}…
+	This MCP server exposed no tools.	该 MCP 服务未暴露可用工具。
+	Enter {param} value or JSON {...}…	输入 {param} 参数值，或完整 JSON {...}…
+	Enter query or JSON {...}…	输入查询词，或完整 JSON {...}…
+	Run Tool	直接执行
+	Executing local MCP tool…	正在执行本地 MCP 工具…
+	Copy Output	复制结果
+	Copied output to clipboard.	已复制结果到剪贴板。
+	Dispatch to Local AGY / Codex	派单给本机 AGY / Codex
+	Background	后台非阻塞
+	Attach Project Context	附带当前工程上下文
+	Describe a research, footage sourcing, or editing automation task for AGY / Codex…	输入需要 AGY / Codex 后台执行的选题调研、找片源或剪辑任务…
+	Agent prompt	Agent 任务指令
+	Dispatch Task	派发任务
+	Internet Archive search stopped unexpectedly.	Internet Archive 搜索意外中断。
+	Auto-ingested B-Roll from Downloads: {name}	已从下载目录自动吸入空镜：{name}
+	FilmLibrary shot search stopped unexpectedly.	本地镜头库检索意外中断。
+	Shot is already in project Media Bin (AI Assets).	该镜头已在工程素材箱（AI 素材）中。
+	MCP tool call stopped unexpectedly.	MCP 工具调用意外中断。
+	Agent dispatch stopped unexpectedly.	Agent 派单请求意外中断。

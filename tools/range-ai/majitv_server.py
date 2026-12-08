@@ -14,9 +14,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
+import agent_mcp_bridge
 import clip_asset_search
 import gateway
 import media_downloader
+import media_integrations
 import project_media_ingest
 import range_transcribe
 import source_planner
@@ -630,6 +632,94 @@ class Handler(SimpleHTTPRequestHandler):
             )
             return self.json(result)
 
+        if sub == "/ia-search" and self.command == "POST":
+            parsed = self._read_json_dict(64 * 1024)
+            query = parsed.get("query") if isinstance(parsed.get("query"), str) else ""
+            limit = parsed.get("limit", 3)
+            return self.json(media_integrations.search_ia_videos(self.server.storage, query, limit=limit))
+
+        if sub == "/ia-ingest" and self.command == "POST":
+            parsed = self._read_json_dict(64 * 1024)
+            result = media_integrations.enqueue_ia_ingest(
+                self.server.storage,
+                project_id=parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else "",
+                card_key=parsed.get("card_key") if isinstance(parsed.get("card_key"), str) else "",
+                identifier=parsed.get("identifier") if isinstance(parsed.get("identifier"), str) else "",
+                url=parsed.get("url") if isinstance(parsed.get("url"), str) else "",
+                title=parsed.get("title") if isinstance(parsed.get("title"), str) else "",
+            )
+            return self.json(result, 202)
+
+        if sub == "/watch-folder" and self.command == "POST":
+            parsed = self._read_json_dict(64 * 1024)
+            result = media_integrations.watch_folder_control(
+                self.server.storage,
+                action=parsed.get("action") if isinstance(parsed.get("action"), str) else "status",
+                project_id=parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else "",
+                folder=parsed.get("folder") if isinstance(parsed.get("folder"), str) else "",
+            )
+            return self.json(result)
+
+        if sub == "/library-shots-search" and self.command == "POST":
+            parsed = self._read_json_dict(64 * 1024)
+            query = parsed.get("query") if isinstance(parsed.get("query"), str) else ""
+            film_filter = parsed.get("film") if isinstance(parsed.get("film"), str) else ""
+            limit = parsed.get("limit", 5)
+            return self.json(media_integrations.search_film_library_shots(query, film_filter=film_filter, limit=limit))
+
+        if sub == "/library-shot-ingest" and self.command == "POST":
+            parsed = self._read_json_dict(64 * 1024)
+            result = media_integrations.ingest_library_shot(
+                self.server.storage,
+                shot_id=parsed.get("shot_id") if isinstance(parsed.get("shot_id"), str) else "",
+                film=parsed.get("film") if isinstance(parsed.get("film"), str) else "",
+                timecode=parsed.get("timecode") if isinstance(parsed.get("timecode"), str) else "",
+            )
+            return self.json(result)
+
+        if sub == "/mcp-servers" and self.command in {"GET", "POST"}:
+            if self.command == "POST":
+                length = int(self.headers.get("Content-Length") or "0")
+                if length > 0:
+                    self.read_exact(min(length, 16 * 1024))
+            return self.json(agent_mcp_bridge.list_mcp_servers())
+
+        if sub == "/mcp-tools" and self.command == "POST":
+            parsed = self._read_json_dict(64 * 1024)
+            server_name = parsed.get("server") if isinstance(parsed.get("server"), str) else ""
+            return self.json(agent_mcp_bridge.list_mcp_tools(server_name))
+
+        if sub == "/mcp-call" and self.command == "POST":
+            parsed = self._read_json_dict(256 * 1024)
+            server_name = parsed.get("server") if isinstance(parsed.get("server"), str) else ""
+            tool_name = parsed.get("tool") if isinstance(parsed.get("tool"), str) else ""
+            arguments = parsed.get("arguments") if isinstance(parsed.get("arguments"), dict) else {}
+            return self.json(agent_mcp_bridge.call_mcp_tool(server_name, tool_name, arguments))
+
+        if sub == "/agent-dispatch" and self.command == "POST":
+            parsed = self._read_json_dict(256 * 1024)
+            result = agent_mcp_bridge.dispatch_agent_task(
+                agent=parsed.get("agent") if isinstance(parsed.get("agent"), str) else "codex",
+                prompt=parsed.get("prompt") if isinstance(parsed.get("prompt"), str) else "",
+                project_context=parsed.get("project_context") if isinstance(parsed.get("project_context"), str) else "",
+                project_id=parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else "",
+            )
+            return self.json(result, 202)
+
+        if sub == "/agent-tasks" and self.command in {"GET", "POST"}:
+            project_id = ""
+            if self.command == "POST":
+                length = int(self.headers.get("Content-Length") or "0")
+                if length > 0:
+                    raw_body = self.read_exact(min(length, 64 * 1024))
+                    try:
+                        parsed = json.loads(raw_body.decode("utf-8"))
+                        if isinstance(parsed, dict) and isinstance(parsed.get("project_id"), str):
+                            project_id = parsed["project_id"]
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        pass
+            return self.json(agent_mcp_bridge.list_agent_tasks(project_id))
+
         if sub == "/media-search" and self.command == "POST":
             if self.headers.get_content_type() != "application/json":
                 raise gateway.Failure("请求类型须为 application/json。", 415)
@@ -730,6 +820,19 @@ class Handler(SimpleHTTPRequestHandler):
             return self.json(source_planner.fetch_local_film_library())
 
         raise gateway.Failure("找不到这个 AI 剪辑分析接口。", 404)
+
+    def _read_json_dict(self, max_bytes: int) -> dict:
+        if self.headers.get_content_type() != "application/json":
+            raise gateway.Failure("请求类型须为 application/json。", 415)
+        length = self.read_content_length(max_bytes)
+        raw_body = self.read_exact(length)
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise gateway.Failure("请求内容不是有效的 JSON。", 400) from None
+        if not isinstance(parsed, dict):
+            raise gateway.Failure("请求内容必须是 JSON 对象。", 400)
+        return parsed
 
     def _forward_analyzer_post(self, base: str, raw_body: bytes) -> tuple[int, bytes]:
         _ensure_analyzer_online(base)
