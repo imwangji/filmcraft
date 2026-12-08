@@ -162,8 +162,16 @@ def _build_prompt(
     *,
     exclude_titles: list[str] | None = None,
     append_mode: bool = False,
+    focus_category: str = "",
 ) -> tuple[str, str]:
-    per_cat_target = "2~4" if append_mode else "3~5"
+    per_cat_target = "4~6" if focus_category else ("2~4" if append_mode else "3~5")
+    focus_rule = ""
+    if focus_category and focus_category in CATEGORY_LABELS:
+        cat_label = CATEGORY_LABELS[focus_category]
+        focus_rule = (
+            f"\n6. 【定向追加要求】本次只需专注补充「{cat_label}（{focus_category}）」这一个分类，"
+            f"生成 4~6 条全新、热门易下载的高质量推荐（其他 4 个分类数组请返回空数组 []）。\n"
+        )
     system_prompt = (
         "你是顶级中文深度科普/商业/人物解读频道（如小Lin说、影视飓风、何同学、食贫道）的资深素材统筹与前期资料导演。"
         "剪辑师需要一份针对【整部影片】的「剪辑推荐片单」，按五大类精准列出最值得下载和取景的真实素材来源：\n"
@@ -174,10 +182,11 @@ def _build_prompt(
         "5) broll_videos（高复用商业/免版权 B-Roll 空镜素材包或具体实拍场景，如航拍、显微延时、实验室操作、城市夜景、情绪氛围镜头）\n\n"
         "严格铁律：\n"
         "1. 前四类 100% 真实可查：必须是 IMDb / 豆瓣 / Netflix / BBC / NHK / PBS / YouTube / TED / 播客中真实存在的具体作品或真实采访！严禁编造像概括句一样的假片名！\n"
-        "2. broll_videos 必须给出具体的可检索空镜主题名称（如「实验室显微镜细胞分裂延时 4K」「霓虹都市深夜车流延时」「数据中心服务器机房推镜」），subtitle 写明建议景别/光线/素材站（如 Pexels / Artgrid / 4K 航拍），search_query 写精准英文或双语素材检索词。\n"
-        "3. 每条必须写清楚【具体要剪什么画面】（scenes_to_clip）以及对应文稿的【时间码】（covered_timecodes，若输入含时间码请直接引用如 00:00:10）。\n"
-        f"4. 每类精选 {per_cat_target} 条高复用优质推荐（宁缺毋滥）；覆盖核心段落的标 priority='must'，其余标 'recommended'。\n"
-        "5. 必须严格输出合法 JSON 对象，不要包含 Markdown 代码块或任何额外解释文字。"
+        "2. movies 和 documentaries 的 search_query 必须写成干净的「英文原名 + 年份」（如 `AlphaGo 2017`、`Her 2013`、`Human Nature 2019`），不要拼接 Netflix/PBS/documentary 等干扰词，确保磁力和 YouTube 都能一搜即中。\n"
+        "3. broll_videos 必须给出具体的可检索空镜主题名称（如「实验室显微镜细胞分裂延时 4K」「霓虹都市深夜车流延时」「数据中心服务器机房推镜」），subtitle 写明建议景别/光线/素材站（如 Storyblocks / 4K 航拍），search_query 写精准英文空镜检索词。\n"
+        "4. 每条必须写清楚【具体要剪什么画面】（scenes_to_clip）以及对应文稿的【时间码】（covered_timecodes，若输入含时间码请直接引用如 00:00:10）。\n"
+        f"5. 每类精选 {per_cat_target} 条高复用优质推荐（宁缺毋滥）；覆盖核心段落的标 priority='must'，其余标 'recommended'。{focus_rule}"
+        "必须严格输出合法 JSON 对象，不要包含 Markdown 代码块或任何额外解释文字。"
     )
     existing_note = (
         "用户本地电影镜头库中已入库的影片（若恰好高度匹配，可优先推荐并提醒可直接搜索）：\n"
@@ -468,6 +477,7 @@ def generate_source_plan(
     project_id: str = "",
     projects_dir: Path | None = None,
     mode: str = "fresh",
+    focus_category: str = "",
 ) -> dict[str, Any]:
     """Generate (or append to) a structured whole-project recommendation list and persist per project."""
     cleaned_script = (script_text or "").strip()
@@ -475,13 +485,18 @@ def generate_source_plan(
         raise gateway.Failure("缺少可分析的整片口播或字幕内容。", 400)
 
     append_mode = (mode or "fresh").strip().lower() == "append"
+    clean_focus = (focus_category or "").strip().lower()
+    if clean_focus not in CATEGORY_KEYS:
+        clean_focus = ""
     existing_doc = load_project_source_plan(projects_dir, project_id) if (append_mode and project_id) else None
     if not existing_doc:
         append_mode = False
+        clean_focus = ""
 
     exclude_titles: list[str] = []
     if existing_doc:
-        for cat in CATEGORY_KEYS:
+        cats_to_list = (clean_focus,) if clean_focus else CATEGORY_KEYS
+        for cat in cats_to_list:
             for item in existing_doc.get(cat) or []:
                 if isinstance(item, dict) and item.get("title"):
                     exclude_titles.append(str(item["title"]))
@@ -494,12 +509,16 @@ def generate_source_plan(
         local_films,
         exclude_titles=exclude_titles,
         append_mode=append_mode,
+        focus_category=clean_focus,
     )
     raw_plan, provider = _call_llm_for_plan(system_prompt, user_prompt)
 
     next_round = int(existing_doc.get("analysis_rounds") or 1) + 1 if existing_doc else 1
     normalized: dict[str, list[dict[str, Any]]] = {}
     for cat in CATEGORY_KEYS:
+        if existing_doc and clean_focus and cat != clean_focus:
+            normalized[cat] = list(existing_doc.get(cat) or [])
+            continue
         new_items = _normalize_items(_extract_category_raw(raw_plan, cat), cat, local_films, round_num=next_round)
         if existing_doc:
             base_items = list(existing_doc.get(cat) or [])

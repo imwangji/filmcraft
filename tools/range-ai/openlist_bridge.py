@@ -31,6 +31,7 @@ import uuid
 import agent_mcp_bridge
 import gateway
 import media_downloader
+import media_integrations
 import project_media_ingest
 import storage as storage_mod
 
@@ -394,17 +395,65 @@ def parse_torrent_search_text(raw_text: str, limit: int = 6) -> list[dict[str, A
     return items[: max(1, min(12, int(limit or 6)))]
 
 
-def search_torrents_structured(query: str, limit: int = 6) -> dict[str, Any]:
+_TORRENT_NOISE_RE = re.compile(
+    r"\b(?:netflix|pbs|nova|bbc|horizon|hbo|disney\+?|apple\s*tv\+?|amazon|prime|youtube|documentary|docuseries|movie|film|full|official|trailer|hd|4k|1080p)\b",
+    re.IGNORECASE,
+)
+
+
+def _torrent_query_variants(query: str, title: str = "") -> list[str]:
+    """Generate progressively cleaner torrent search queries so noisy platform words don't yield 0 hits."""
+    variants: list[str] = []
+
+    def _add(raw: str) -> None:
+        cleaned = re.sub(r"\s+", " ", (raw or "").strip(" -:|：·《》\"'")).strip()
+        if len(cleaned) >= 2 and cleaned.lower() not in {v.lower() for v in variants}:
+            variants.append(cleaned)
+
     q = (query or "").strip()
+    t = (title or "").strip()
+    _add(q)
+
+    # Strip noisy platform / genre tokens like "Netflix documentary", "PBS NOVA", "BBC Horizon"
+    if q:
+        stripped = _TORRENT_NOISE_RE.sub(" ", q)
+        stripped = re.sub(r"[\u4e00-\u9fff：:（）()《》]+", " ", stripped)
+        _add(stripped)
+
+    # Extract clean English / ASCII title part (and pre-colon short title for documentaries like "The Age of AI: And Our Human Future")
+    for src in (t, q):
+        if not src:
+            continue
+        ascii_only = re.sub(r"[^\x20-\x7E]+", " ", src)
+        ascii_only = _TORRENT_NOISE_RE.sub(" ", ascii_only)
+        _add(ascii_only)
+        if ":" in ascii_only:
+            _add(ascii_only.split(":", 1)[0])
+        if "：" in src:
+            _add(src.split("：", 1)[1])
+
+    _add(t)
+    return variants[:5]
+
+
+def search_torrents_structured(query: str, limit: int = 6, title: str = "") -> dict[str, Any]:
+    q = (query or title or "").strip()
     if not q or len(q) > 240:
         raise gateway.Failure("请输入 1～240 字的磁力搜索片名或关键词。", 400)
-    res = agent_mcp_bridge.call_mcp_tool(
-        "torrent-search",
-        "search_torrents",
-        {"user_intent": "find 1080p movie or documentary video for video editing", "query": q},
-    )
-    items = parse_torrent_search_text(res.get("text") or "", limit=limit)
-    return {"query": q, "count": len(items), "results": items, "raw_preview": (res.get("text") or "")[:500]}
+    variants = _torrent_query_variants(q, title)
+    last_preview = ""
+    for variant in variants:
+        res = agent_mcp_bridge.call_mcp_tool(
+            "torrent-search",
+            "search_torrents",
+            {"user_intent": "find 1080p movie or documentary video for video editing", "query": variant},
+        )
+        raw_text = res.get("text") or ""
+        last_preview = raw_text[:500]
+        items = parse_torrent_search_text(raw_text, limit=limit)
+        if items:
+            return {"query": variant, "count": len(items), "results": items, "raw_preview": last_preview}
+    return {"query": q, "count": 0, "results": [], "raw_preview": last_preview}
 
 
 def resolve_magnet_from_torrent_id(torrent_id: str) -> str:
@@ -805,14 +854,13 @@ def _run_openlist_auto_ingest_job(store: storage_mod.Storage, job_id: str) -> No
         card_key = job["card_key"]
         query = job["query"]
         title = job["title"]
+        category = job.get("category") or "movies"
         raw_magnet = job["url"]
         torrent_id = job.get("torrent_id") or ""
 
     stage_dir = Path(tempfile.mkdtemp(prefix=f"majitv-olauto-{job_id}-"))
     try:
         cfg = _load_raw_config(store)
-        _ensure_token(store, cfg, force_refresh=False)
-
         magnet = raw_magnet.strip()
         picked_name = title
         if not magnet and torrent_id:
@@ -820,14 +868,63 @@ def _run_openlist_auto_ingest_job(store: storage_mod.Storage, job_id: str) -> No
             magnet = resolve_magnet_from_torrent_id(torrent_id)
         elif not magnet:
             project_media_ingest._update_job(job_id, status="downloading", stage_label="正在搜索最佳 1080p 片源…", percent=6.0)
-            sr = search_torrents_structured(query or title, limit=6)
-            results = sr.get("results") or []
-            if not results:
-                raise RuntimeError("未搜到该片的可用磁力源，可点「选片源」手动粘贴磁力链接。")
-            best = results[0]
-            picked_name = best.get("filename") or title
-            project_media_ingest._update_job(job_id, status="downloading", stage_label="已选定 1080p 片源，正在提取磁力…", percent=12.0)
-            magnet = resolve_magnet_from_torrent_id(best["id"])
+            results: list[dict[str, Any]] = []
+            try:
+                sr = search_torrents_structured(query or title, limit=6, title=title)
+                results = sr.get("results") or []
+            except Exception:
+                results = []
+            if results:
+                best = results[0]
+                picked_name = best.get("filename") or title
+                project_media_ingest._update_job(job_id, status="downloading", stage_label="已选定 1080p 片源，正在提取磁力…", percent=12.0)
+                magnet = resolve_magnet_from_torrent_id(best["id"])
+            else:
+                # Tier 2 fallback: YouTube 1080p (great for PBS NOVA / BBC Horizon / YouTube Originals documentaries)
+                yt_query = f"{query or title} full documentary" if category == "documentaries" and "documentary" not in (query or title).lower() else (query or title)
+                project_media_ingest._update_job(job_id, status="downloading", stage_label="未命中磁力，自动检索 YouTube 1080p 完整片源…", percent=10.0)
+                yt_cands: list[dict[str, Any]] = []
+                try:
+                    yt_res = project_media_ingest.search_candidates(store, yt_query, limit=3)
+                    yt_cands = yt_res.get("results") or []
+                except Exception:
+                    yt_cands = []
+                if yt_cands:
+                    # Prefer longest video (full documentary/episode rather than 1-min clip)
+                    yt_cands.sort(key=lambda c: int(c.get("duration_sec") or 0), reverse=True)
+                    best_yt = yt_cands[0]
+                    with project_media_ingest._JOBS_LOCK:
+                        if job_id in project_media_ingest._JOBS:
+                            project_media_ingest._JOBS[job_id]["url"] = best_yt["url"]
+                            project_media_ingest._JOBS[job_id]["video_key"] = best_yt["id"]
+                            project_media_ingest._JOBS[job_id]["title"] = best_yt.get("title") or title
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    project_media_ingest._run_project_ingest_job(store, job_id)
+                    return
+
+                # Tier 3 fallback: Internet Archive public domain / open-access MP4
+                ia_q = _torrent_query_variants(query or title, title)[-1] if (query or title) else title
+                project_media_ingest._update_job(job_id, status="downloading", stage_label="自动检索 Internet Archive 公开档案…", percent=12.0)
+                ia_cands: list[dict[str, Any]] = []
+                try:
+                    ia_res = media_integrations.search_ia_videos(store, ia_q, limit=2)
+                    ia_cands = ia_res.get("results") or []
+                except Exception:
+                    ia_cands = []
+                if ia_cands:
+                    best_ia = ia_cands[0]
+                    with project_media_ingest._JOBS_LOCK:
+                        if job_id in project_media_ingest._JOBS:
+                            project_media_ingest._JOBS[job_id]["url"] = best_ia["url"]
+                            project_media_ingest._JOBS[job_id]["video_key"] = f"ia:{best_ia['id']}"
+                            project_media_ingest._JOBS[job_id]["title"] = best_ia.get("title") or title
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    media_integrations._run_ia_ingest_job(store, job_id)
+                    return
+
+                raise RuntimeError("磁力 / YouTube / 档案馆均未搜到该片源，可点「选片源」手动粘贴磁力或链接。")
+
+        _ensure_token(store, cfg, force_refresh=False)
 
         video_key = _extract_magnet_key(magnet)
         cached = project_media_ingest.lookup_cached_video(store, video_key)

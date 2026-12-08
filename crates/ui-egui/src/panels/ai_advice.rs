@@ -256,6 +256,7 @@ pub struct State {
     checked_tasks: HashSet<String>,
     expanded_refs: HashSet<String>,
     expanded_details: HashSet<String>,
+    expanded_source_cards: HashSet<String>,
     collapsed_groups: HashSet<String>,
 }
 
@@ -2834,31 +2835,40 @@ fn draw_recommended_sources_view(app: &mut FilmcraftApp, ctx: &egui::Context, ui
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show(ui, |ui| {
             ui.set_width((ui.available_width() - 12.0).max(120.0));
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 9.0);
-            if !plan.editor_note.is_empty() {
-                egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(5.0).inner_margin(egui::Margin::symmetric(9, 6)).show(
-                    ui,
-                    |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(RichText::new(&plan.editor_note).size(11.0).color(t.text_dim)).wrap());
-                    },
-                );
-            }
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
             if items.is_empty() {
-                ui.add_space(10.0);
-                egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                ui.add_space(6.0);
+                egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.add(
                         egui::Label::new(
-                            RichText::new(tl!("No recommendations in this category yet. Click Append Analysis to discover more.")).size(11.5).color(t.text_dim),
+                            RichText::new(tl!("No recommendations in this category yet. Click Append More below to discover more."))
+                                .size(11.0)
+                                .color(t.text_dim),
                         )
                         .wrap(),
                     );
                 });
-                return;
+            } else {
+                for (idx, item) in items.iter().enumerate() {
+                    draw_source_recommendation_card(app, ctx, ui, t, (active_cat.id(), idx), (accent, latest_round), item);
+                }
             }
-            for (idx, item) in items.iter().enumerate() {
-                draw_source_recommendation_card(app, ctx, ui, t, (active_cat.id(), idx), (accent, latest_round), item);
+
+            ui.add_space(2.0);
+            let cat_name = crate::i18n::t(active_cat.label());
+            let more_label = tlf!("+ Append More {category}", category = cat_name);
+            let more_btn = ui.add_enabled(
+                can_run,
+                egui::Button::new(RichText::new(&more_label).font(Tokens::semibold(11.0)).color(if can_run { t.text } else { t.text_dim }))
+                    .min_size(egui::vec2(ui.available_width(), 27.0))
+                    .fill(t.app_bg)
+                    .stroke(Stroke::new(1.0, if can_run { t.field_border } else { t.separator }))
+                    .corner_radius(5.0),
+            );
+            app.auto.add_response(&format!("aiAdvice.sources.appendCat.{}", active_cat.id()), &more_btn, &more_label);
+            if more_btn.clicked() {
+                request_whole_project_source_plan_focused(app, ctx, true, Some(active_cat.id()));
             }
             ui.add_space(6.0);
         });
@@ -2894,6 +2904,17 @@ fn draw_source_category_tabs(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Toke
     });
 }
 
+struct SourceCardMeta<'a> {
+    card_key: &'a str,
+    cat_id: &'a str,
+    idx: usize,
+    accent: Color32,
+    is_imported: bool,
+    job_active: bool,
+    import_busy: bool,
+    query: &'a str,
+}
+
 fn draw_source_recommendation_card(
     app: &mut FilmcraftApp,
     ctx: &egui::Context,
@@ -2904,410 +2925,369 @@ fn draw_source_recommendation_card(
     item: &SourceRecommendation,
 ) {
     let card_key = format!("{cat_id}:{idx}");
-    let supports_direct_ingest = matches!(cat_id, "youtube_videos" | "public_materials");
     let latest_job = app.ai_advice.ingest_jobs.iter().find(|j| j.card_key == card_key).cloned();
     let is_imported = !item.imported_virtual_path.is_empty();
     let job_active = latest_job.as_ref().is_some_and(|j| matches!(j.status.as_str(), "queued" | "downloading" | "ingesting" | "proxying" | "analyzing_cues"));
     let import_busy = app.ai_advice.project_import_pending.as_ref().is_some_and(|(ck, _, _)| ck == &card_key);
-    let promote_busy = app.ai_advice.promote_pending.as_ref().is_some_and(|(ck, _)| ck == &card_key);
+    let is_expanded = app.ai_advice.expanded_source_cards.contains(&card_key);
+    let is_new = latest_round > 1 && item.round >= latest_round;
+    let query = if !item.search_query.is_empty() { item.search_query.as_str() } else { item.title.as_str() };
+    let meta = SourceCardMeta { card_key: &card_key, cat_id, idx, accent, is_imported, job_active, import_busy, query };
 
     let frame_resp = egui::Frame::NONE
         .fill(t.control_surface)
-        .stroke(Stroke::new(1.0, t.separator))
-        .corner_radius(7.0)
-        .inner_margin(egui::Margin { left: 14, right: 12, top: 10, bottom: 10 })
+        .stroke(Stroke::new(1.0, if is_expanded { t.field_border } else { t.separator }))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin { left: 10, right: 8, top: 6, bottom: 6 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
 
-            // Tier 1: Full-width crisp title (never squished by side badges)
-            ui.add(egui::Label::new(RichText::new(&item.title).font(Tokens::semibold(13.0)).color(t.text)).wrap());
-
-            // Tier 2: Compact status badges + muted metadata subtitle
-            let is_core = item.priority == "must";
-            let is_new = latest_round > 1 && item.round >= latest_round;
-            let has_meta_row = is_core || is_new || is_imported || item.in_local_library || !item.subtitle.is_empty();
-            if has_meta_row {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-                    if is_core {
-                        paint_subtle_tag(ui, tl!("Core Pick"), Color32::from_rgb(245, 158, 11));
-                    }
-                    if is_new {
-                        paint_subtle_tag(ui, tl!("New"), Color32::from_rgb(56, 189, 248));
-                    }
+            // Compact default-collapsed header row: chevron + title + status tag + 1-click primary action
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    draw_source_card_quick_action(app, ctx, ui, t, &meta, item);
                     if is_imported {
                         paint_subtle_tag(ui, tl!("In Project ✓"), Color32::from_rgb(34, 197, 94));
-                    }
-                    if item.in_local_library {
+                    } else if item.in_local_library {
                         paint_subtle_tag(ui, tl!("In Library ✓"), Color32::from_rgb(16, 185, 129));
+                    } else if is_new {
+                        paint_subtle_tag(ui, tl!("New"), Color32::from_rgb(56, 189, 248));
                     }
-                    if !item.subtitle.is_empty() {
-                        ui.label(RichText::new(&item.subtitle).size(11.0).color(t.text_faint));
-                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let chevron = if is_expanded { "▾" } else { "▸" };
+                        let head_label = format!("{chevron} {}", item.title);
+                        let toggle = ui.add(egui::Button::new(RichText::new(&head_label).font(Tokens::semibold(11.5)).color(t.text)).frame(false).truncate());
+                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.toggle"), &toggle, &item.title);
+                        if toggle.on_hover_text(&item.title).clicked() {
+                            toggle_checked(&mut app.ai_advice.expanded_source_cards, &card_key, !is_expanded);
+                        }
+                    });
                 });
-            }
+            });
 
-            // Tier 3: Highlighted visual/scene pull callout
-            if !item.scenes_to_clip.is_empty() {
-                egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(5.0).inner_margin(egui::Margin::symmetric(10, 7)).show(
-                    ui,
-                    |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.label(RichText::new(tl!("Suggested Shots")).font(Tokens::semibold(10.5)).color(accent));
-                        ui.add(egui::Label::new(RichText::new(&item.scenes_to_clip).size(11.5).color(t.text)).wrap());
-                    },
-                );
-            }
-
-            // Tier 3b: Editorial rationale
-            if !item.why.is_empty() {
-                ui.add(egui::Label::new(RichText::new(&item.why).size(11.0).color(t.text_dim)).wrap());
-            }
-
-            // Tier 3c: Extracted subtitle highlight cues (clickable straight into Source Monitor!)
-            if is_imported && !item.highlight_cues.is_empty() {
-                draw_card_highlight_cues(app, ctx, ui, t, &card_key, item);
-            }
-
-            // Tier 3d: Active background download/proxy progress or failure + on-demand Cookie fix
+            // Active progress or failure stays visible even while collapsed
             if let Some(job) = &latest_job
                 && (job_active || job.status == "failed")
             {
                 draw_card_ingest_status(app, ctx, ui, t, (&card_key, cat_id), item, job);
             } else if import_busy {
-                egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(5.0).inner_margin(egui::Margin::symmetric(8, 6)).show(
-                    ui,
-                    |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(RichText::new(tl!("Importing media & 720p proxy into project bin…")).size(11.0).color(t.text));
-                        });
-                    },
-                );
-            }
-
-            // Tier 4a: Clickable timeline playhead-seeking timecodes
-            if !item.covered_timecodes.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-                    ui.label(RichText::new(tl!("Covers:")).size(10.5).color(t.text_faint));
-                    for (ti, tc) in item.covered_timecodes.iter().enumerate() {
-                        draw_timecode_seek(app, ui, t, short_tc(tc), Tick::ZERO, &format!("aiAdvice.src.{cat_id}.{idx}.tc.{ti}"));
-                    }
-                });
-            }
-
-            // Tier 4b: Clean footer actions
-            let query = if !item.search_query.is_empty() { item.search_query.as_str() } else { item.title.as_str() };
-            ui.add_space(1.0);
-            let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
-            ui.painter().rect_filled(sep_rect, 0.0, t.separator);
-
-            if supports_direct_ingest {
-                let picker_open = app.ai_advice.candidates_open_card.as_deref() == Some(card_key.as_str());
-                let ia_open = app.ai_advice.ia_open_card.as_deref() == Some(card_key.as_str());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
-                    if is_imported {
-                        let open_src = ui.add_enabled(
-                            !import_busy,
-                            egui::Button::new(RichText::new(tl!("Open in Source")).font(Tokens::semibold(10.5)).color(Color32::WHITE))
-                                .wrap_mode(egui::TextWrapMode::Extend)
-                                .min_size(egui::vec2(0.0, 23.0))
-                                .fill(t.accent)
-                                .corner_radius(4.0),
-                        );
-                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.openSource"), &open_src, tl!("Open in Source"));
-                        if open_src.clicked() {
-                            open_imported_item_in_source(app, ctx, &card_key, item, None);
-                        }
-
-                        if !item.in_local_library && !item.imported_file_id.is_empty() {
-                            let label = if promote_busy { tl!("Saving…") } else { tl!("Save to Library") };
-                            let promote = ui.add_enabled(
-                                !promote_busy,
-                                egui::Button::new(RichText::new(label).size(10.5).color(t.text))
-                                    .wrap_mode(egui::TextWrapMode::Extend)
-                                    .min_size(egui::vec2(0.0, 23.0))
-                                    .fill(t.app_bg)
-                                    .stroke(Stroke::new(1.0, t.field_border))
-                                    .corner_radius(4.0),
-                            );
-                            app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.promote"), &promote, label);
-                            if promote.clicked() {
-                                request_promote_to_library(app, ctx, &card_key, cat_id, &item.imported_file_id);
-                            }
-                        }
-
-                        let swap_label = if picker_open { tl!("Close Picker") } else { tl!("Change Video") };
-                        let swap = ui.add_enabled(
-                            !job_active,
-                            egui::Button::new(RichText::new(swap_label).size(10.5).color(t.text_dim))
-                                .wrap_mode(egui::TextWrapMode::Extend)
-                                .min_size(egui::vec2(0.0, 23.0))
-                                .fill(t.app_bg)
-                                .stroke(Stroke::new(1.0, t.separator))
-                                .corner_radius(4.0),
-                        );
-                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.swap"), &swap, swap_label);
-                        if swap.clicked() {
-                            app.ai_advice.ia_open_card = None;
-                            toggle_candidate_picker(app, ctx, &card_key, query);
-                        }
-                    } else {
-                        let dl_now = ui.add_enabled(
-                            !job_active,
-                            egui::Button::new(RichText::new(tl!("One-Click Download")).font(Tokens::semibold(10.5)).color(if job_active {
-                                t.text_dim
-                            } else {
-                                Color32::WHITE
-                            }))
-                            .wrap_mode(egui::TextWrapMode::Extend)
-                            .min_size(egui::vec2(0.0, 23.0))
-                            .fill(if job_active { t.field_bg } else { t.accent })
-                            .corner_radius(4.0),
-                        );
-                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.quickDownload"), &dl_now, tl!("One-Click Download"));
-                        if dl_now.clicked() {
-                            app.ai_advice.candidates_open_card = None;
-                            app.ai_advice.ia_open_card = None;
-                            start_source_ingest(app, ctx, (&card_key, cat_id), ("", query), &item.title, &item.scenes_to_clip);
-                        }
-
-                        let btn_label = if picker_open { tl!("Close Picker") } else { tl!("Pick Candidate") };
-                        let get_btn = ui.add_enabled(
-                            !job_active,
-                            egui::Button::new(RichText::new(btn_label).size(10.5).color(t.text_dim))
-                                .wrap_mode(egui::TextWrapMode::Extend)
-                                .min_size(egui::vec2(0.0, 23.0))
-                                .fill(t.app_bg)
-                                .stroke(Stroke::new(1.0, t.separator))
-                                .corner_radius(4.0),
-                        );
-                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.getVideo"), &get_btn, btn_label);
-                        if get_btn.clicked() {
-                            app.ai_advice.ia_open_card = None;
-                            toggle_candidate_picker(app, ctx, &card_key, query);
-                        }
-                    }
-
-                    if cat_id == "public_materials" {
-                        let ia_label = if ia_open { tl!("Close IA") } else { tl!("Search IA Archive") };
-                        let ia_btn = ui.add_enabled(
-                            !job_active,
-                            egui::Button::new(RichText::new(ia_label).size(10.5).color(Color32::from_rgb(16, 185, 129)))
-                                .wrap_mode(egui::TextWrapMode::Extend)
-                                .min_size(egui::vec2(0.0, 23.0))
-                                .fill(t.app_bg)
-                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 185, 129, 120)))
-                                .corner_radius(4.0),
-                        );
-                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.iaSearch"), &ia_btn, ia_label);
-                        if ia_btn.clicked() {
-                            app.ai_advice.candidates_open_card = None;
-                            toggle_ia_drawer(app, ctx, &card_key, query);
-                        }
-                    }
-
-                    if !query.is_empty() {
-                        let copy_btn = ui.add(
-                            egui::Button::new(RichText::new(tl!("Copy Query")).size(10.5).color(t.text_dim))
-                                .wrap_mode(egui::TextWrapMode::Extend)
-                                .min_size(egui::vec2(0.0, 23.0))
-                                .fill(t.app_bg)
-                                .stroke(Stroke::new(1.0, t.separator))
-                                .corner_radius(4.0),
-                        );
-                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.copy"), &copy_btn, tl!("Copy Query"));
-                        if copy_btn.on_hover_text(query).clicked() {
-                            ctx.copy_text(query.to_owned());
-                            app.ui.status = tlf!("Copied search term: {term}", term = query);
-                        }
-                    }
-                });
-
-                if picker_open {
-                    draw_card_candidate_drawer(app, ctx, ui, t, (&card_key, cat_id), item);
-                }
-                if ia_open {
-                    draw_card_ia_drawer(app, ctx, ui, t, &card_key, item);
-                }
-            } else if cat_id == "broll_videos" {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
-                    let sb_btn = ui.add(
-                        egui::Button::new(RichText::new(tl!("Search on Storyblocks")).font(Tokens::semibold(10.5)).color(Color32::WHITE))
-                            .wrap_mode(egui::TextWrapMode::Extend)
-                            .min_size(egui::vec2(0.0, 23.0))
-                            .fill(Color32::from_rgb(217, 119, 6))
-                            .corner_radius(4.0),
-                    );
-                    app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.storyblocks"), &sb_btn, tl!("Search on Storyblocks"));
-                    if sb_btn.on_hover_text(query).clicked() {
-                        let url = storyblocks_search_url(query);
-                        crate::links::open(app, ctx, &url);
-                    }
-                    if !query.is_empty() {
-                        let copy_btn = ui.add(
-                            egui::Button::new(RichText::new(tl!("Copy Query")).size(10.5).color(t.text_dim))
-                                .wrap_mode(egui::TextWrapMode::Extend)
-                                .min_size(egui::vec2(0.0, 23.0))
-                                .fill(t.app_bg)
-                                .stroke(Stroke::new(1.0, t.separator))
-                                .corner_radius(4.0),
-                        );
-                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.copy"), &copy_btn, tl!("Copy Query"));
-                        if copy_btn.on_hover_text(query).clicked() {
-                            ctx.copy_text(query.to_owned());
-                            app.ui.status = tlf!("Copied search term: {term}", term = query);
-                        }
-                    }
-                });
-            } else if matches!(cat_id, "movies" | "documentaries") {
-                let lib_open = app.ai_advice.lib_open_card.as_deref() == Some(card_key.as_str());
-                let tor_open = app.ai_advice.torrent_open_card.as_deref() == Some(card_key.as_str());
-                let lib_query = if !item.scenes_to_clip.trim().is_empty() { item.scenes_to_clip.as_str() } else { query };
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
-                    if is_imported {
-                        let open_src = ui.add_enabled(
-                            !import_busy,
-                            egui::Button::new(RichText::new(tl!("Open in Source")).font(Tokens::semibold(10.5)).color(Color32::WHITE))
-                                .wrap_mode(egui::TextWrapMode::Extend)
-                                .min_size(egui::vec2(0.0, 23.0))
-                                .fill(t.accent)
-                                .corner_radius(4.0),
-                        );
-                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.openSource"), &open_src, tl!("Open in Source"));
-                        if open_src.clicked() {
-                            open_imported_item_in_source(app, ctx, &card_key, item, None);
-                        }
-
-                        if !item.in_local_library && !item.imported_file_id.is_empty() {
-                            let label = if promote_busy { tl!("Saving…") } else { tl!("Save to Library") };
-                            let promote = ui.add_enabled(
-                                !promote_busy,
-                                egui::Button::new(RichText::new(label).size(10.5).color(t.text))
-                                    .wrap_mode(egui::TextWrapMode::Extend)
-                                    .min_size(egui::vec2(0.0, 23.0))
-                                    .fill(t.app_bg)
-                                    .stroke(Stroke::new(1.0, t.field_border))
-                                    .corner_radius(4.0),
-                            );
-                            app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.promote"), &promote, label);
-                            if promote.clicked() {
-                                request_promote_to_library(app, ctx, &card_key, cat_id, &item.imported_file_id);
-                            }
-                        }
-
-                        let swap_label = if tor_open { tl!("Close Sources") } else { tl!("Change Source") };
-                        let swap = ui.add_enabled(
-                            !job_active,
-                            egui::Button::new(RichText::new(swap_label).size(10.5).color(t.text_dim))
-                                .wrap_mode(egui::TextWrapMode::Extend)
-                                .min_size(egui::vec2(0.0, 23.0))
-                                .fill(t.app_bg)
-                                .stroke(Stroke::new(1.0, t.separator))
-                                .corner_radius(4.0),
-                        );
-                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.magnetSearch"), &swap, swap_label);
-                        if swap.clicked() {
-                            app.ai_advice.lib_open_card = None;
-                            toggle_torrent_drawer(app, ctx, &card_key, query);
-                        }
-                    } else {
-                        let imp_btn = ui.add_enabled(
-                            !job_active,
-                            egui::Button::new(RichText::new(tl!("One-Click Import")).font(Tokens::semibold(10.5)).color(if job_active {
-                                t.text_dim
-                            } else {
-                                Color32::WHITE
-                            }))
-                            .wrap_mode(egui::TextWrapMode::Extend)
-                            .min_size(egui::vec2(0.0, 23.0))
-                            .fill(if job_active { t.field_bg } else { t.accent })
-                            .corner_radius(4.0),
-                        );
-                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.oneClickImport"), &imp_btn, tl!("One-Click Import"));
-                        if imp_btn.clicked() {
-                            app.ai_advice.torrent_open_card = None;
-                            app.ai_advice.lib_open_card = None;
-                            start_openlist_auto_ingest(app, ctx, (&card_key, cat_id), (query, &item.title), ("", ""));
-                        }
-
-                        let tor_label = if tor_open { tl!("Close Sources") } else { tl!("Pick Source") };
-                        let tor_btn = ui.add_enabled(
-                            !job_active,
-                            egui::Button::new(RichText::new(tor_label).size(10.5).color(t.text_dim))
-                                .wrap_mode(egui::TextWrapMode::Extend)
-                                .min_size(egui::vec2(0.0, 23.0))
-                                .fill(t.app_bg)
-                                .stroke(Stroke::new(1.0, t.separator))
-                                .corner_radius(4.0),
-                        );
-                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.magnetSearch"), &tor_btn, tor_label);
-                        if tor_btn.clicked() {
-                            app.ai_advice.lib_open_card = None;
-                            toggle_torrent_drawer(app, ctx, &card_key, query);
-                        }
-                    }
-
-                    let lib_label = if lib_open { tl!("Close FilmLibrary") } else { tl!("Search FilmLibrary") };
-                    let lib_btn = ui.add(
-                        egui::Button::new(
-                            RichText::new(lib_label)
-                                .font(if item.in_local_library { Tokens::semibold(10.5) } else { Tokens::ui(10.5) })
-                                .color(if item.in_local_library { Color32::WHITE } else { t.text_dim }),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Extend)
-                        .min_size(egui::vec2(0.0, 23.0))
-                        .fill(if item.in_local_library { Color32::from_rgb(16, 185, 129) } else { t.app_bg })
-                        .stroke(if item.in_local_library { Stroke::NONE } else { Stroke::new(1.0, t.separator) })
-                        .corner_radius(4.0),
-                    );
-                    app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.libSearch"), &lib_btn, lib_label);
-                    if lib_btn.clicked() {
-                        app.ai_advice.torrent_open_card = None;
-                        toggle_library_shots_drawer(app, ctx, &card_key, lib_query, &item.matched_local_film);
-                    }
-                });
-
-                if lib_open {
-                    let target_tick = item.covered_timecodes.first().and_then(|tc| parse_tc_start_ms(tc)).map(ms_to_tick);
-                    draw_card_library_shots_drawer(app, ctx, ui, t, &card_key, target_tick);
-                }
-                if tor_open {
-                    draw_card_torrent_drawer(app, ctx, ui, t, (&card_key, cat_id), item);
-                }
-            } else if !query.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let copy_btn = ui.add(
-                            egui::Button::new(RichText::new(tl!("Copy Query")).size(10.5).color(t.text))
-                                .wrap_mode(egui::TextWrapMode::Extend)
-                                .min_size(egui::vec2(0.0, 22.0))
-                                .fill(t.app_bg)
-                                .stroke(Stroke::new(1.0, t.field_border))
-                                .corner_radius(4.0),
-                        );
-                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.copy"), &copy_btn, tl!("Copy Query"));
-                        if copy_btn.on_hover_text(query).clicked() {
-                            ctx.copy_text(query.to_owned());
-                            app.ui.status = tlf!("Copied search term: {term}", term = query);
-                        }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(query).font(Tokens::mono(10.5)).color(t.text_faint)).truncate()).on_hover_text(query);
-                        });
-                    });
+                    ui.spinner();
+                    ui.label(RichText::new(tl!("Importing media & 720p proxy into project bin…")).size(10.5).color(t.text));
                 });
+            }
+
+            if is_expanded {
+                draw_source_card_expanded_body(app, ctx, ui, t, &meta, item);
             }
         });
 
-    let left_bar = Rect::from_min_size(frame_resp.response.rect.min, egui::vec2(3.5, frame_resp.response.rect.height()));
+    let left_bar = Rect::from_min_size(frame_resp.response.rect.min, egui::vec2(3.0, frame_resp.response.rect.height()));
     ui.painter().rect_filled(left_bar, 2.0, accent);
+}
+
+fn draw_source_card_quick_action(
+    app: &mut FilmcraftApp,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    m: &SourceCardMeta<'_>,
+    item: &SourceRecommendation,
+) {
+    if m.cat_id == "broll_videos" {
+        let btn = ui.add(
+            egui::Button::new(RichText::new(tl!("Go Search")).font(Tokens::semibold(10.0)).color(Color32::WHITE))
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .min_size(egui::vec2(0.0, 21.0))
+                .fill(Color32::from_rgb(217, 119, 6))
+                .corner_radius(4.0),
+        );
+        app.auto.add_response(&format!("aiAdvice.src.{}.{}.storyblocks", m.cat_id, m.idx), &btn, tl!("Go Search"));
+        if btn.on_hover_text(m.query).clicked() {
+            let url = storyblocks_search_url(m.query);
+            crate::links::open(app, ctx, &url);
+        }
+        return;
+    }
+
+    if m.is_imported {
+        let open_src = ui.add_enabled(
+            !m.import_busy,
+            egui::Button::new(RichText::new(tl!("Open")).font(Tokens::semibold(10.0)).color(Color32::WHITE))
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .min_size(egui::vec2(0.0, 21.0))
+                .fill(t.accent)
+                .corner_radius(4.0),
+        );
+        app.auto.add_response(&format!("aiAdvice.src.{}.{}.openSource", m.cat_id, m.idx), &open_src, tl!("Open"));
+        if open_src.clicked() {
+            open_imported_item_in_source(app, ctx, m.card_key, item, None);
+        }
+        return;
+    }
+
+    let is_film_cat = matches!(m.cat_id, "movies" | "documentaries");
+    let label = if is_film_cat { tl!("One-Click Import") } else { tl!("One-Click Download") };
+    let auto_id =
+        if is_film_cat { format!("aiAdvice.src.{}.{}.oneClickImport", m.cat_id, m.idx) } else { format!("aiAdvice.src.{}.{}.quickDownload", m.cat_id, m.idx) };
+    let btn = ui.add_enabled(
+        !m.job_active,
+        egui::Button::new(RichText::new(label).font(Tokens::semibold(10.0)).color(if m.job_active { t.text_dim } else { Color32::WHITE }))
+            .wrap_mode(egui::TextWrapMode::Extend)
+            .min_size(egui::vec2(0.0, 21.0))
+            .fill(if m.job_active { t.field_bg } else { t.accent })
+            .corner_radius(4.0),
+    );
+    app.auto.add_response(&auto_id, &btn, label);
+    if btn.clicked() {
+        app.ai_advice.candidates_open_card = None;
+        app.ai_advice.ia_open_card = None;
+        app.ai_advice.torrent_open_card = None;
+        if is_film_cat {
+            start_openlist_auto_ingest(app, ctx, (m.card_key, m.cat_id), (m.query, &item.title), ("", ""));
+        } else {
+            start_source_ingest(app, ctx, (m.card_key, m.cat_id), ("", m.query), &item.title, &item.scenes_to_clip);
+        }
+    }
+}
+
+fn draw_source_card_expanded_body(
+    app: &mut FilmcraftApp,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    m: &SourceCardMeta<'_>,
+    item: &SourceRecommendation,
+) {
+    let is_core = item.priority == "must";
+    if is_core || !item.subtitle.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
+            if is_core {
+                paint_subtle_tag(ui, tl!("Core Pick"), Color32::from_rgb(245, 158, 11));
+            }
+            if !item.subtitle.is_empty() {
+                ui.label(RichText::new(&item.subtitle).size(10.5).color(t.text_faint));
+            }
+        });
+    }
+
+    if !item.scenes_to_clip.is_empty() {
+        egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(5.0).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new(tl!("Suggested Shots")).font(Tokens::semibold(10.0)).color(m.accent));
+            ui.add(egui::Label::new(RichText::new(&item.scenes_to_clip).size(11.0).color(t.text)).wrap());
+        });
+    }
+
+    if !item.why.is_empty() {
+        ui.add(egui::Label::new(RichText::new(&item.why).size(10.5).color(t.text_dim)).wrap());
+    }
+
+    if m.is_imported && !item.highlight_cues.is_empty() {
+        draw_card_highlight_cues(app, ctx, ui, t, m.card_key, item);
+    }
+
+    if !item.covered_timecodes.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+            ui.label(RichText::new(tl!("Covers:")).size(10.0).color(t.text_faint));
+            for (ti, tc) in item.covered_timecodes.iter().enumerate() {
+                draw_timecode_seek(app, ui, t, short_tc(tc), Tick::ZERO, &format!("aiAdvice.src.{}.{}.tc.{ti}", m.cat_id, m.idx));
+            }
+        });
+    }
+
+    let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().rect_filled(sep_rect, 0.0, t.separator);
+    draw_source_card_secondary_actions(app, ctx, ui, t, m, item);
+}
+
+fn draw_source_card_secondary_actions(
+    app: &mut FilmcraftApp,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    m: &SourceCardMeta<'_>,
+    item: &SourceRecommendation,
+) {
+    let promote_busy = app.ai_advice.promote_pending.as_ref().is_some_and(|(ck, _)| ck == m.card_key);
+
+    if matches!(m.cat_id, "youtube_videos" | "public_materials") {
+        let picker_open = app.ai_advice.candidates_open_card.as_deref() == Some(m.card_key);
+        let ia_open = app.ai_advice.ia_open_card.as_deref() == Some(m.card_key);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+            if m.is_imported && !item.in_local_library && !item.imported_file_id.is_empty() {
+                let label = if promote_busy { tl!("Saving…") } else { tl!("Save to Library") };
+                let promote = ui.add_enabled(
+                    !promote_busy,
+                    egui::Button::new(RichText::new(label).size(10.5).color(t.text))
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .min_size(egui::vec2(0.0, 22.0))
+                        .fill(t.app_bg)
+                        .stroke(Stroke::new(1.0, t.field_border))
+                        .corner_radius(4.0),
+                );
+                if promote.clicked() {
+                    request_promote_to_library(app, ctx, m.card_key, m.cat_id, &item.imported_file_id);
+                }
+            }
+
+            let btn_label = if picker_open {
+                tl!("Close Picker")
+            } else if m.is_imported {
+                tl!("Change Video")
+            } else {
+                tl!("Pick Candidate")
+            };
+            let get_btn = ui.add_enabled(
+                !m.job_active,
+                egui::Button::new(RichText::new(btn_label).size(10.5).color(t.text_dim))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .min_size(egui::vec2(0.0, 22.0))
+                    .fill(t.app_bg)
+                    .stroke(Stroke::new(1.0, t.separator))
+                    .corner_radius(4.0),
+            );
+            app.auto.add_response(&format!("aiAdvice.src.{}.{}.getVideo", m.cat_id, m.idx), &get_btn, btn_label);
+            if get_btn.clicked() {
+                app.ai_advice.ia_open_card = None;
+                toggle_candidate_picker(app, ctx, m.card_key, m.query);
+            }
+
+            if m.cat_id == "public_materials" {
+                let ia_label = if ia_open { tl!("Close IA") } else { tl!("Search IA Archive") };
+                let ia_btn = ui.add_enabled(
+                    !m.job_active,
+                    egui::Button::new(RichText::new(ia_label).size(10.5).color(Color32::from_rgb(16, 185, 129)))
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .min_size(egui::vec2(0.0, 22.0))
+                        .fill(t.app_bg)
+                        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 185, 129, 120)))
+                        .corner_radius(4.0),
+                );
+                app.auto.add_response(&format!("aiAdvice.src.{}.{}.iaSearch", m.cat_id, m.idx), &ia_btn, ia_label);
+                if ia_btn.clicked() {
+                    app.ai_advice.candidates_open_card = None;
+                    toggle_ia_drawer(app, ctx, m.card_key, m.query);
+                }
+            }
+
+            if !m.query.is_empty() {
+                let copy_btn = ui.add(
+                    egui::Button::new(RichText::new(tl!("Copy Query")).size(10.5).color(t.text_dim))
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .min_size(egui::vec2(0.0, 22.0))
+                        .fill(t.app_bg)
+                        .stroke(Stroke::new(1.0, t.separator))
+                        .corner_radius(4.0),
+                );
+                if copy_btn.on_hover_text(m.query).clicked() {
+                    ctx.copy_text(m.query.to_owned());
+                    app.ui.status = tlf!("Copied search term: {term}", term = m.query);
+                }
+            }
+        });
+
+        if picker_open {
+            draw_card_candidate_drawer(app, ctx, ui, t, (m.card_key, m.cat_id), item);
+        }
+        if ia_open {
+            draw_card_ia_drawer(app, ctx, ui, t, m.card_key, item);
+        }
+    } else if m.cat_id == "broll_videos" {
+        if !m.query.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                let copy_btn = ui.add(
+                    egui::Button::new(RichText::new(tl!("Copy Query")).size(10.5).color(t.text_dim))
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .min_size(egui::vec2(0.0, 22.0))
+                        .fill(t.app_bg)
+                        .stroke(Stroke::new(1.0, t.separator))
+                        .corner_radius(4.0),
+                );
+                if copy_btn.on_hover_text(m.query).clicked() {
+                    ctx.copy_text(m.query.to_owned());
+                    app.ui.status = tlf!("Copied search term: {term}", term = m.query);
+                }
+                ui.label(RichText::new(m.query).font(Tokens::mono(10.0)).color(t.text_faint));
+            });
+        }
+    } else if matches!(m.cat_id, "movies" | "documentaries") {
+        let lib_open = app.ai_advice.lib_open_card.as_deref() == Some(m.card_key);
+        let tor_open = app.ai_advice.torrent_open_card.as_deref() == Some(m.card_key);
+        let lib_query = if !item.scenes_to_clip.trim().is_empty() { item.scenes_to_clip.as_str() } else { m.query };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+            if m.is_imported && !item.in_local_library && !item.imported_file_id.is_empty() {
+                let label = if promote_busy { tl!("Saving…") } else { tl!("Save to Library") };
+                let promote = ui.add_enabled(
+                    !promote_busy,
+                    egui::Button::new(RichText::new(label).size(10.5).color(t.text))
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .min_size(egui::vec2(0.0, 22.0))
+                        .fill(t.app_bg)
+                        .stroke(Stroke::new(1.0, t.field_border))
+                        .corner_radius(4.0),
+                );
+                if promote.clicked() {
+                    request_promote_to_library(app, ctx, m.card_key, m.cat_id, &item.imported_file_id);
+                }
+            }
+
+            let tor_label = if tor_open {
+                tl!("Close Sources")
+            } else if m.is_imported {
+                tl!("Change Source")
+            } else {
+                tl!("Pick Source")
+            };
+            let tor_btn = ui.add_enabled(
+                !m.job_active,
+                egui::Button::new(RichText::new(tor_label).size(10.5).color(t.text_dim))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .min_size(egui::vec2(0.0, 22.0))
+                    .fill(t.app_bg)
+                    .stroke(Stroke::new(1.0, t.separator))
+                    .corner_radius(4.0),
+            );
+            app.auto.add_response(&format!("aiAdvice.src.{}.{}.magnetSearch", m.cat_id, m.idx), &tor_btn, tor_label);
+            if tor_btn.clicked() {
+                app.ai_advice.lib_open_card = None;
+                toggle_torrent_drawer(app, ctx, m.card_key, m.query, &item.title);
+            }
+
+            let lib_label = if lib_open { tl!("Close FilmLibrary") } else { tl!("Search FilmLibrary") };
+            let lib_btn = ui.add(
+                egui::Button::new(
+                    RichText::new(lib_label)
+                        .font(if item.in_local_library { Tokens::semibold(10.5) } else { Tokens::ui(10.5) })
+                        .color(if item.in_local_library { Color32::WHITE } else { t.text_dim }),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .min_size(egui::vec2(0.0, 22.0))
+                .fill(if item.in_local_library { Color32::from_rgb(16, 185, 129) } else { t.app_bg })
+                .stroke(if item.in_local_library { Stroke::NONE } else { Stroke::new(1.0, t.separator) })
+                .corner_radius(4.0),
+            );
+            app.auto.add_response(&format!("aiAdvice.src.{}.{}.libSearch", m.cat_id, m.idx), &lib_btn, lib_label);
+            if lib_btn.clicked() {
+                app.ai_advice.torrent_open_card = None;
+                toggle_library_shots_drawer(app, ctx, m.card_key, lib_query, &item.matched_local_film);
+            }
+        });
+
+        if lib_open {
+            let target_tick = item.covered_timecodes.first().and_then(|tc| parse_tc_start_ms(tc)).map(ms_to_tick);
+            draw_card_library_shots_drawer(app, ctx, ui, t, m.card_key, target_tick);
+        }
+        if tor_open {
+            draw_card_torrent_drawer(app, ctx, ui, t, (m.card_key, m.cat_id), item);
+        }
+    }
 }
 
 fn draw_card_highlight_cues(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, card_key: &str, item: &SourceRecommendation) {
@@ -3642,6 +3622,7 @@ fn sync_project_source_plan_cache(app: &mut FilmcraftApp, ctx: &egui::Context) {
     app.ai_advice.torrent_loading_card = None;
     app.ai_advice.torrent_pending = None;
     app.ai_advice.torrent_error = None;
+    app.ai_advice.expanded_source_cards.clear();
 
     let Some(pid) = project_id else {
         return;
@@ -5219,18 +5200,18 @@ fn poll_integrations_and_agents(app: &mut FilmcraftApp, ctx: &egui::Context) {
 // MAJI-42: Magnet Search (`torrent-search` MCP) + OpenList (115 / Quark) Bridge
 // ---------------------------------------------------------------------------
 
-fn toggle_torrent_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, card_key: &str, query: &str) {
+fn toggle_torrent_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, card_key: &str, query: &str, title: &str) {
     if app.ai_advice.torrent_open_card.as_deref() == Some(card_key) {
         app.ai_advice.torrent_open_card = None;
         return;
     }
     app.ai_advice.torrent_open_card = Some(card_key.to_owned());
-    if !app.ai_advice.torrent_by_card.contains_key(card_key) && !query.trim().is_empty() {
-        request_torrent_search(app, ctx, card_key, query);
+    if !app.ai_advice.torrent_by_card.contains_key(card_key) && !(query.trim().is_empty() && title.trim().is_empty()) {
+        request_torrent_search(app, ctx, card_key, query, title);
     }
 }
 
-fn request_torrent_search(app: &mut FilmcraftApp, ctx: &egui::Context, card_key: &str, query: &str) {
+fn request_torrent_search(app: &mut FilmcraftApp, ctx: &egui::Context, card_key: &str, query: &str, title: &str) {
     let Some(hook) = &app.hooks.packaging_analyze else {
         app.ai_advice.torrent_error = Some((card_key.to_owned(), tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned()));
         return;
@@ -5242,7 +5223,7 @@ fn request_torrent_search(app: &mut FilmcraftApp, ctx: &egui::Context, card_key:
     app.ai_advice.torrent_pending = Some((card_key.to_owned(), rx));
     hook(
         "torrent-search".to_owned(),
-        json!({ "query": query, "limit": 6 }),
+        json!({ "query": query, "title": title, "limit": 6 }),
         Box::new(move |result| {
             let parsed = result.and_then(|value| {
                 let arr = value.get("results").cloned().unwrap_or_else(|| json!([]));
@@ -6261,6 +6242,10 @@ fn poll_agent_mcp_hub(app: &mut FilmcraftApp, ctx: &egui::Context) {
 
 /// Request a fresh or appended whole-project recommendation list in the background.
 pub fn request_whole_project_source_plan(app: &mut FilmcraftApp, ctx: &egui::Context, append: bool) {
+    request_whole_project_source_plan_focused(app, ctx, append, None);
+}
+
+fn request_whole_project_source_plan_focused(app: &mut FilmcraftApp, ctx: &egui::Context, append: bool, focus_category: Option<&str>) {
     let Some(seq_end) = active_sequence_end_tick(&app.session) else {
         app.ai_advice.source_error = Some(tl!("Open a sequence with media or captions first.").to_owned());
         return;
@@ -6269,10 +6254,11 @@ pub fn request_whole_project_source_plan(app: &mut FilmcraftApp, ctx: &egui::Con
     let title = active_title(app);
     let project_id = active_server_project_id(&app.session).unwrap_or_default();
     let mode = if append && app.ai_advice.source_plan.is_some() { "append" } else { "fresh" };
+    let focus = focus_category.unwrap_or("");
     let cached_srt = app.ai_advice.source_plan.as_ref().map(|p| p.transcribed_srt.trim()).filter(|s| !s.is_empty()).map(str::to_owned);
 
     // Priority 1: full-sequence captions or transcript.
-    let (payload, transcribing) = if let Some((srt, is_srt)) = extract_range_srt(&app.session, Tick::ZERO, seq_end) {
+    let (mut payload, transcribing) = if let Some((srt, is_srt)) = extract_range_srt(&app.session, Tick::ZERO, seq_end) {
         (json!({ "title": title, "project_id": project_id, "mode": mode, "text": srt, "is_srt": is_srt }), false)
     } else if let Some(srt) = cached_srt {
         // Priority 2: reuse cached project transcription for instant append / re-analysis.
@@ -6303,6 +6289,11 @@ pub fn request_whole_project_source_plan(app: &mut FilmcraftApp, ctx: &egui::Con
             return;
         }
     };
+    if !focus.is_empty()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("focus_category".to_owned(), json!(focus));
+    }
 
     app.ai_advice.source_error = None;
     app.ai_advice.source_transcribing = transcribing;

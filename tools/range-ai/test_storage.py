@@ -1675,6 +1675,56 @@ class ServerApiTests(unittest.TestCase):
                 self.assertIsNotNone(auto_done)
                 self.assertEqual(auto_done["status"], "done", auto_done.get("error"))
                 self.assertTrue(auto_done["virtual_path"].startswith("/server-files/"))
+
+                # 6. Documentary query noise stripping + 0-torrent -> automatic YouTube fallback
+                variants = openlist_bridge._torrent_query_variants("The Age of AI PBS NOVA", "The Age of AI: And Our Human Future")
+                self.assertIn("The Age of AI", variants)
+
+                import project_media_ingest
+                yt_fallback_calls: list[str] = []
+
+                def _fake_yt_run(st_arg, jid_arg):
+                    yt_fallback_calls.append(jid_arg)
+                    project_media_ingest._update_job(jid_arg, status="done", stage_label="YT fallback ok", percent=100.0, virtual_path="/server-files/yt-fb/doc.mp4")
+
+                with umock.patch.object(agent_mcp_bridge, "call_mcp_tool", return_value={"ok": True, "text": ""}), umock.patch.object(
+                    project_media_ingest,
+                    "search_candidates",
+                    return_value={"results": [{"id": "ytDoc1", "title": "The Age of AI Full Documentary", "url": "https://www.youtube.com/watch?v=ytDoc1", "duration_sec": 2400}]},
+                ), umock.patch.object(project_media_ingest, "_run_project_ingest_job", side_effect=_fake_yt_run):
+                    st, _, data = self.request(
+                        "POST",
+                        "/api/v1/packaging-analyzer/openlist-auto-ingest",
+                        body=json.dumps({"project_id": "", "card_key": "documentaries:0", "category": "documentaries", "query": "The Age of AI PBS NOVA", "title": "The Age of AI"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    self.assertEqual(st, 202)
+                    fb_jid = json.loads(data)["job"]["job_id"]
+                    deadline = time.monotonic() + 8.0
+                    while time.monotonic() < deadline and fb_jid not in yt_fallback_calls:
+                        time.sleep(0.1)
+                    self.assertIn(fb_jid, yt_fallback_calls)
+
+                # 7. Per-category focus_category append only appends to the requested category
+                import source_planner
+                st_c, _, cdata = self.request("POST", "/api/v1/storage/projects", body=json.dumps({"name": "FocusAppendTest"}).encode("utf-8"), headers={"Content-Type": "application/json"})
+                self.assertEqual(st_c, 201)
+                cdata_obj = json.loads(cdata)
+                pid = (cdata_obj.get("project") or cdata_obj)["id"]
+                with umock.patch.object(
+                    source_planner,
+                    "_call_llm_for_plan",
+                    side_effect=[
+                        ({"core_themes": ["AI"], "movies": [{"title": "Her"}], "documentaries": [{"title": "Human Nature"}]}, "mock"),
+                        ({"core_themes": ["AI"], "movies": [{"title": "ShouldBeIgnored"}], "documentaries": [{"title": "Human Nature"}, {"title": "AlphaGo"}]}, "mock"),
+                    ],
+                ):
+                    p1 = source_planner.generate_source_plan("Test", "00:00:01 AI", project_id=pid, projects_dir=self.server.storage.projects_root, mode="fresh")
+                    self.assertEqual(len(p1["documentaries"]), 1)
+                    self.assertEqual(len(p1["movies"]), 1)
+                    p2 = source_planner.generate_source_plan("Test", "00:00:01 AI", project_id=pid, projects_dir=self.server.storage.projects_root, mode="append", focus_category="documentaries")
+                    self.assertEqual([d["title"] for d in p2["documentaries"]], ["Human Nature", "AlphaGo"])
+                    self.assertEqual([m["title"] for m in p2["movies"]], ["Her"])
         finally:
             ol_srv.shutdown()
             ol_srv.server_close()

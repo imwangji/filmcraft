@@ -510,6 +510,7 @@ class Handler(SimpleHTTPRequestHandler):
             title = parsed.get("title") if isinstance(parsed.get("title"), str) and parsed.get("title").strip() else "FilmCraft 工程"
             project_id = parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else ""
             mode = parsed.get("mode") if isinstance(parsed.get("mode"), str) else "fresh"
+            focus_category = parsed.get("focus_category") if isinstance(parsed.get("focus_category"), str) else ""
             text = parsed.get("text") if isinstance(parsed.get("text"), str) else ""
             transcribed_srt = ""
             if not text.strip() and project_id:
@@ -537,6 +538,7 @@ class Handler(SimpleHTTPRequestHandler):
                 project_id=project_id,
                 projects_dir=self.server.storage.projects_root,
                 mode=mode,
+                focus_category=focus_category,
             )
             return self.json(plan)
 
@@ -724,8 +726,9 @@ class Handler(SimpleHTTPRequestHandler):
         if sub == "/torrent-search" and self.command == "POST":
             parsed = self._read_json_dict(64 * 1024)
             query = parsed.get("query") if isinstance(parsed.get("query"), str) else ""
+            title = parsed.get("title") if isinstance(parsed.get("title"), str) else ""
             limit = parsed.get("limit", 6)
-            return self.json(openlist_bridge.search_torrents_structured(query, limit=limit))
+            return self.json(openlist_bridge.search_torrents_structured(query, limit=limit, title=title))
 
         if sub == "/openlist-status" and self.command in {"GET", "POST"}:
             if self.command == "POST":
