@@ -64,6 +64,8 @@ async fn request_packaging_analyzer(endpoint: &str, body: Value, language: Langu
         "openlist-offline" => "/api/v1/packaging-analyzer/openlist-offline",
         "openlist-list" => "/api/v1/packaging-analyzer/openlist-list",
         "openlist-pull" => "/api/v1/packaging-analyzer/openlist-pull",
+        "openlist-auto-ingest" => "/api/v1/packaging-analyzer/openlist-auto-ingest",
+        "openlist-auto-ingest-batch" => "/api/v1/packaging-analyzer/openlist-auto-ingest-batch",
         "media-search" => "/api/v1/packaging-analyzer/media-search",
         "media-download" => "/api/v1/packaging-analyzer/media-download",
         "media-downloads" => "/api/v1/packaging-analyzer/media-downloads",

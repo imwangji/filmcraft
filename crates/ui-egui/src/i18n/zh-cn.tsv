@@ -4247,3 +4247,16 @@
 	Pulled video from OpenList into FilmLibrary: {name}	已从 OpenList 拉取视频到镜头库：{name}
 	Connected to local OpenList.	已成功连接本地 OpenList。
 	Started pulling {name} from OpenList…	已开始从 OpenList 拉取 {name}…
+	One-Click Import	一键导入
+	Import All ({count})	一键全部导入 ({count})
+	Importing {active} ({done}/{total})	导入中 {active} 项（已完成 {done}/{total}）
+	115 Ready	115 就绪
+	Log In	去登录
+	Settings	设置
+	Hide Cloud	收起网盘
+	Cloud	网盘
+	Close Sources	收起片源
+	Pick Source	选片源
+	Change Source	换片源
+	Finding 1080p sources…	正在找 1080p 片源…
+	No matches found. Paste a magnet link below to import.	暂未搜到片源，可在下方粘贴磁力链接直接导入。

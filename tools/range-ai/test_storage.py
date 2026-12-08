@@ -1646,6 +1646,29 @@ class ServerApiTests(unittest.TestCase):
                     time.sleep(0.1)
                 self.assertIsNotNone(done_job)
                 self.assertTrue((fake_films_dir / "Interstellar.2014.1080p.mp4").is_file())
+
+                # 5. 1-click openlist-auto-ingest (search -> isolated /115/FilmCraft/<job> -> subfolder scan -> Storage ingest + cache dedup)
+                st, _, data = self.request(
+                    "POST",
+                    "/api/v1/packaging-analyzer/openlist-auto-ingest",
+                    body=json.dumps({"project_id": "", "card_key": "movies:0", "category": "movies", "query": "Interstellar 2014", "title": "Interstellar"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 202)
+                auto_jid = json.loads(data)["job"]["job_id"]
+                deadline = time.monotonic() + 12.0
+                auto_done = None
+                while time.monotonic() < deadline:
+                    _, _, sdata = self.request("POST", "/api/v1/packaging-analyzer/source-ingest-status", body=b"{}", headers={"Content-Type": "application/json"})
+                    jobs = json.loads(sdata)["jobs"]
+                    m = next((j for j in jobs if j["job_id"] == auto_jid and j["status"] in {"done", "failed"}), None)
+                    if m:
+                        auto_done = m
+                        break
+                    time.sleep(0.15)
+                self.assertIsNotNone(auto_done)
+                self.assertEqual(auto_done["status"], "done", auto_done.get("error"))
+                self.assertTrue(auto_done["virtual_path"].startswith("/server-files/"))
         finally:
             ol_srv.shutdown()
             ol_srv.server_close()

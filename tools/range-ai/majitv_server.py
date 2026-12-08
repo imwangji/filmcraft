@@ -774,6 +774,29 @@ class Handler(SimpleHTTPRequestHandler):
             )
             return self.json(result, 202)
 
+        if sub == "/openlist-auto-ingest" and self.command == "POST":
+            parsed = self._read_json_dict(64 * 1024)
+            result = openlist_bridge.enqueue_openlist_auto_ingest(
+                self.server.storage,
+                project_id=parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else "",
+                card_key=parsed.get("card_key") if isinstance(parsed.get("card_key"), str) else "",
+                category=parsed.get("category") if isinstance(parsed.get("category"), str) else "movies",
+                query=parsed.get("query") if isinstance(parsed.get("query"), str) else "",
+                title=parsed.get("title") if isinstance(parsed.get("title"), str) else "",
+                torrent_id=parsed.get("torrent_id") if isinstance(parsed.get("torrent_id"), str) else "",
+                magnet=parsed.get("magnet") if isinstance(parsed.get("magnet"), str) else "",
+            )
+            return self.json(result, 202)
+
+        if sub == "/openlist-auto-ingest-batch" and self.command == "POST":
+            parsed = self._read_json_dict(256 * 1024)
+            result = openlist_bridge.enqueue_openlist_auto_ingest_batch(
+                self.server.storage,
+                project_id=parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else "",
+                items=parsed.get("items") if isinstance(parsed.get("items"), list) else [],
+            )
+            return self.json(result, 202)
+
         if sub == "/media-search" and self.command == "POST":
             if self.headers.get_content_type() != "application/json":
                 raise gateway.Failure("请求类型须为 application/json。", 415)

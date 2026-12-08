@@ -368,11 +368,26 @@ def parse_torrent_search_text(raw_text: str, limit: int = 6) -> list[dict[str, A
             }
         )
 
-    def _rank(entry: dict[str, Any]) -> tuple[int, int, int]:
+    def _parse_size_gb(raw: str) -> float:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*(tib|tb|gib|gb|mib|mb)", (raw or "").lower())
+        if not m:
+            return 3.0
+        val = float(m.group(1))
+        unit = m.group(2)
+        if unit in {"tib", "tb"}:
+            return val * 1024.0
+        if unit in {"mib", "mb"}:
+            return val / 1024.0
+        return val
+
+    def _rank(entry: dict[str, Any]) -> tuple[int, int, int, int]:
         low = entry["filename"].lower()
-        res_score = 3 if ("1080p" in low or "2160p" in low or "4k" in low) else (1 if "720p" in low else 0)
-        codec_score = 1 if ("x264" in low or "h264" in low or "x265" in low or "hevc" in low or "mp4" in low) else 0
-        return (res_score, codec_score, entry["seeders"])
+        gb = _parse_size_gb(entry["size"])
+        # Prefer 1080p reasonable-size (0.4..8 GB) MP4/H264/H265 for fast 115 download + proxy
+        res_score = 3 if "1080p" in low else (2 if ("2160p" in low or "4k" in low) else (1 if "720p" in low else 0))
+        size_ok = 2 if (0.35 <= gb <= 6.5) else (1 if gb <= 14.0 else 0)
+        mp4_bonus = 2 if ("mp4" in low or "yify" in low or "yts" in low or "x264" in low or "h264" in low) else (1 if ("x265" in low or "hevc" in low) else 0)
+        return (res_score, size_ok, mp4_bonus, entry["seeders"])
 
     items.sort(key=_rank, reverse=True)
     return items[: max(1, min(12, int(limit or 6)))]
@@ -555,11 +570,11 @@ def _run_openlist_pull_job(store: storage_mod.Storage, job_id: str) -> None:
 
         safe_name = re.sub(r'[<>:"/\\|?*]+', "_", name).strip() or "openlist_video.mp4"
         tmp_file = stage_dir / safe_name
-        req = Request(raw_url, headers={"User-Agent": "FilmCraft-MAJITV/1.0"})
-        opener = _local_opener() if raw_url.startswith(("http://127.0.0.1", "http://localhost")) else None
-        open_fn = opener.open if opener is not None else urlopen
+        hdrs = _download_headers_from_meta(info)
+        req = Request(raw_url, headers=hdrs)
+        opener = _local_opener()
 
-        with open_fn(req, timeout=60) as resp:
+        with opener.open(req, timeout=60) as resp:
             total = int(resp.headers.get("Content-Length") or info.get("size") or 0)
             if total > MAX_PULL_BYTES:
                 raise RuntimeError("视频体积超出 25 GB 安全上限。")
@@ -689,3 +704,376 @@ def list_openlist_pull_jobs() -> dict[str, Any]:
     with _PULL_LOCK:
         jobs = [dict(_PULL_JOBS[jid]) for jid in reversed(_PULL_ORDER) if jid in _PULL_JOBS]
     return {"jobs": jobs, "has_active": any(j["status"] in {"queued", "downloading", "moving", "ingesting"} for j in jobs)}
+
+
+# ---------------------------------------------------------------------------
+# 4. 1-Click Auto-Ingest: Magnet Search -> OpenList 115 Offline -> Project Bin
+# ---------------------------------------------------------------------------
+
+BTIH_RE = re.compile(r"btih:([0-9a-fA-F]{32,40}|[A-Z2-7]{32})", re.IGNORECASE)
+
+
+def _download_headers_from_meta(info: dict[str, Any]) -> dict[str, str]:
+    headers: dict[str, str] = {"User-Agent": "FilmCraft-MAJITV/1.0"}
+    raw_hdr = info.get("header")
+    parsed_hdr: Any = None
+    if isinstance(raw_hdr, dict):
+        parsed_hdr = raw_hdr
+    elif isinstance(raw_hdr, str) and raw_hdr.strip().startswith("{"):
+        try:
+            parsed_hdr = json.loads(raw_hdr)
+        except json.JSONDecodeError:
+            parsed_hdr = None
+    if isinstance(parsed_hdr, dict):
+        for k, v in parsed_hdr.items():
+            val = v[0] if isinstance(v, list) and v else str(v or "")
+            if k and val:
+                headers[str(k)] = str(val)
+    return headers
+
+
+def _extract_magnet_key(magnet: str) -> str:
+    m = BTIH_RE.search(magnet or "")
+    if m:
+        return f"ol:{m.group(1).lower()}"
+    return project_media_ingest.extract_video_id(magnet or "")
+
+
+def _find_main_video_in_openlist_dir(store: storage_mod.Storage, cfg: dict[str, Any], cloud_dir: str) -> dict[str, Any] | None:
+    """Scan `cloud_dir` (and 1 level of subfolders) for the main video file, skipping tiny sample clips."""
+    candidates: list[dict[str, Any]] = []
+
+    def _scan(path: str, depth: int) -> None:
+        resp = _openlist_authed(store, cfg, "/api/fs/list", method="POST", body={"path": path, "page": 1, "per_page": 100, "refresh": True}, timeout=12.0)
+        if int(resp.get("code") or 0) != 200:
+            return
+        content = ((resp.get("data") or {}).get("content")) or []
+        for entry in content:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip()
+            if not name:
+                continue
+            full = f"{path.rstrip('/')}/{name}" if path != "/" else f"/{name}"
+            if entry.get("is_dir"):
+                if depth < 2:
+                    _scan(full, depth + 1)
+            else:
+                ext = Path(name).suffix.lower()
+                if ext in VIDEO_EXTS:
+                    size = int(entry.get("size") or 0)
+                    candidates.append({"name": name, "path": full, "size": size})
+
+    _scan(cloud_dir, 0)
+    if not candidates:
+        return None
+    non_sample = [c for c in candidates if "sample" not in c["name"].lower() and c["size"] >= 15 * 1024 * 1024]
+    pool = non_sample or candidates
+    pool.sort(key=lambda c: c["size"], reverse=True)
+    return pool[0]
+
+
+def _check_openlist_task_error(store: storage_mod.Storage, cfg: dict[str, Any], task_id: str) -> tuple[bool, str]:
+    """Return `(is_done, error_message)` for a submitted OpenList offline task."""
+    if not task_id:
+        return False, ""
+    for sub in ("done", "undone"):
+        try:
+            tr = _openlist_authed(store, cfg, f"/api/admin/task/offline_download/{sub}", method="GET", timeout=6.0)
+            if int(tr.get("code") or 0) != 200 or not isinstance(tr.get("data"), list):
+                continue
+            for tk in tr["data"]:
+                if isinstance(tk, dict) and str(tk.get("id") or "") == task_id:
+                    err = str(tk.get("error") or "").strip()
+                    if err:
+                        return True, err
+                    if sub == "done":
+                        return True, ""
+                    return False, ""
+        except gateway.Failure:
+            pass
+    return False, ""
+
+
+def _run_openlist_auto_ingest_job(store: storage_mod.Storage, job_id: str) -> None:
+    with project_media_ingest._JOBS_LOCK:
+        job = project_media_ingest._JOBS.get(job_id)
+        if not job:
+            return
+        project_id = job["project_id"]
+        card_key = job["card_key"]
+        query = job["query"]
+        title = job["title"]
+        raw_magnet = job["url"]
+        torrent_id = job.get("torrent_id") or ""
+
+    stage_dir = Path(tempfile.mkdtemp(prefix=f"majitv-olauto-{job_id}-"))
+    try:
+        cfg = _load_raw_config(store)
+        _ensure_token(store, cfg, force_refresh=False)
+
+        magnet = raw_magnet.strip()
+        picked_name = title
+        if not magnet and torrent_id:
+            project_media_ingest._update_job(job_id, status="downloading", stage_label="正在提取磁力链接…", percent=8.0)
+            magnet = resolve_magnet_from_torrent_id(torrent_id)
+        elif not magnet:
+            project_media_ingest._update_job(job_id, status="downloading", stage_label="正在搜索最佳 1080p 片源…", percent=6.0)
+            sr = search_torrents_structured(query or title, limit=6)
+            results = sr.get("results") or []
+            if not results:
+                raise RuntimeError("未搜到该片的可用磁力源，可点「选片源」手动粘贴磁力链接。")
+            best = results[0]
+            picked_name = best.get("filename") or title
+            project_media_ingest._update_job(job_id, status="downloading", stage_label="已选定 1080p 片源，正在提取磁力…", percent=12.0)
+            magnet = resolve_magnet_from_torrent_id(best["id"])
+
+        video_key = _extract_magnet_key(magnet)
+        cached = project_media_ingest.lookup_cached_video(store, video_key)
+        reused = False
+        if cached:
+            reused = True
+            project_media_ingest._update_job(job_id, status="proxying", stage_label="命中本地缓存，直接导入工程…", percent=82.0, reused_cache=True)
+            file_id = cached["file_id"]
+            clean_name = cached["name"]
+            virtual_path = cached["path"]
+            file_url = cached["url"]
+            file_bytes = cached["bytes"]
+            proxy_status = store.ensure_proxy(file_id)
+        else:
+            # Isolated per-job subfolder under the configured mount (e.g. /115/FilmCraft/<job_id>)
+            base_target = (cfg["target_path"] or "/").strip().rstrip("/")
+            if not base_target or base_target == "/":
+                status_snap = get_openlist_status(store)
+                mounts = status_snap.get("mounts") or []
+                base_target = mounts[0].rstrip("/") if mounts else "/115"
+            cloud_dir = f"{base_target}/FilmCraft/{job_id}" if "/FilmCraft" not in base_target else f"{base_target}/{job_id}"
+
+            project_media_ingest._update_job(job_id, status="downloading", stage_label="已推 115 云端离线，等待秒存…", percent=18.0)
+            push_res = push_torrent_to_openlist(store, magnet=magnet, target_path=cloud_dir)
+            tasks = push_res.get("tasks") or []
+            ol_task_id = str(tasks[0].get("id") or "") if tasks and isinstance(tasks[0], dict) else ""
+
+            # Poll until main video appears in cloud_dir (115 秒存 usually succeeds in 2–4 seconds!)
+            video_entry: dict[str, Any] | None = None
+            offline_deadline = time.monotonic() + 480.0
+            poll_idx = 0
+            while time.monotonic() < offline_deadline:
+                time.sleep(2.0 if poll_idx < 10 else 4.0)
+                poll_idx += 1
+                video_entry = _find_main_video_in_openlist_dir(store, cfg, cloud_dir)
+                if video_entry is not None:
+                    break
+                done, terr = _check_openlist_task_error(store, cfg, ol_task_id)
+                if terr:
+                    raise RuntimeError(f"115 云端离线失败：{terr[:180]}")
+                if done:
+                    # Task marked done: re-scan once more with refresh
+                    video_entry = _find_main_video_in_openlist_dir(store, cfg, cloud_dir)
+                    break
+                pct = min(28.0, 18.0 + poll_idx * 0.5)
+                project_media_ingest._update_job(job_id, status="downloading", stage_label="115 云端离线下载中…", percent=round(pct, 1))
+
+            if video_entry is None:
+                raise RuntimeError("115 离线超时或目录内未发现视频文件，可在 OpenList 后台查看任务进度。")
+
+            project_media_ingest._update_job(job_id, status="downloading", stage_label="115 秒存完成，正在高速拉回工程…", percent=30.0)
+            meta = _openlist_authed(store, cfg, "/api/fs/get", method="POST", body={"path": video_entry["path"]}, timeout=15.0)
+            if int(meta.get("code") or 0) != 200 or not isinstance(meta.get("data"), dict):
+                raise RuntimeError(str(meta.get("message") or "无法从 OpenList 获取文件直链"))
+            info = meta["data"]
+            raw_name = str(info.get("name") or video_entry["name"] or "movie.mp4").strip()
+            raw_url = str(info.get("raw_url") or "").strip()
+            sign = str(info.get("sign") or "").strip()
+            if not raw_url:
+                raw_url = f"{cfg['url']}/d{quote(video_entry['path'], safe='/')}"
+                if sign:
+                    raw_url += f"?sign={quote(sign, safe='')}"
+
+            safe_name = re.sub(r'[<>:"/\\|?*]+', "_", raw_name).strip() or "movie.mp4"
+            tmp_file = stage_dir / safe_name
+            req = Request(raw_url, headers=_download_headers_from_meta(info))
+            opener = _local_opener()
+            started = time.monotonic()
+            with opener.open(req, timeout=60) as resp:
+                total = int(resp.headers.get("Content-Length") or info.get("size") or video_entry.get("size") or 0)
+                if total > MAX_PULL_BYTES:
+                    raise RuntimeError("视频体积超出 25 GB 安全上限。")
+                downloaded = 0
+                last_tick = 0.0
+                with open(tmp_file, "wb") as handle:
+                    while True:
+                        chunk = resp.read(512 * 1024)
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+                        downloaded += len(chunk)
+                        if downloaded > MAX_PULL_BYTES:
+                            raise RuntimeError("视频体积超出 25 GB 安全上限。")
+                        now = time.monotonic()
+                        if now - last_tick >= 0.4:
+                            last_tick = now
+                            pct = 30.0 + min(48.0, (downloaded / total) * 48.0) if total > 0 else 55.0
+                            mb = downloaded / (1024 * 1024)
+                            tot_mb = total / (1024 * 1024) if total > 0 else 0.0
+                            spd = mb / max(0.2, now - started)
+                            lbl = f"正在从 115 拉回 {mb:.0f} / {tot_mb:.0f} MB…" if tot_mb > 0 else f"正在从 115 拉回 {mb:.0f} MB…"
+                            project_media_ingest._update_job(
+                                job_id,
+                                status="downloading",
+                                stage_label=lbl,
+                                percent=round(pct, 1),
+                                speed=f"{spd:.1f} MB/s",
+                            )
+
+            project_media_ingest._update_job(job_id, status="ingesting", stage_label="正在写入工程素材库…", percent=80.0, speed="")
+            record = store.ingest_local_file(tmp_file, safe_name, move=True)
+            file_id = record["id"]
+            clean_name = record["name"]
+            virtual_path = record["path"]
+            file_url = record["url"]
+            file_bytes = record["bytes"]
+            proxy_status = record.get("proxy") or {}
+            project_media_ingest.record_cached_video(store, video_key, record, source_url=magnet[:240], title=picked_name or clean_name)
+
+        deadline = time.monotonic() + 300.0
+        while str(proxy_status.get("status") or "") in {"queued", "running"} and time.monotonic() < deadline:
+            p_frac = float(proxy_status.get("progress") or 0.0)
+            project_media_ingest._update_job(
+                job_id,
+                status="proxying",
+                stage_label=f"正在生成 720p 流畅代理 {int(round(p_frac * 100))}%…",
+                percent=round(82.0 + min(1.0, max(0.0, p_frac)) * 16.0, 1),
+            )
+            time.sleep(0.5)
+            proxy_status = store.get_proxy_status(file_id)
+
+        p_state = str(proxy_status.get("status") or "skipped")
+        p_path = str(proxy_status.get("path") or "") if p_state == "ready" else ""
+        p_url = str(proxy_status.get("url") or "") if p_state == "ready" else ""
+        p_bytes = int(proxy_status.get("bytes") or 0) if p_state == "ready" else 0
+
+        project_media_ingest._persist_card_import_state(
+            store,
+            project_id,
+            card_key,
+            {
+                "imported_file_id": file_id,
+                "imported_name": clean_name,
+                "imported_virtual_path": virtual_path,
+                "imported_file_url": file_url,
+                "imported_bytes": file_bytes,
+                "imported_source_url": magnet[:240],
+                "imported_proxy_path": p_path,
+                "imported_proxy_url": p_url,
+                "imported_proxy_bytes": p_bytes,
+            },
+        )
+        project_media_ingest._update_job(
+            job_id,
+            status="done",
+            stage_label="已导入工程素材箱",
+            percent=100.0,
+            file_id=file_id,
+            name=clean_name,
+            virtual_path=virtual_path,
+            file_url=file_url,
+            bytes=file_bytes,
+            proxy_status=p_state,
+            proxy_path=p_path,
+            proxy_url=p_url,
+            proxy_bytes=p_bytes,
+            reused_cache=reused,
+        )
+    except Exception as exc:
+        project_media_ingest._update_job(job_id, status="failed", stage_label="一键导入失败", error=str(exc)[:260])
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def enqueue_openlist_auto_ingest(
+    store: storage_mod.Storage,
+    *,
+    project_id: str,
+    card_key: str,
+    category: str = "movies",
+    query: str = "",
+    title: str = "",
+    torrent_id: str = "",
+    magnet: str = "",
+) -> dict[str, Any]:
+    clean_q = (query or "").strip()
+    clean_title = (title or "").strip()
+    clean_tid = (torrent_id or "").strip()
+    clean_mag = (magnet or "").strip()
+    if not (clean_q or clean_title or clean_tid or clean_mag):
+        raise gateway.Failure("缺少片名、torrent_id 或磁力链接。", 400)
+
+    job_id = uuid.uuid4().hex[:10]
+    job: dict[str, Any] = {
+        "job_id": job_id,
+        "project_id": (project_id or "").strip(),
+        "card_key": (card_key or "").strip(),
+        "category": (category or "movies").strip(),
+        "url": clean_mag,
+        "query": clean_q or clean_title,
+        "torrent_id": clean_tid,
+        "video_key": _extract_magnet_key(clean_mag) if clean_mag else "",
+        "title": (clean_title or clean_q or "电影素材")[:160],
+        "scenes_to_clip": "",
+        "status": "queued",
+        "stage_label": "排队一键导入…",
+        "percent": 2.0,
+        "speed": "",
+        "eta": "",
+        "file_id": "",
+        "name": "",
+        "virtual_path": "",
+        "file_url": "",
+        "bytes": 0,
+        "proxy_status": "",
+        "proxy_path": "",
+        "proxy_url": "",
+        "proxy_bytes": 0,
+        "highlight_cues": [],
+        "reused_cache": False,
+        "needs_cookies": False,
+        "error": "",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    with project_media_ingest._JOBS_LOCK:
+        project_media_ingest._JOBS[job_id] = job
+        project_media_ingest._JOB_ORDER.append(job_id)
+        while len(project_media_ingest._JOB_ORDER) > 64:
+            old = project_media_ingest._JOB_ORDER.pop(0)
+            project_media_ingest._JOBS.pop(old, None)
+    project_media_ingest._EXECUTOR.submit(_run_openlist_auto_ingest_job, store, job_id)
+    return {"job": project_media_ingest._snapshot_job(job)}
+
+
+def enqueue_openlist_auto_ingest_batch(
+    store: storage_mod.Storage,
+    *,
+    project_id: str,
+    items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if not isinstance(items, list) or not items:
+        raise gateway.Failure("没有可一键导入的影视推荐项。", 400)
+    jobs: list[dict[str, Any]] = []
+    for entry in items[:10]:
+        if not isinstance(entry, dict):
+            continue
+        q = str(entry.get("query") or "").strip()
+        t = str(entry.get("title") or "").strip()
+        if not (q or t):
+            continue
+        res = enqueue_openlist_auto_ingest(
+            store,
+            project_id=project_id,
+            card_key=str(entry.get("card_key") or "").strip(),
+            category=str(entry.get("category") or "movies").strip(),
+            query=q,
+            title=t,
+        )
+        jobs.append(res["job"])
+    return {"count": len(jobs), "jobs": jobs}
