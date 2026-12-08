@@ -1219,7 +1219,10 @@ class ServerApiTests(unittest.TestCase):
         import time
         from unittest import mock as umock
 
-        # 1. cookies_args_isolated never passes original cookies.txt directly
+        # 1. cookies_args_isolated never passes original cookies.txt directly & EJS remote component is enabled
+        base_cmd = media_downloader._ytdlp_base_cmd()
+        self.assertIn("--remote-components", base_cmd)
+        self.assertIn("ejs:github", base_cmd)
         ck_dir = Path(self.tmp.name) / "ck_iso_test"
         ck_dir.mkdir(parents=True, exist_ok=True)
         orig_ck = ck_dir / "cookies.txt"

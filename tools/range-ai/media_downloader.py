@@ -311,7 +311,7 @@ def infer_category(url: str, requested: str = "") -> str:
 
 
 def _ytdlp_base_cmd() -> list[str]:
-    cmd = [sys.executable, "-m", "yt_dlp", "--no-warnings"]
+    cmd = [sys.executable, "-m", "yt_dlp", "--no-warnings", "--remote-components", "ejs:github"]
     proxy = detect_proxy()
     if proxy:
         cmd.extend(["--proxy", proxy])
