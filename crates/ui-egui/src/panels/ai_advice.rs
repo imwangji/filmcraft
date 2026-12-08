@@ -225,6 +225,32 @@ pub struct State {
     agent_poll_pending: Option<Receiver<Result<AgentTasksResponse, String>>>,
     agent_last_poll_secs: f64,
     agent_error: Option<String>,
+    torrent_open_card: Option<String>,
+    torrent_by_card: BTreeMap<String, Vec<TorrentHit>>,
+    torrent_loading_card: Option<String>,
+    torrent_pending: Option<(String, Receiver<Result<Vec<TorrentHit>, String>>)>,
+    torrent_error: Option<(String, String)>,
+    manual_magnet_input: String,
+    openlist_initialized: bool,
+    openlist_status: Option<OpenListStatus>,
+    openlist_status_pending: Option<Receiver<Result<OpenListStatus, String>>>,
+    openlist_last_poll_secs: f64,
+    openlist_config_open: bool,
+    openlist_url_input: String,
+    openlist_user_input: String,
+    openlist_pass_input: String,
+    openlist_path_input: String,
+    openlist_tool_input: String,
+    openlist_config_pending: Option<Receiver<Result<OpenListStatus, String>>>,
+    openlist_offline_busy: Option<String>,
+    openlist_offline_pending: Option<Receiver<Result<String, String>>>,
+    openlist_browser_open: bool,
+    openlist_browser_path: String,
+    openlist_files: Vec<OpenListEntry>,
+    openlist_list_pending: Option<Receiver<Result<(String, Vec<OpenListEntry>), String>>>,
+    openlist_pull_pending: Option<Receiver<Result<OpenListPullJob, String>>>,
+    openlist_imported_pull_ids: HashSet<String>,
+    openlist_error: Option<String>,
     assets_doc: Option<ClipAssetSearchDoc>,
     assets_pending: Option<Receiver<Result<ClipAssetSearchDoc, String>>>,
     assets_error: Option<String>,
@@ -401,6 +427,86 @@ pub struct AgentTasksResponse {
     pub tasks: Vec<AgentTask>,
     pub has_active: bool,
     pub available_agents: AgentAvailability,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct TorrentHit {
+    pub id: String,
+    pub filename: String,
+    pub size: String,
+    pub seeders: u64,
+    pub leechers: u64,
+    pub source: String,
+    pub date: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OpenListConfigView {
+    pub url: String,
+    pub username: String,
+    pub target_path: String,
+    pub tool: String,
+    pub has_credentials: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OpenListOfflineTask {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    pub status: String,
+    pub progress: f32,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OpenListPullJob {
+    pub job_id: String,
+    pub ol_path: String,
+    pub name: String,
+    pub destination: String,
+    pub status: String,
+    pub stage_label: String,
+    pub percent: f32,
+    pub saved_path: String,
+    pub virtual_path: String,
+    pub file_url: String,
+    pub bytes: u64,
+    pub proxy_path: String,
+    pub proxy_url: String,
+    pub proxy_bytes: u64,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OpenListStatus {
+    pub online: bool,
+    pub version: String,
+    pub site_title: String,
+    pub authenticated: bool,
+    pub auth_error: String,
+    pub tools: Vec<String>,
+    pub recommended_tool: String,
+    pub mounts: Vec<String>,
+    pub offline_tasks: Vec<OpenListOfflineTask>,
+    pub pull_jobs: Vec<OpenListPullJob>,
+    pub config: OpenListConfigView,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OpenListEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub size_mb: f64,
+    pub modified: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1200,15 +1306,15 @@ fn draw_top_tabs_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
 
     egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(7.0).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
         let avail_w = ui.available_width();
-        let seg_w = ((avail_w - 8.0) / 3.0).max(58.0);
+        let seg_w = ((avail_w - 8.0) / 3.0).max(52.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let src_label = if source_busy {
-                tl!("Recommended Film List · …").to_owned()
+                tl!("Film List · …").to_owned()
             } else if source_total > 0 {
-                tlf!("Recommended Film List ({count})", count = source_total)
+                tlf!("Film List ({count})", count = source_total)
             } else {
-                tl!("Recommended Film List").to_owned()
+                tl!("Film List").to_owned()
             };
             let agent_label = if agent_busy { tl!("Agent Dispatch · …").to_owned() } else { tl!("Agent Dispatch").to_owned() };
             let tabs = [
@@ -1219,8 +1325,8 @@ fn draw_top_tabs_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             for (kind, auto_id, label) in tabs {
                 let active = app.ai_advice.top_tab == kind;
                 let btn = ui.add_sized(
-                    egui::vec2(seg_w, 28.0),
-                    egui::Button::new(RichText::new(&label).font(if active { Tokens::semibold(11.5) } else { Tokens::ui(11.5) }).color(if active {
+                    egui::vec2(seg_w, 27.0),
+                    egui::Button::new(RichText::new(&label).font(if active { Tokens::semibold(11.0) } else { Tokens::ui(11.0) }).color(if active {
                         t.text
                     } else {
                         t.text_dim
@@ -2717,6 +2823,11 @@ fn draw_recommended_sources_view(app: &mut FilmcraftApp, ctx: &egui::Context, ui
         draw_broll_watch_folder_bar(app, ctx, ui, t);
     }
 
+    // OpenList (115 / Quark offline & cloud pull) bar for Movies & Documentaries
+    if matches!(active_cat, SourceCategoryTab::Movies | SourceCategoryTab::Documentaries) {
+        draw_openlist_strip(app, ctx, ui, t);
+    }
+
     let scroll_h = ui.available_height().max(80.0);
     egui::ScrollArea::vertical()
         .id_salt(("ai-advice-sources-cards-scroll", active_cat.id()))
@@ -2724,7 +2835,7 @@ fn draw_recommended_sources_view(app: &mut FilmcraftApp, ctx: &egui::Context, ui
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show(ui, |ui| {
-            ui.set_width((ui.available_width() - 8.0).max(120.0));
+            ui.set_width((ui.available_width() - 12.0).max(120.0));
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 9.0);
             if !plan.editor_note.is_empty() {
                 egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(5.0).inner_margin(egui::Margin::symmetric(9, 6)).show(
@@ -3059,9 +3170,10 @@ fn draw_source_recommendation_card(
                 });
             } else if matches!(cat_id, "movies" | "documentaries") {
                 let lib_open = app.ai_advice.lib_open_card.as_deref() == Some(card_key.as_str());
+                let tor_open = app.ai_advice.torrent_open_card.as_deref() == Some(card_key.as_str());
                 let lib_query = if !item.scenes_to_clip.trim().is_empty() { item.scenes_to_clip.as_str() } else { query };
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
                     let lib_label = if lib_open { tl!("Close FilmLibrary") } else { tl!("Search FilmLibrary") };
                     let lib_btn = ui.add(
                         egui::Button::new(RichText::new(lib_label).font(Tokens::semibold(10.5)).color(if item.in_local_library {
@@ -3077,7 +3189,22 @@ fn draw_source_recommendation_card(
                     );
                     app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.libSearch"), &lib_btn, lib_label);
                     if lib_btn.clicked() {
+                        app.ai_advice.torrent_open_card = None;
                         toggle_library_shots_drawer(app, ctx, &card_key, lib_query, &item.matched_local_film);
+                    }
+
+                    let tor_label = if tor_open { tl!("Close Magnets") } else { tl!("Search Magnets") };
+                    let tor_btn = ui.add(
+                        egui::Button::new(RichText::new(tor_label).font(Tokens::semibold(10.5)).color(Color32::WHITE))
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .min_size(egui::vec2(0.0, 23.0))
+                            .fill(Color32::from_rgb(124, 58, 237))
+                            .corner_radius(4.0),
+                    );
+                    app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.magnetSearch"), &tor_btn, tor_label);
+                    if tor_btn.clicked() {
+                        app.ai_advice.lib_open_card = None;
+                        toggle_torrent_drawer(app, ctx, &card_key, query);
                     }
 
                     if !query.is_empty() {
@@ -3100,6 +3227,9 @@ fn draw_source_recommendation_card(
                 if lib_open {
                     let target_tick = item.covered_timecodes.first().and_then(|tc| parse_tc_start_ms(tc)).map(ms_to_tick);
                     draw_card_library_shots_drawer(app, ctx, ui, t, &card_key, target_tick);
+                }
+                if tor_open {
+                    draw_card_torrent_drawer(app, ctx, ui, t, &card_key);
                 }
             } else if !query.is_empty() {
                 ui.horizontal(|ui| {
@@ -3452,6 +3582,11 @@ fn sync_project_source_plan_cache(app: &mut FilmcraftApp, ctx: &egui::Context) {
     app.ai_advice.lib_search_error = None;
     app.ai_advice.watch_initialized = false;
     app.ai_advice.watch_imported_ids.clear();
+    app.ai_advice.torrent_open_card = None;
+    app.ai_advice.torrent_by_card.clear();
+    app.ai_advice.torrent_loading_card = None;
+    app.ai_advice.torrent_pending = None;
+    app.ai_advice.torrent_error = None;
 
     let Some(pid) = project_id else {
         return;
@@ -3747,6 +3882,7 @@ fn bin_path_for_category(cat_id: &str) -> Vec<String> {
         "public_materials" => tl!("Public Materials"),
         "broll_videos" => tl!("B-Roll Videos"),
         "film_library" => tl!("FilmLibrary"),
+        "openlist" => tl!("OpenList Cloud"),
         _ => tl!("YouTube Videos"),
     };
     vec![tl!("AI Assets").to_owned(), sub.to_owned()]
@@ -4684,7 +4820,7 @@ fn draw_agent_hub_view(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egu
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show(ui, |ui| {
-            ui.set_width((ui.available_width() - 8.0).max(120.0));
+            ui.set_width((ui.available_width() - 12.0).max(120.0));
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 10.0);
 
             draw_mcp_toolbox_card(app, ctx, ui, t);
@@ -4699,7 +4835,7 @@ fn draw_mcp_toolbox_card(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut e
         .fill(t.control_surface)
         .stroke(Stroke::new(1.0, t.separator))
         .corner_radius(7.0)
-        .inner_margin(egui::Margin { left: 14, right: 12, top: 10, bottom: 10 })
+        .inner_margin(egui::Margin { left: 11, right: 9, top: 9, bottom: 9 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 7.0);
@@ -4898,7 +5034,7 @@ fn draw_agent_dispatch_card(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mu
         .fill(t.control_surface)
         .stroke(Stroke::new(1.0, t.separator))
         .corner_radius(7.0)
-        .inner_margin(egui::Margin { left: 14, right: 12, top: 10, bottom: 10 })
+        .inner_margin(egui::Margin { left: 11, right: 9, top: 9, bottom: 9 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 7.0);
@@ -5019,6 +5155,723 @@ fn draw_agent_dispatch_card(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mu
 fn poll_integrations_and_agents(app: &mut FilmcraftApp, ctx: &egui::Context) {
     poll_media_integrations(app, ctx);
     poll_agent_mcp_hub(app, ctx);
+    poll_openlist_and_torrents(app, ctx);
+}
+
+// ---------------------------------------------------------------------------
+// MAJI-42: Magnet Search (`torrent-search` MCP) + OpenList (115 / Quark) Bridge
+// ---------------------------------------------------------------------------
+
+fn toggle_torrent_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, card_key: &str, query: &str) {
+    if app.ai_advice.torrent_open_card.as_deref() == Some(card_key) {
+        app.ai_advice.torrent_open_card = None;
+        return;
+    }
+    app.ai_advice.torrent_open_card = Some(card_key.to_owned());
+    if !app.ai_advice.torrent_by_card.contains_key(card_key) && !query.trim().is_empty() {
+        request_torrent_search(app, ctx, card_key, query);
+    }
+}
+
+fn request_torrent_search(app: &mut FilmcraftApp, ctx: &egui::Context, card_key: &str, query: &str) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        app.ai_advice.torrent_error = Some((card_key.to_owned(), tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned()));
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.torrent_loading_card = Some(card_key.to_owned());
+    app.ai_advice.torrent_error = None;
+    app.ai_advice.torrent_pending = Some((card_key.to_owned(), rx));
+    hook(
+        "torrent-search".to_owned(),
+        json!({ "query": query, "limit": 6 }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| {
+                let arr = value.get("results").cloned().unwrap_or_else(|| json!([]));
+                serde_json::from_value::<Vec<TorrentHit>>(arr).map_err(|e| e.to_string())
+            });
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn request_openlist_status(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if app.ai_advice.openlist_status_pending.is_some() {
+        return;
+    }
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.openlist_last_poll_secs = ctx.input(|i| i.time);
+    app.ai_advice.openlist_status_pending = Some(rx);
+    hook(
+        "openlist-status".to_owned(),
+        json!({}),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| serde_json::from_value::<OpenListStatus>(value).map_err(|e| e.to_string()));
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn request_openlist_save_config(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.openlist_error = None;
+    app.ai_advice.openlist_config_pending = Some(rx);
+    let pass = std::mem::take(&mut app.ai_advice.openlist_pass_input);
+    hook(
+        "openlist-config".to_owned(),
+        json!({
+            "url": app.ai_advice.openlist_url_input.trim(),
+            "username": app.ai_advice.openlist_user_input.trim(),
+            "password": pass,
+            "target_path": app.ai_advice.openlist_path_input.trim(),
+            "tool": app.ai_advice.openlist_tool_input.trim(),
+        }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| serde_json::from_value::<OpenListStatus>(value).map_err(|e| e.to_string()));
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn request_openlist_offline(app: &mut FilmcraftApp, ctx: &egui::Context, torrent_id: &str, magnet: &str) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.openlist_error = None;
+    app.ai_advice.openlist_offline_busy = Some(if !torrent_id.is_empty() { torrent_id.to_owned() } else { "manual".to_owned() });
+    app.ai_advice.openlist_offline_pending = Some(rx);
+    app.ui.status = tl!("Resolving magnet and pushing to OpenList offline download…").to_owned();
+    hook(
+        "openlist-offline".to_owned(),
+        json!({ "torrent_id": torrent_id, "magnet": magnet }),
+        Box::new(move |result| {
+            let parsed = result.map(|v| {
+                let tool = v.get("tool").and_then(serde_json::Value::as_str).unwrap_or("OpenList");
+                let path = v.get("path").and_then(serde_json::Value::as_str).unwrap_or("/");
+                tlf!("Pushed magnet to OpenList offline ({tool} -> {path}).", tool = tool, path = path)
+            });
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn request_openlist_list(app: &mut FilmcraftApp, ctx: &egui::Context, path: &str) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.openlist_error = None;
+    app.ai_advice.openlist_list_pending = Some(rx);
+    hook(
+        "openlist-list".to_owned(),
+        json!({ "path": path }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| {
+                let cur = value.get("path").and_then(serde_json::Value::as_str).unwrap_or("/").to_owned();
+                let entries =
+                    serde_json::from_value::<Vec<OpenListEntry>>(value.get("entries").cloned().unwrap_or_else(|| json!([]))).map_err(|e| e.to_string())?;
+                Ok((cur, entries))
+            });
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn request_openlist_pull(app: &mut FilmcraftApp, ctx: &egui::Context, ol_path: &str, destination: &str) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        return;
+    };
+    let project_id = active_server_project_id(&app.session).unwrap_or_default();
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.openlist_error = None;
+    app.ai_advice.openlist_pull_pending = Some(rx);
+    hook(
+        "openlist-pull".to_owned(),
+        json!({ "path": ol_path, "destination": destination, "project_id": project_id }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| {
+                let job_val = value.get("job").cloned().unwrap_or(value);
+                serde_json::from_value::<OpenListPullJob>(job_val).map_err(|e| e.to_string())
+            });
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn draw_openlist_strip(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
+    if !app.ai_advice.openlist_initialized {
+        app.ai_advice.openlist_initialized = true;
+        request_openlist_status(app, ctx);
+    }
+
+    let status = app.ai_advice.openlist_status.clone();
+    let online = status.as_ref().is_some_and(|s| s.online);
+    let authed = status.as_ref().is_some_and(|s| s.authenticated);
+    let (dot_color, badge_label) = if online && authed {
+        (Color32::from_rgb(34, 197, 94), tl!("OpenList Connected"))
+    } else if online {
+        (Color32::from_rgb(245, 158, 11), tl!("OpenList Login Needed"))
+    } else {
+        (Color32::from_rgb(239, 68, 68), tl!("OpenList Offline"))
+    };
+
+    egui::Frame::NONE
+        .fill(t.app_bg)
+        .stroke(Stroke::new(1.0, if authed { Color32::from_rgba_unmultiplied(34, 197, 94, 110) } else { t.separator }))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+
+            ui.horizontal_wrapped(|ui| {
+                paint_subtle_tag(ui, badge_label, dot_color);
+                if let Some(st) = &status
+                    && !st.recommended_tool.is_empty()
+                {
+                    let info = format!("{} · {}", st.recommended_tool, st.config.target_path);
+                    ui.label(RichText::new(info).font(Tokens::mono(10.0)).color(t.text_dim));
+                }
+
+                let cfg_btn = ui.add(
+                    egui::Button::new(
+                        RichText::new(if app.ai_advice.openlist_config_open { tl!("Close Settings") } else { tl!("OpenList Settings") })
+                            .size(10.5)
+                            .color(t.text),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .fill(t.control_surface)
+                    .stroke(Stroke::new(1.0, t.field_border))
+                    .corner_radius(4.0),
+                );
+                app.auto.add_response("aiAdvice.openlist.settings", &cfg_btn, tl!("OpenList Settings"));
+                if cfg_btn.clicked() {
+                    app.ai_advice.openlist_config_open = !app.ai_advice.openlist_config_open;
+                    if app.ai_advice.openlist_config_open
+                        && let Some(st) = &status
+                    {
+                        if app.ai_advice.openlist_url_input.is_empty() {
+                            app.ai_advice.openlist_url_input = st.config.url.clone();
+                        }
+                        if app.ai_advice.openlist_user_input.is_empty() {
+                            app.ai_advice.openlist_user_input = if st.config.username.is_empty() { "admin".to_owned() } else { st.config.username.clone() };
+                        }
+                        if app.ai_advice.openlist_path_input.is_empty() {
+                            app.ai_advice.openlist_path_input = st.config.target_path.clone();
+                        }
+                        if app.ai_advice.openlist_tool_input.is_empty() {
+                            app.ai_advice.openlist_tool_input = st.config.tool.clone();
+                        }
+                    }
+                }
+
+                if authed {
+                    let browse_btn = ui.add(
+                        egui::Button::new(
+                            RichText::new(if app.ai_advice.openlist_browser_open { tl!("Hide Cloud Files") } else { tl!("Cloud Files") })
+                                .size(10.5)
+                                .color(Color32::WHITE),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .fill(Color32::from_rgb(16, 185, 129))
+                        .corner_radius(4.0),
+                    );
+                    app.auto.add_response("aiAdvice.openlist.browse", &browse_btn, tl!("Cloud Files"));
+                    if browse_btn.clicked() {
+                        app.ai_advice.openlist_browser_open = !app.ai_advice.openlist_browser_open;
+                        if app.ai_advice.openlist_browser_open {
+                            let target = status.as_ref().map(|s| s.config.target_path.clone()).unwrap_or_else(|| "/".to_owned());
+                            request_openlist_list(app, ctx, &target);
+                        }
+                    }
+                }
+            });
+
+            if let Some(err) = app
+                .ai_advice
+                .openlist_error
+                .clone()
+                .or_else(|| status.as_ref().filter(|s| !s.auth_error.is_empty() && !s.authenticated).map(|s| s.auth_error.clone()))
+            {
+                ui.add(egui::Label::new(RichText::new(err).size(10.5).color(Color32::from_rgb(248, 113, 113))).wrap());
+            }
+
+            if app.ai_advice.openlist_config_open {
+                draw_openlist_config_drawer(app, ctx, ui, t, status.as_ref());
+            }
+            if app.ai_advice.openlist_browser_open && authed {
+                draw_openlist_browser_drawer(app, ctx, ui, t, status.as_ref());
+            }
+
+            if let Some(st) = &status {
+                for job in st.pull_jobs.iter().filter(|j| matches!(j.status.as_str(), "queued" | "downloading" | "moving" | "ingesting" | "failed")).take(3) {
+                    ui.horizontal_wrapped(|ui| {
+                        if job.status != "failed" {
+                            ui.spinner();
+                        }
+                        let msg = if job.status == "failed" {
+                            format!("{}: {}", job.name, job.error)
+                        } else {
+                            format!("{} · {} ({:.0}%)", job.name, job.stage_label, job.percent)
+                        };
+                        let col = if job.status == "failed" { Color32::from_rgb(248, 113, 113) } else { t.text };
+                        ui.add(egui::Label::new(RichText::new(msg).size(10.5).color(col)).wrap());
+                    });
+                }
+            }
+        });
+}
+
+fn draw_openlist_config_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, status: Option<&OpenListStatus>) {
+    egui::Frame::NONE.fill(t.control_surface).stroke(Stroke::new(1.0, t.separator)).corner_radius(5.0).inner_margin(egui::Margin::same(7)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+        let w = ui.available_width();
+        ui.add(
+            egui::TextEdit::singleline(&mut app.ai_advice.openlist_url_input)
+                .id(egui::Id::unique("ol-url"))
+                .desired_width(w)
+                .hint_text("http://127.0.0.1:5244")
+                .font(Tokens::mono(10.5)),
+        );
+        ui.horizontal(|ui| {
+            let half = ((w - 6.0) / 2.0).max(60.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut app.ai_advice.openlist_user_input)
+                    .id(egui::Id::unique("ol-user"))
+                    .desired_width(half)
+                    .hint_text(tl!("Admin username"))
+                    .font(Tokens::ui(10.5)),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut app.ai_advice.openlist_pass_input)
+                    .id(egui::Id::unique("ol-pass"))
+                    .password(true)
+                    .desired_width(half)
+                    .hint_text(tl!("Admin password"))
+                    .font(Tokens::ui(10.5)),
+            );
+        });
+        ui.add(
+            egui::TextEdit::singleline(&mut app.ai_advice.openlist_path_input)
+                .id(egui::Id::unique("ol-path"))
+                .desired_width(w)
+                .hint_text(tl!("Target cloud folder (e.g. /115/FilmCraft)"))
+                .font(Tokens::mono(10.5)),
+        );
+
+        if let Some(st) = status {
+            if !st.mounts.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(tl!("Mounts:")).size(10.0).color(t.text_faint));
+                    for m in &st.mounts {
+                        let b = ui.add(egui::Button::new(RichText::new(m).font(Tokens::mono(10.0))).wrap_mode(egui::TextWrapMode::Extend).corner_radius(3.0));
+                        if b.clicked() {
+                            app.ai_advice.openlist_path_input = m.clone();
+                        }
+                    }
+                });
+            }
+            if !st.tools.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(tl!("Offline Tool:")).size(10.0).color(t.text_faint));
+                    for tool in &st.tools {
+                        let active =
+                            app.ai_advice.openlist_tool_input == *tool || (app.ai_advice.openlist_tool_input.is_empty() && st.recommended_tool == *tool);
+                        let b = ui.add(
+                            egui::Button::new(RichText::new(tool).size(10.0).color(if active { Color32::WHITE } else { t.text_dim }))
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .fill(if active { t.accent } else { t.app_bg })
+                                .corner_radius(3.0),
+                        );
+                        if b.clicked() {
+                            app.ai_advice.openlist_tool_input = tool.clone();
+                        }
+                    }
+                });
+            }
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            let saving = app.ai_advice.openlist_config_pending.is_some();
+            let save = ui.add_enabled(
+                !saving,
+                egui::Button::new(
+                    RichText::new(if saving { tl!("Connecting…") } else { tl!("Save & Connect") }).font(Tokens::semibold(10.5)).color(Color32::WHITE),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .fill(if saving { t.field_bg } else { t.accent })
+                .corner_radius(4.0),
+            );
+            app.auto.add_response("aiAdvice.openlist.save", &save, tl!("Save & Connect"));
+            if save.clicked() {
+                request_openlist_save_config(app, ctx);
+            }
+            let admin_url = format!("{}/@manage/storages", app.ai_advice.openlist_url_input.trim().trim_end_matches('/'));
+            let open_admin = ui.add(egui::Button::new(RichText::new(tl!("Open OpenList Admin")).size(10.5).color(t.hot_text)).frame(false));
+            if open_admin.clicked() {
+                let target = if admin_url.starts_with("http") { admin_url } else { "http://127.0.0.1:5244/@manage/storages".to_owned() };
+                crate::links::open(app, ctx, &target);
+            }
+        });
+    });
+}
+
+fn draw_openlist_browser_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, status: Option<&OpenListStatus>) {
+    egui::Frame::NONE.fill(t.control_surface).stroke(Stroke::new(1.0, t.separator)).corner_radius(5.0).inner_margin(egui::Margin::same(7)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+        let cur_path = if app.ai_advice.openlist_browser_path.is_empty() { "/".to_owned() } else { app.ai_advice.openlist_browser_path.clone() };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(&cur_path).font(Tokens::mono(10.5)).color(t.text));
+            if cur_path != "/" {
+                let up = ui.add(egui::Button::new(RichText::new(tl!("Up")).size(10.0)).wrap_mode(egui::TextWrapMode::Extend).corner_radius(3.0));
+                if up.clicked() {
+                    let parent = cur_path.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/" } else { p }).unwrap_or("/");
+                    request_openlist_list(app, ctx, parent);
+                }
+            }
+            let ref_btn = ui.add(egui::Button::new(RichText::new(tl!("Refresh")).size(10.0)).wrap_mode(egui::TextWrapMode::Extend).corner_radius(3.0));
+            if ref_btn.clicked() {
+                request_openlist_list(app, ctx, &cur_path);
+                request_openlist_status(app, ctx);
+            }
+        });
+
+        if let Some(st) = status
+            && !st.offline_tasks.is_empty()
+        {
+            ui.label(RichText::new(tl!("Recent OpenList Offline Tasks:")).font(Tokens::semibold(10.0)).color(t.text_dim));
+            for tk in st.offline_tasks.iter().take(4) {
+                let line = format!("[{} {:.0}%] {}", tk.state, tk.progress, tk.name);
+                ui.add(egui::Label::new(RichText::new(line).size(10.0).color(t.text_dim)).wrap());
+            }
+        }
+
+        if app.ai_advice.openlist_list_pending.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(tl!("Loading OpenList folder…")).size(10.5).color(t.text_dim));
+            });
+            return;
+        }
+        let entries = app.ai_advice.openlist_files.clone();
+        if entries.is_empty() {
+            ui.label(RichText::new(tl!("No video files or subfolders in this OpenList folder yet.")).size(10.5).color(t.text_dim));
+            return;
+        }
+        for entry in entries.iter().take(20) {
+            if entry.is_dir {
+                let b = ui.add(egui::Button::new(RichText::new(format!("📁 {}", entry.name)).size(10.5).color(t.hot_text)).frame(false));
+                if b.clicked() {
+                    request_openlist_list(app, ctx, &entry.path);
+                }
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::Label::new(RichText::new(format!("🎬 {} ({:.0} MB)", entry.name, entry.size_mb)).size(10.5).color(t.text)).wrap());
+                    let lib_btn = ui.add(
+                        egui::Button::new(RichText::new(tl!("Pull to FilmLibrary")).font(Tokens::semibold(10.0)).color(Color32::WHITE))
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .fill(Color32::from_rgb(16, 185, 129))
+                            .corner_radius(3.0),
+                    );
+                    if lib_btn.clicked() {
+                        request_openlist_pull(app, ctx, &entry.path, "library");
+                    }
+                    let proj_btn = ui.add(
+                        egui::Button::new(RichText::new(tl!("Pull to Project")).size(10.0).color(t.text))
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .fill(t.app_bg)
+                            .stroke(Stroke::new(1.0, t.field_border))
+                            .corner_radius(3.0),
+                    );
+                    if proj_btn.clicked() {
+                        request_openlist_pull(app, ctx, &entry.path, "project");
+                    }
+                });
+            }
+        }
+    });
+}
+
+fn draw_card_torrent_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, card_key: &str) {
+    let loading = app.ai_advice.torrent_loading_card.as_deref() == Some(card_key);
+    let err = app.ai_advice.torrent_error.as_ref().filter(|(ck, _)| ck == card_key).map(|(_, e)| e.clone());
+    let hits = app.ai_advice.torrent_by_card.get(card_key).cloned().unwrap_or_default();
+    let push_busy = app.ai_advice.openlist_offline_pending.is_some();
+
+    egui::Frame::NONE
+        .fill(t.app_bg)
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(124, 58, 237, 130)))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(8, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 6.0);
+            ui.label(
+                RichText::new(tl!("Magnet Sources (torrent-search MCP -> OpenList Offline)"))
+                    .font(Tokens::semibold(10.5))
+                    .color(Color32::from_rgb(167, 139, 250)),
+            );
+
+            if loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(tl!("Searching magnet sources via local MCP…")).size(11.0).color(t.text_dim));
+                });
+            } else if let Some(msg) = err {
+                ui.add(egui::Label::new(RichText::new(msg).size(10.5).color(Color32::from_rgb(248, 113, 113))).wrap());
+            } else if hits.is_empty() {
+                ui.label(RichText::new(tl!("No torrents found for this title. Paste a magnet link below.")).size(10.5).color(t.text_dim));
+            } else {
+                for (ti, hit) in hits.iter().enumerate() {
+                    let is_this_pushing = app.ai_advice.openlist_offline_busy.as_deref() == Some(hit.id.as_str());
+                    egui::Frame::NONE
+                        .fill(t.control_surface)
+                        .stroke(Stroke::new(1.0, t.separator))
+                        .corner_radius(5.0)
+                        .inner_margin(egui::Margin::symmetric(7, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                            ui.add(egui::Label::new(RichText::new(&hit.filename).font(Tokens::semibold(10.5)).color(t.text)).wrap());
+                            ui.horizontal_wrapped(|ui| {
+                                let meta = format!("{} · S:{} / L:{} · {}", hit.size, hit.seeders, hit.leechers, hit.source);
+                                ui.label(RichText::new(meta).font(Tokens::mono(10.0)).color(t.text_faint));
+                            });
+                            let lbl = if is_this_pushing { tl!("Pushing…") } else { tl!("Push to OpenList Offline") };
+                            let push_btn = ui.add_enabled(
+                                !push_busy,
+                                egui::Button::new(RichText::new(lbl).font(Tokens::semibold(10.5)).color(if push_busy { t.text_dim } else { Color32::WHITE }))
+                                    .wrap_mode(egui::TextWrapMode::Extend)
+                                    .min_size(egui::vec2(0.0, 22.0))
+                                    .fill(if push_busy { t.field_bg } else { Color32::from_rgb(124, 58, 237) })
+                                    .corner_radius(4.0),
+                            );
+                            app.auto.add_response(&format!("aiAdvice.src.{card_key}.tor.{ti}.push"), &push_btn, lbl);
+                            if push_btn.clicked() {
+                                request_openlist_offline(app, ctx, &hit.id, "");
+                            }
+                        });
+                }
+            }
+
+            ui.horizontal(|ui| {
+                let edit_w = (ui.available_width() - 74.0).max(80.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.ai_advice.manual_magnet_input)
+                        .id(egui::Id::unique(("ai-advice-manual-magnet", card_key)))
+                        .desired_width(edit_w)
+                        .hint_text(tl!("Or paste magnet:?xt=…"))
+                        .font(Tokens::mono(10.0)),
+                );
+                let mag = app.ai_advice.manual_magnet_input.trim().to_owned();
+                let can_go = !push_busy && (mag.starts_with("magnet:?") || mag.starts_with("http://") || mag.starts_with("https://"));
+                let go = ui.add_enabled(
+                    can_go,
+                    egui::Button::new(RichText::new(tl!("Push Offline")).size(10.0).color(if can_go { Color32::WHITE } else { t.text_dim }))
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .min_size(egui::vec2(66.0, 22.0))
+                        .fill(if can_go { Color32::from_rgb(124, 58, 237) } else { t.field_bg })
+                        .corner_radius(4.0),
+                );
+                if go.clicked() {
+                    app.ai_advice.manual_magnet_input.clear();
+                    request_openlist_offline(app, ctx, "", &mag);
+                }
+            });
+        });
+}
+
+fn poll_openlist_and_torrents(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if let Some((card_key, rx)) = app.ai_advice.torrent_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(hits)) => {
+                app.ai_advice.torrent_loading_card = None;
+                app.ai_advice.torrent_error = None;
+                app.ai_advice.torrent_by_card.insert(card_key, hits);
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ai_advice.torrent_loading_card = None;
+                app.ai_advice.torrent_error = Some((card_key, error));
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                app.ai_advice.torrent_loading_card = None;
+                app.ai_advice.torrent_error = Some((card_key, tl!("Magnet search stopped unexpectedly.").to_owned()));
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.torrent_pending = Some((card_key, rx));
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    if let Some(rx) = app.ai_advice.openlist_status_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(status)) => {
+                for job in &status.pull_jobs {
+                    if job.status == "done"
+                        && job.destination == "project"
+                        && !job.virtual_path.is_empty()
+                        && !app.ai_advice.openlist_imported_pull_ids.contains(&job.job_id)
+                    {
+                        app.ai_advice.openlist_imported_pull_ids.insert(job.job_id.clone());
+                        if find_project_item_by_path(&app.session, &job.virtual_path).is_none() {
+                            app.ai_advice.pending_project_imports.push_back(PendingProjectImport {
+                                card_key: format!("ol:{}", job.job_id),
+                                req: crate::hooks::ServerMediaImport {
+                                    virtual_path: job.virtual_path.clone(),
+                                    file_url: job.file_url.clone(),
+                                    bytes: job.bytes,
+                                    proxy_path: (!job.proxy_path.is_empty()).then(|| job.proxy_path.clone()),
+                                    proxy_url: (!job.proxy_url.is_empty()).then(|| job.proxy_url.clone()),
+                                    proxy_bytes: job.proxy_bytes,
+                                    bin_path: bin_path_for_category("openlist"),
+                                },
+                                post_action: PostImportAction::None,
+                            });
+                        }
+                    } else if job.status == "done" && job.destination == "library" && !app.ai_advice.openlist_imported_pull_ids.contains(&job.job_id) {
+                        app.ai_advice.openlist_imported_pull_ids.insert(job.job_id.clone());
+                        app.ui.status = tlf!("Pulled video from OpenList into FilmLibrary: {name}", name = job.name);
+                    }
+                }
+                app.ai_advice.openlist_status = Some(status);
+                ctx.request_repaint();
+            }
+            Ok(Err(_)) | Err(TryRecvError::Disconnected) => {}
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.openlist_status_pending = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            }
+        }
+    }
+
+    if let Some(rx) = app.ai_advice.openlist_config_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(status)) => {
+                let ok = status.authenticated;
+                let target = status.config.target_path.clone();
+                app.ai_advice.openlist_status = Some(status);
+                if ok {
+                    app.ai_advice.openlist_config_open = false;
+                    app.ui.status = tl!("Connected to local OpenList.").to_owned();
+                    if app.ai_advice.openlist_browser_open {
+                        request_openlist_list(app, ctx, &target);
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ai_advice.openlist_error = Some(error);
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {}
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.openlist_config_pending = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    if let Some(rx) = app.ai_advice.openlist_offline_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(msg)) => {
+                app.ai_advice.openlist_offline_busy = None;
+                app.ui.status = msg;
+                request_openlist_status(app, ctx);
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ai_advice.openlist_offline_busy = None;
+                app.ai_advice.openlist_error = Some(error.clone());
+                app.ui.status = error;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                app.ai_advice.openlist_offline_busy = None;
+            }
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.openlist_offline_pending = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    if let Some(rx) = app.ai_advice.openlist_list_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok((path, entries))) => {
+                app.ai_advice.openlist_browser_path = path;
+                app.ai_advice.openlist_files = entries;
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ai_advice.openlist_error = Some(error);
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {}
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.openlist_list_pending = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    if let Some(rx) = app.ai_advice.openlist_pull_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(job)) => {
+                app.ui.status = tlf!("Started pulling {name} from OpenList…", name = job.name);
+                request_openlist_status(app, ctx);
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ai_advice.openlist_error = Some(error.clone());
+                app.ui.status = error;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {}
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.openlist_pull_pending = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    let has_active_pull = app
+        .ai_advice
+        .openlist_status
+        .as_ref()
+        .is_some_and(|s| s.pull_jobs.iter().any(|j| matches!(j.status.as_str(), "queued" | "downloading" | "moving" | "ingesting")));
+    if has_active_pull && app.ai_advice.openlist_status_pending.is_none() {
+        let now = ctx.input(|i| i.time);
+        if now - app.ai_advice.openlist_last_poll_secs >= 1.2 {
+            request_openlist_status(app, ctx);
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(350));
+        }
+    }
 }
 
 fn poll_media_integrations(app: &mut FilmcraftApp, ctx: &egui::Context) {

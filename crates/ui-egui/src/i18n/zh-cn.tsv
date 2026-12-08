@@ -4207,3 +4207,43 @@
 	Shot is already in project Media Bin (AI Assets).	该镜头已在工程素材箱（AI 素材）中。
 	MCP tool call stopped unexpectedly.	MCP 工具调用意外中断。
 	Agent dispatch stopped unexpectedly.	Agent 派单请求意外中断。
+	Film List	推荐片单
+	Film List · …	推荐片单 · …
+	Film List ({count})	推荐片单 ({count})
+	OpenList Cloud	OpenList 网盘
+	Close Magnets	收起磁力
+	Search Magnets	搜磁力
+	Resolving magnet and pushing to OpenList offline download…	正在提取磁力链接并推送到 OpenList 离线下载…
+	Pushed magnet to OpenList offline ({tool} -> {path}).	已推送至 OpenList 离线下载（{tool} → {path}）。
+	OpenList Connected	OpenList 已连接
+	OpenList Login Needed	OpenList 需登录
+	OpenList Offline	OpenList 未连接
+	Close Settings	收起设置
+	OpenList Settings	OpenList 设置
+	Hide Cloud Files	收起网盘
+	Cloud Files	网盘目录
+	Admin username	管理员用户名
+	Admin password	管理员密码
+	Target cloud folder (e.g. /115/FilmCraft)	目标网盘目录（如 /115/FilmCraft）
+	Mounts:	已挂载网盘：
+	Offline Tool:	离线工具：
+	Connecting…	连接中…
+	Save & Connect	保存并连接
+	Open OpenList Admin	打开 OpenList 后台
+	Up	上级
+	Recent OpenList Offline Tasks:	最近 OpenList 离线任务：
+	Loading OpenList folder…	正在读取 OpenList 网盘目录…
+	No video files or subfolders in this OpenList folder yet.	该 OpenList 目录下暂无视频或子文件夹。
+	Pull to FilmLibrary	拉进镜头库
+	Pull to Project	入当前工程
+	Magnet Sources (torrent-search MCP -> OpenList Offline)	磁力片源（torrent-search MCP → OpenList 离线）
+	Searching magnet sources via local MCP…	正在通过本地 MCP 搜索磁力片源…
+	No torrents found for this title. Paste a magnet link below.	暂未搜到该片磁力，可在下方直接粘贴 magnet:? 链接推送离线。
+	Pushing…	推送中…
+	Push to OpenList Offline	推到 OpenList 离线
+	Or paste magnet:?xt=…	或粘贴 magnet:?xt=…
+	Push Offline	推送离线
+	Magnet search stopped unexpectedly.	磁力搜索意外中断。
+	Pulled video from OpenList into FilmLibrary: {name}	已从 OpenList 拉取视频到镜头库：{name}
+	Connected to local OpenList.	已成功连接本地 OpenList。
+	Started pulling {name} from OpenList…	已开始从 OpenList 拉取 {name}…

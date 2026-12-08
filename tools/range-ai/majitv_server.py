@@ -19,6 +19,7 @@ import clip_asset_search
 import gateway
 import media_downloader
 import media_integrations
+import openlist_bridge
 import project_media_ingest
 import range_transcribe
 import source_planner
@@ -719,6 +720,59 @@ class Handler(SimpleHTTPRequestHandler):
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         pass
             return self.json(agent_mcp_bridge.list_agent_tasks(project_id))
+
+        if sub == "/torrent-search" and self.command == "POST":
+            parsed = self._read_json_dict(64 * 1024)
+            query = parsed.get("query") if isinstance(parsed.get("query"), str) else ""
+            limit = parsed.get("limit", 6)
+            return self.json(openlist_bridge.search_torrents_structured(query, limit=limit))
+
+        if sub == "/openlist-status" and self.command in {"GET", "POST"}:
+            if self.command == "POST":
+                length = int(self.headers.get("Content-Length") or "0")
+                if length > 0:
+                    self.read_exact(min(length, 16 * 1024))
+            return self.json(openlist_bridge.get_openlist_status(self.server.storage))
+
+        if sub == "/openlist-config" and self.command == "POST":
+            parsed = self._read_json_dict(64 * 1024)
+            result = openlist_bridge.save_openlist_config(
+                self.server.storage,
+                url=parsed.get("url") if isinstance(parsed.get("url"), str) else "",
+                username=parsed.get("username") if isinstance(parsed.get("username"), str) else "",
+                password=parsed.get("password") if isinstance(parsed.get("password"), str) else "",
+                token=parsed.get("token") if isinstance(parsed.get("token"), str) else "",
+                target_path=parsed.get("target_path") if isinstance(parsed.get("target_path"), str) else "",
+                tool=parsed.get("tool") if isinstance(parsed.get("tool"), str) else "",
+            )
+            return self.json(result)
+
+        if sub == "/openlist-offline" and self.command == "POST":
+            parsed = self._read_json_dict(64 * 1024)
+            result = openlist_bridge.push_torrent_to_openlist(
+                self.server.storage,
+                torrent_id=parsed.get("torrent_id") if isinstance(parsed.get("torrent_id"), str) else "",
+                magnet=parsed.get("magnet") if isinstance(parsed.get("magnet"), str) else "",
+                target_path=parsed.get("target_path") if isinstance(parsed.get("target_path"), str) else "",
+                tool=parsed.get("tool") if isinstance(parsed.get("tool"), str) else "",
+            )
+            return self.json(result)
+
+        if sub == "/openlist-list" and self.command == "POST":
+            parsed = self._read_json_dict(64 * 1024)
+            path = parsed.get("path") if isinstance(parsed.get("path"), str) else ""
+            return self.json(openlist_bridge.list_openlist_files(self.server.storage, path=path))
+
+        if sub == "/openlist-pull" and self.command == "POST":
+            parsed = self._read_json_dict(64 * 1024)
+            result = openlist_bridge.enqueue_openlist_pull(
+                self.server.storage,
+                ol_path=parsed.get("path") if isinstance(parsed.get("path"), str) else "",
+                destination=parsed.get("destination") if isinstance(parsed.get("destination"), str) else "library",
+                project_id=parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else "",
+                card_key=parsed.get("card_key") if isinstance(parsed.get("card_key"), str) else "",
+            )
+            return self.json(result, 202)
 
         if sub == "/media-search" and self.command == "POST":
             if self.headers.get_content_type() != "application/json":

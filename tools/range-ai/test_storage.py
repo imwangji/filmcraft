@@ -1497,6 +1497,159 @@ class ServerApiTests(unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertEqual(json.loads(data)["text"], "HIT:AlphaFold")
 
+    def test_openlist_bridge_magnet_search_offline_push_redaction_and_pull(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from unittest import mock as umock
+        import agent_mcp_bridge
+        import media_downloader
+        import openlist_bridge
+
+        fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + (b"\x00" * 4096)
+        offline_calls: list[dict] = []
+
+        class _FakeOpenList(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, obj, code=200):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == "/api/public/settings":
+                    return self._send({"code": 200, "data": {"version": "v4.2.10", "site_title": "OpenList"}})
+                if self.path == "/api/public/offline_download_tools":
+                    return self._send({"code": 200, "data": ["115 Cloud", "SimpleHttp"]})
+                if self.path.startswith("/api/admin/task/offline_download/"):
+                    return self._send({"code": 200, "data": []})
+                if self.path.startswith("/d/"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(len(fake_mp4)))
+                    self.end_headers()
+                    self.wfile.write(fake_mp4)
+                    return
+                self._send({"code": 404, "message": "not found"}, 404)
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+                if self.path == "/api/auth/login":
+                    if body.get("username") == "admin" and body.get("password") == "ol-secret-pw":
+                        return self._send({"code": 200, "data": {"token": "jwt-secret-tok"}})
+                    return self._send({"code": 400, "message": "bad creds"})
+                if self.headers.get("Authorization") != "jwt-secret-tok":
+                    return self._send({"code": 401, "message": "unauthorized"})
+                if self.path == "/api/fs/list":
+                    if body.get("path") == "/":
+                        return self._send({"code": 200, "data": {"content": [{"name": "115", "is_dir": True, "size": 0}]}})
+                    return self._send({"code": 200, "data": {"content": [{"name": "Interstellar.2014.1080p.mp4", "is_dir": False, "size": len(fake_mp4)}]}})
+                if self.path == "/api/fs/add_offline_download":
+                    offline_calls.append(body)
+                    return self._send({"code": 200, "data": {"tasks": [{"id": "tk1", "name": "Interstellar"}]}})
+                if self.path == "/api/fs/get":
+                    return self._send({"code": 200, "data": {"name": "Interstellar.2014.1080p.mp4", "size": len(fake_mp4), "raw_url": f"http://127.0.0.1:{ol_port}/d/115/Interstellar.2014.1080p.mp4"}})
+                self._send({"code": 200, "data": {}})
+
+        ol_srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeOpenList)
+        ol_port = ol_srv.server_address[1]
+        ol_thread = threading.Thread(target=ol_srv.serve_forever, daemon=True)
+        ol_thread.start()
+        fake_films_dir = Path(self.tmp.name) / "FakeFilmLibraryFilms"
+        try:
+            def _fake_mcp(srv, tool, args):
+                if tool == "search_torrents":
+                    return {
+                        "ok": True,
+                        "text": "{'id': 'tid-1', 'filename': 'Interstellar.2014.1080p.x264.mp4', 'size': '2.3 GB', 'seeders': 900, 'leechers': 20, 'source': '1337x.to', 'date': '2024-01-01'}\n"
+                                "{'id': 'tid-2', 'filename': 'Interstellar.2014.720p.mp4', 'size': '900 MB', 'seeders': 100, 'leechers': 5, 'source': 'yts', 'date': '2024-01-01'}",
+                    }
+                if tool == "get_torrent":
+                    return {"ok": True, "text": "<untrusted>\nmagnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=Interstellar\n</untrusted>"}
+                raise AssertionError(f"unexpected tool {tool}")
+
+            with umock.patch.object(agent_mcp_bridge, "call_mcp_tool", side_effect=_fake_mcp), umock.patch.object(
+                media_downloader, "films_dir", return_value=fake_films_dir
+            ):
+                # 1. Structured magnet search prefers 1080p over 720p
+                st, _, data = self.request(
+                    "POST",
+                    "/api/v1/packaging-analyzer/torrent-search",
+                    body=json.dumps({"query": "Interstellar 2014"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 200)
+                sr = json.loads(data)
+                self.assertEqual(sr["count"], 2)
+                self.assertEqual(sr["results"][0]["id"], "tid-1")
+
+                # 2. Save OpenList config -> authenticates, discovers /115 mount, NEVER echoes password/token
+                st, _, data = self.request(
+                    "POST",
+                    "/api/v1/packaging-analyzer/openlist-config",
+                    body=json.dumps({"url": f"http://127.0.0.1:{ol_port}", "username": "admin", "password": "ol-secret-pw"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 200)
+                self.assertNotIn(b"ol-secret-pw", data)
+                self.assertNotIn(b"jwt-secret-tok", data)
+                ol_st = json.loads(data)
+                self.assertTrue(ol_st["authenticated"])
+                self.assertEqual(ol_st["mounts"], ["/115"])
+                self.assertEqual(ol_st["recommended_tool"], "115 Cloud")
+
+                # 3. 1-click push torrent_id -> resolves magnet & calls OpenList /api/fs/add_offline_download
+                st, _, data = self.request(
+                    "POST",
+                    "/api/v1/packaging-analyzer/openlist-offline",
+                    body=json.dumps({"torrent_id": "tid-1"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(len(offline_calls), 1)
+                self.assertEqual(offline_calls[0]["tool"], "115 Cloud")
+                self.assertEqual(offline_calls[0]["path"], "/115")
+                self.assertTrue(offline_calls[0]["urls"][0].startswith("magnet:?xt=urn:btih:"))
+
+                # 4. List completed video in /115 and pull atomically to Z:\FilmLibrary\Films
+                st, _, data = self.request(
+                    "POST",
+                    "/api/v1/packaging-analyzer/openlist-list",
+                    body=json.dumps({"path": "/115"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 200)
+                entries = json.loads(data)["entries"]
+                self.assertEqual(entries[0]["name"], "Interstellar.2014.1080p.mp4")
+
+                st, _, data = self.request(
+                    "POST",
+                    "/api/v1/packaging-analyzer/openlist-pull",
+                    body=json.dumps({"path": "/115/Interstellar.2014.1080p.mp4", "destination": "library"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 202)
+                jid = json.loads(data)["job"]["job_id"]
+                deadline = time.monotonic() + 10.0
+                done_job = None
+                while time.monotonic() < deadline:
+                    _, _, sdata = self.request("POST", "/api/v1/packaging-analyzer/openlist-status", body=b"{}", headers={"Content-Type": "application/json"})
+                    jobs = json.loads(sdata)["pull_jobs"]
+                    match = next((j for j in jobs if j["job_id"] == jid and j["status"] == "done"), None)
+                    if match:
+                        done_job = match
+                        break
+                    time.sleep(0.1)
+                self.assertIsNotNone(done_job)
+                self.assertTrue((fake_films_dir / "Interstellar.2014.1080p.mp4").is_file())
+        finally:
+            ol_srv.shutdown()
+            ol_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
