@@ -8,7 +8,7 @@
 //! (`timeline.razor` + `effects.setParam`) back to the sequence through
 //! registered engine commands.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
@@ -175,9 +175,11 @@ pub struct State {
     custom_url_input: String,
     ingest_jobs: Vec<SourceIngestJob>,
     ingest_start_pending: Option<(String, Receiver<Result<SourceIngestJob, String>>)>,
+    ingest_batch_pending: Option<Receiver<Result<Vec<SourceIngestJob>, String>>>,
     ingest_poll_pending: Option<Receiver<Result<Vec<SourceIngestJob>, String>>>,
     ingest_last_poll_secs: f64,
     imported_job_ids: HashSet<String>,
+    pending_project_imports: VecDeque<SourceIngestJob>,
     project_import_pending: Option<(String, Option<f64>, Receiver<Result<u64, String>>)>,
     promote_pending: Option<(String, Receiver<Result<String, String>>)>,
     cookie_drawer_card: Option<String>,
@@ -2515,6 +2517,11 @@ fn draw_recommended_sources_view(app: &mut FilmcraftApp, ctx: &egui::Context, ui
     let accent = parse_hex_color(active_cat.color_hex()).unwrap_or(t.accent);
     let latest_round = plan.analysis_rounds.max(1);
 
+    // 1-click batch download strip for YouTube Videos / Public Materials
+    if matches!(active_cat, SourceCategoryTab::Youtube | SourceCategoryTab::PublicMaterials) && !items.is_empty() {
+        draw_category_batch_download_bar(app, ctx, ui, t, active_cat.id(), items);
+    }
+
     let scroll_h = ui.available_height().max(80.0);
     egui::ScrollArea::vertical()
         .id_salt(("ai-advice-sources-cards-scroll", active_cat.id()))
@@ -2745,10 +2752,9 @@ fn draw_source_recommendation_card(
                             toggle_candidate_picker(app, ctx, &card_key, query);
                         }
                     } else {
-                        let btn_label = if picker_open { tl!("Close Picker") } else { tl!("Get Video") };
-                        let get_btn = ui.add_enabled(
+                        let dl_now = ui.add_enabled(
                             !job_active,
-                            egui::Button::new(RichText::new(btn_label).font(Tokens::semibold(10.5)).color(if job_active {
+                            egui::Button::new(RichText::new(tl!("One-Click Download")).font(Tokens::semibold(10.5)).color(if job_active {
                                 t.text_dim
                             } else {
                                 Color32::WHITE
@@ -2757,6 +2763,22 @@ fn draw_source_recommendation_card(
                             .min_size(egui::vec2(0.0, 23.0))
                             .fill(if job_active { t.field_bg } else { t.accent })
                             .corner_radius(4.0),
+                        );
+                        app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.quickDownload"), &dl_now, tl!("One-Click Download"));
+                        if dl_now.clicked() {
+                            app.ai_advice.candidates_open_card = None;
+                            start_source_ingest(app, ctx, (&card_key, cat_id), ("", query), &item.title, &item.scenes_to_clip);
+                        }
+
+                        let btn_label = if picker_open { tl!("Close Picker") } else { tl!("Pick Candidate") };
+                        let get_btn = ui.add_enabled(
+                            !job_active,
+                            egui::Button::new(RichText::new(btn_label).size(10.5).color(t.text_dim))
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .min_size(egui::vec2(0.0, 23.0))
+                                .fill(t.app_bg)
+                                .stroke(Stroke::new(1.0, t.separator))
+                                .corner_radius(4.0),
                         );
                         app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.getVideo"), &get_btn, btn_label);
                         if get_btn.clicked() {
@@ -2864,7 +2886,8 @@ fn draw_card_ingest_status(
                             .corner_radius(4.0),
                     );
                     if retry.clicked() {
-                        start_source_ingest(app, ctx, (card_key, cat_id), &job.url, &item.title, &item.scenes_to_clip);
+                        let fallback_q = if !item.search_query.is_empty() { item.search_query.as_str() } else { item.title.as_str() };
+                        start_source_ingest(app, ctx, (card_key, cat_id), (&job.url, fallback_q), &item.title, &item.scenes_to_clip);
                     }
                     if job.needs_cookies {
                         let ck_open = app.ai_advice.cookie_drawer_card.as_deref() == Some(card_key);
@@ -3006,7 +3029,7 @@ fn draw_card_candidate_drawer(
                         app.auto.add_response(&format!("aiAdvice.src.{card_key}.cand.{ci}.download"), &dl_btn, dl_label);
                         if dl_btn.clicked() {
                             app.ai_advice.candidates_open_card = None;
-                            start_source_ingest(app, ctx, (card_key, cat_id), &cand.url, &cand.title, &item.scenes_to_clip);
+                            start_source_ingest(app, ctx, (card_key, cat_id), (&cand.url, ""), &cand.title, &item.scenes_to_clip);
                         }
                     });
             }
@@ -3035,7 +3058,7 @@ fn draw_card_candidate_drawer(
             if go.clicked() {
                 app.ai_advice.custom_url_input.clear();
                 app.ai_advice.candidates_open_card = None;
-                start_source_ingest(app, ctx, (card_key, cat_id), &url_trimmed, &item.title, &item.scenes_to_clip);
+                start_source_ingest(app, ctx, (card_key, cat_id), (&url_trimmed, ""), &item.title, &item.scenes_to_clip);
             }
         });
     });
@@ -3115,8 +3138,10 @@ fn sync_project_source_plan_cache(app: &mut FilmcraftApp, ctx: &egui::Context) {
     app.ai_advice.candidates_error = None;
     app.ai_advice.ingest_jobs.clear();
     app.ai_advice.ingest_start_pending = None;
+    app.ai_advice.ingest_batch_pending = None;
     app.ai_advice.ingest_poll_pending = None;
     app.ai_advice.imported_job_ids.clear();
+    app.ai_advice.pending_project_imports.clear();
     app.ai_advice.project_import_pending = None;
     app.ai_advice.promote_pending = None;
     app.ai_advice.cookie_drawer_card = None;
@@ -3184,7 +3209,71 @@ fn request_source_candidates(app: &mut FilmcraftApp, ctx: &egui::Context, card_k
     );
 }
 
-fn start_source_ingest(app: &mut FilmcraftApp, ctx: &egui::Context, (card_key, cat_id): (&str, &str), url: &str, title: &str, scenes_to_clip: &str) {
+fn draw_category_batch_download_bar(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, cat_id: &str, items: &[SourceRecommendation]) {
+    let mut pending_items: Vec<(usize, &SourceRecommendation)> = Vec::new();
+    let mut active_count = 0usize;
+    let mut imported_count = 0usize;
+
+    for (idx, item) in items.iter().enumerate() {
+        let card_key = format!("{cat_id}:{idx}");
+        let is_active = app
+            .ai_advice
+            .ingest_jobs
+            .iter()
+            .any(|j| j.card_key == card_key && matches!(j.status.as_str(), "queued" | "downloading" | "ingesting" | "proxying" | "analyzing_cues"));
+        if is_active {
+            active_count += 1;
+        } else if !item.imported_virtual_path.is_empty() {
+            imported_count += 1;
+        } else {
+            pending_items.push((idx, item));
+        }
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+        let batch_busy = app.ai_advice.ingest_batch_pending.is_some();
+        if !pending_items.is_empty() {
+            let label = tlf!("Download All ({count})", count = pending_items.len());
+            let btn = ui.add_enabled(
+                !batch_busy,
+                egui::Button::new(RichText::new(&label).font(Tokens::semibold(11.0)).color(if batch_busy { t.text_dim } else { Color32::WHITE }))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .min_size(egui::vec2(0.0, 24.0))
+                    .fill(if batch_busy { t.field_bg } else { t.accent })
+                    .corner_radius(5.0),
+            );
+            app.auto.add_response(&format!("aiAdvice.sources.downloadAll.{cat_id}"), &btn, &label);
+            if btn.clicked() {
+                start_batch_source_ingest(app, ctx, cat_id, &pending_items);
+            }
+        }
+        if active_count > 0 {
+            ui.spinner();
+            ui.label(
+                RichText::new(tlf!(
+                    "Downloading {active} in background ({done}/{total} imported)",
+                    active = active_count,
+                    done = imported_count,
+                    total = items.len()
+                ))
+                .size(10.5)
+                .color(t.text_dim),
+            );
+        } else if pending_items.is_empty() && imported_count == items.len() {
+            paint_subtle_tag(ui, tl!("All Imported ✓"), Color32::from_rgb(34, 197, 94));
+        }
+    });
+}
+
+fn start_source_ingest(
+    app: &mut FilmcraftApp,
+    ctx: &egui::Context,
+    (card_key, cat_id): (&str, &str),
+    (url, query): (&str, &str),
+    title: &str,
+    scenes_to_clip: &str,
+) {
     let Some(hook) = &app.hooks.packaging_analyze else {
         app.ui.status = tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned();
         return;
@@ -3201,6 +3290,7 @@ fn start_source_ingest(app: &mut FilmcraftApp, ctx: &egui::Context, (card_key, c
             "card_key": card_key,
             "category": cat_id,
             "url": url,
+            "query": query,
             "title": title,
             "scenes_to_clip": scenes_to_clip,
         }),
@@ -3208,6 +3298,43 @@ fn start_source_ingest(app: &mut FilmcraftApp, ctx: &egui::Context, (card_key, c
             let parsed = result.and_then(|value| {
                 let job_val = value.get("job").cloned().unwrap_or(value);
                 serde_json::from_value::<SourceIngestJob>(job_val).map_err(|e| e.to_string())
+            });
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn start_batch_source_ingest(app: &mut FilmcraftApp, ctx: &egui::Context, cat_id: &str, pending_items: &[(usize, &SourceRecommendation)]) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        app.ui.status = tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned();
+        return;
+    };
+    let project_id = active_server_project_id(&app.session).unwrap_or_default();
+    let entries: Vec<serde_json::Value> = pending_items
+        .iter()
+        .map(|(idx, item)| {
+            let q = if !item.search_query.is_empty() { item.search_query.as_str() } else { item.title.as_str() };
+            json!({
+                "card_key": format!("{cat_id}:{idx}"),
+                "category": cat_id,
+                "query": q,
+                "title": item.title,
+                "scenes_to_clip": item.scenes_to_clip,
+            })
+        })
+        .collect();
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.ingest_batch_pending = Some(rx);
+    app.ai_advice.candidates_open_card = None;
+    hook(
+        "source-ingest-batch".to_owned(),
+        json!({ "project_id": project_id, "items": entries }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| {
+                let arr = value.get("jobs").cloned().unwrap_or_else(|| json!([]));
+                serde_json::from_value::<Vec<SourceIngestJob>>(arr).map_err(|e| e.to_string())
             });
             let _ = tx.send(parsed);
             ctx_clone.request_repaint();
@@ -3459,10 +3586,36 @@ fn poll_source_ingest_tasks(app: &mut FilmcraftApp, ctx: &egui::Context) {
         }
     }
 
+    if let Some(rx) = app.ai_advice.ingest_batch_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(jobs)) => {
+                let count = jobs.len();
+                for job in jobs {
+                    app.ai_advice.ingest_jobs.retain(|j| j.job_id != job.job_id);
+                    app.ai_advice.ingest_jobs.insert(0, job);
+                }
+                app.ui.status = tlf!("Queued {count} video(s) to download & import in the background.", count = count);
+                request_ingest_jobs_poll(app, ctx);
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ui.status = error;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                app.ui.status = tl!("Download request stopped unexpectedly.").to_owned();
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.ingest_batch_pending = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
     if let Some(rx) = app.ai_advice.ingest_poll_pending.take() {
         match rx.try_recv() {
             Ok(Ok(jobs)) => {
-                let mut newly_done: Vec<SourceIngestJob> = Vec::new();
                 for job in &jobs {
                     if job.status == "done" && !job.virtual_path.is_empty() && !app.ai_advice.imported_job_ids.contains(&job.job_id) {
                         app.ai_advice.imported_job_ids.insert(job.job_id.clone());
@@ -3470,25 +3623,11 @@ fn poll_source_ingest_tasks(app: &mut FilmcraftApp, ctx: &egui::Context) {
                             apply_ingest_job_to_plan(plan, job);
                         }
                         if find_project_item_by_path(&app.session, &job.virtual_path).is_none() {
-                            newly_done.push(job.clone());
+                            app.ai_advice.pending_project_imports.push_back(job.clone());
                         }
                     }
                 }
                 app.ai_advice.ingest_jobs = jobs;
-                if let Some(job) = newly_done.into_iter().next()
-                    && app.ai_advice.project_import_pending.is_none()
-                {
-                    let req = crate::hooks::ServerMediaImport {
-                        virtual_path: job.virtual_path.clone(),
-                        file_url: job.file_url.clone(),
-                        bytes: job.bytes,
-                        proxy_path: (!job.proxy_path.is_empty()).then(|| job.proxy_path.clone()),
-                        proxy_url: (!job.proxy_url.is_empty()).then(|| job.proxy_url.clone()),
-                        proxy_bytes: job.proxy_bytes,
-                        bin_path: bin_path_for_category(&job.category),
-                    };
-                    trigger_project_media_import(app, ctx, &job.card_key, req, None);
-                }
                 ctx.request_repaint();
             }
             Ok(Err(_)) | Err(TryRecvError::Disconnected) => {}
@@ -3497,6 +3636,22 @@ fn poll_source_ingest_tasks(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(150));
             }
         }
+    }
+
+    // Drain completed downloads into the active project's Media Bin one by one without dropping any.
+    if app.ai_advice.project_import_pending.is_none()
+        && let Some(job) = app.ai_advice.pending_project_imports.pop_front()
+    {
+        let req = crate::hooks::ServerMediaImport {
+            virtual_path: job.virtual_path.clone(),
+            file_url: job.file_url.clone(),
+            bytes: job.bytes,
+            proxy_path: (!job.proxy_path.is_empty()).then(|| job.proxy_path.clone()),
+            proxy_url: (!job.proxy_url.is_empty()).then(|| job.proxy_url.clone()),
+            proxy_bytes: job.proxy_bytes,
+            bin_path: bin_path_for_category(&job.category),
+        };
+        trigger_project_media_import(app, ctx, &job.card_key, req, None);
     }
 
     let has_active_ingest =
@@ -3567,7 +3722,7 @@ fn poll_source_ingest_tasks(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 let cat = parts.next().unwrap_or("youtube_videos");
                 let title = parts.next().unwrap_or("");
                 if !ck.is_empty() {
-                    start_source_ingest(app, ctx, (ck, cat), &retry_url, title, "");
+                    start_source_ingest(app, ctx, (ck, cat), (&retry_url, title), title, "");
                 }
                 ctx.request_repaint();
             }

@@ -568,9 +568,28 @@ class Handler(SimpleHTTPRequestHandler):
                 project_id=parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else "",
                 card_key=parsed.get("card_key") if isinstance(parsed.get("card_key"), str) else "",
                 url=parsed.get("url") if isinstance(parsed.get("url"), str) else "",
+                query=parsed.get("query") if isinstance(parsed.get("query"), str) else "",
                 title=parsed.get("title") if isinstance(parsed.get("title"), str) else "",
                 scenes_to_clip=parsed.get("scenes_to_clip") if isinstance(parsed.get("scenes_to_clip"), str) else "",
                 category=parsed.get("category") if isinstance(parsed.get("category"), str) else "youtube_videos",
+            )
+            return self.json(result, 202)
+
+        if sub == "/source-ingest-batch" and self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                raise gateway.Failure("请求类型须为 application/json。", 415)
+            length = self.read_content_length(256 * 1024)
+            raw_body = self.read_exact(length)
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise gateway.Failure("请求内容不是有效的 JSON。", 400) from None
+            if not isinstance(parsed, dict):
+                raise gateway.Failure("请求内容必须是 JSON 对象。", 400)
+            result = project_media_ingest.enqueue_project_ingest_batch(
+                self.server.storage,
+                project_id=parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else "",
+                items=parsed.get("items") if isinstance(parsed.get("items"), list) else [],
             )
             return self.json(result, 202)
 

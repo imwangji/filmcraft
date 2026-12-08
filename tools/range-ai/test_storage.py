@@ -1213,6 +1213,116 @@ class ServerApiTests(unittest.TestCase):
             self.assertTrue(reloaded["in_local_library"])
             self.assertEqual(reloaded["highlight_cues"][0]["timecode"], "01:12")
 
+    def test_cookie_isolation_format_fallback_and_batch_query_ingest(self):
+        import media_downloader
+        import project_media_ingest
+        import time
+        from unittest import mock as umock
+
+        # 1. cookies_args_isolated never passes original cookies.txt directly
+        ck_dir = Path(self.tmp.name) / "ck_iso_test"
+        ck_dir.mkdir(parents=True, exist_ok=True)
+        orig_ck = ck_dir / "cookies.txt"
+        orig_ck.write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSAPISID\tsecret123\n", encoding="utf-8")
+        stage_dir = ck_dir / "stage"
+        with umock.patch.dict(os.environ, {"FILMCRAFT_YTDLP_COOKIES_FILE": str(orig_ck)}):
+            iso_args = media_downloader.cookies_args_isolated(stage_dir)
+        self.assertEqual(len(iso_args), 2)
+        self.assertEqual(iso_args[0], "--cookies")
+        self.assertNotEqual(Path(iso_args[1]).resolve(), orig_ck.resolve())
+        self.assertTrue(Path(iso_args[1]).is_file())
+        # Mutating the runtime copy does not corrupt the saved cookies.txt
+        Path(iso_args[1]).write_text("# overwritten by yt-dlp\n", encoding="utf-8")
+        self.assertIn("SAPISID", orig_ck.read_text(encoding="utf-8"))
+
+        # 2. _download_with_ytdlp automatically retries on Requested format is not available and succeeds
+        attempts = []
+
+        def fake_attempt(job_id, url, stg, *, fmt, sort_spec="", extra_args=None):
+            attempts.append((fmt, extra_args))
+            if len(attempts) == 1:
+                return 1, ["ERROR: [youtube] P_fHJIYENdI: Requested format is not available. Use --list-formats for a list of available formats"]
+            mp4 = stg / "Recovered_[P_fHJIYENdI].mp4"
+            mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 64)
+            return 0, []
+
+        retry_stage = ck_dir / "retry_stage"
+        retry_stage.mkdir(parents=True, exist_ok=True)
+        with umock.patch.object(project_media_ingest, "_run_ytdlp_attempt", side_effect=fake_attempt):
+            video_path, _ = project_media_ingest._download_with_ytdlp("j_retry", "https://www.youtube.com/watch?v=P_fHJIYENdI", retry_stage)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[1][0], "bv*+ba/b")
+        self.assertTrue(video_path.is_file())
+
+        # 3. /source-ingest-batch accepts query-only items, auto-picks best candidate, and downloads all
+        status, _, data = self.request(
+            "POST",
+            "/api/v1/storage/projects",
+            body=json.dumps({"name": "批量下载测试"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 201)
+        project_id = json.loads(data)["project"]["id"]
+
+        def fake_search(q, limit=3):
+            vid = "batchVid001" if "One" in q else "batchVid002"
+            return {
+                "query": q,
+                "count": 1,
+                "results": [{
+                    "id": vid,
+                    "title": f"Video for {q}",
+                    "channel": "DemoChannel",
+                    "duration_sec": 180,
+                    "duration_tc": "03:00",
+                    "url": f"https://www.youtube.com/watch?v={vid}",
+                }],
+                "cookies_configured": False,
+            }
+
+        def fake_dl(job_id, url, stg):
+            vid = url.split("v=")[-1]
+            mp4 = stg / f"{vid}.mp4"
+            mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 64)
+            return mp4, ""
+
+        with (
+            umock.patch.object(media_downloader, "search_videos", side_effect=fake_search),
+            umock.patch.object(project_media_ingest, "_download_with_ytdlp", side_effect=fake_dl),
+        ):
+            status, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/source-ingest-batch",
+                body=json.dumps({
+                    "project_id": project_id,
+                    "items": [
+                        {"card_key": "youtube_videos:0", "category": "youtube_videos", "query": "Topic One", "title": "Title One"},
+                        {"card_key": "youtube_videos:1", "category": "youtube_videos", "query": "Topic Two", "title": "Title Two"},
+                    ],
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 202)
+            resp = json.loads(data)
+            self.assertEqual(resp["queued_count"], 2)
+            job_ids = {j["job_id"] for j in resp["jobs"]}
+
+            done_ids = set()
+            for _ in range(50):
+                _, _, body = self.request(
+                    "POST",
+                    "/api/v1/packaging-analyzer/source-ingest-status",
+                    body=json.dumps({"project_id": project_id}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                for j in json.loads(body)["jobs"]:
+                    if j["job_id"] in job_ids and j["status"] == "done":
+                        done_ids.add(j["job_id"])
+                if done_ids == job_ids:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(done_ids, job_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

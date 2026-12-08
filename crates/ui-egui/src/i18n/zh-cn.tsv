@@ -4150,3 +4150,9 @@
 	Imported video into project Media Bin (AI Assets).	视频已自动导入工程素材箱（AI 素材）。
 	Saved video to local FilmLibrary (Z:\FilmLibrary\Films).	已将该视频存入本地镜头库（Z:\FilmLibrary\Films）。
 	Saved YouTube cookies ({count} entries). Retrying download…	已保存 YouTube Cookie（{count} 条），正在重新下载…
+	One-Click Download	一键下载
+	Pick Candidate	选候选
+	Download All ({count})	一键全部下载 ({count})
+	Downloading {active} in background ({done}/{total} imported)	后台下载中 {active} 项（已入工程 {done}/{total}）
+	All Imported ✓	本类已全部入工程 ✓
+	Queued {count} video(s) to download & import in the background.	已将 {count} 个视频加入后台一键下载队列，完成后将自动导入工程。

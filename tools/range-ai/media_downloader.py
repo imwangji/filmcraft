@@ -249,6 +249,22 @@ def cookies_args() -> list[str]:
     return []
 
 
+def cookies_args_isolated(stage_dir: Path) -> list[str]:
+    """Return `--cookies` pointing to a per-job copy so yt-dlp never overwrites the saved cookies.txt."""
+    args = cookies_args()
+    if len(args) == 2 and args[0] == "--cookies":
+        src = Path(args[1])
+        if src.is_file():
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            copy_path = stage_dir / ".cookies_runtime.txt"
+            try:
+                shutil.copy2(src, copy_path)
+                return ["--cookies", str(copy_path)]
+            except OSError:
+                return args
+    return args
+
+
 def format_duration_tc(seconds: Any) -> str:
     try:
         total = max(0, int(round(float(seconds))))
@@ -408,10 +424,20 @@ def list_downloads() -> dict[str, Any]:
 def _friendly_download_error(stderr_lines: list[str], returncode: int) -> str:
     joined = "\n".join(stderr_lines)
     lower = joined.lower()
+    if "cookies are no longer valid" in lower or "have likely been rotated" in lower:
+        return (
+            "当前保存的 YouTube Cookie 已被 YouTube 轮换失效：请打开浏览器无痕/隐私窗口登录 YouTube 后复制新 Cookie，"
+            "点击下方「配置 YouTube Cookie」保存并重试。"
+        )
     if "sign in to confirm you" in lower or "confirm you're not a bot" in lower or "confirm you’re not a bot" in lower:
         return (
-            "YouTube 代理出口触发账号登录验证：请点击上方「配置 YouTube Cookie」"
-            "直接粘贴浏览器 Cookie 保存后点「重试」，也可直接粘贴 B 站等公开链接下载。"
+            "YouTube 代理出口触发账号登录验证：请点击下方「配置 YouTube Cookie」"
+            "粘贴浏览器 Cookie 保存后重试（建议从无痕窗口登录 YouTube 导出以免被浏览器自动轮换失效）。"
+        )
+    if "requested format is not available" in lower or "only images are available" in lower:
+        return (
+            "YouTube 未返回可下载的视频流（常见原因是当前 Cookie 已失效或该节点受限）："
+            "请点击下方「配置 YouTube Cookie」更新 Cookie 后重试，或通过「选候选」换一条视频。"
         )
     if "unable to download webpage" in lower or "timed out" in lower or "proxyerror" in lower:
         return "下载网络连接失败或超时，请检查本机代理连接状态后重试。"
@@ -487,8 +513,12 @@ def _run_download_job(job_id: str) -> None:
         "--progress-template",
         "download:PROGRESS|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
         "-f",
-        "bestvideo[height<=2160][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=2160]+bestaudio/best",
+        "bv*[height<=2160]+ba/b[height<=2160]/bv*+ba/b",
+        "-S",
+        "res:2160,ext:mp4:m4a,vcodec:h264",
         "--merge-output-format",
+        "mp4",
+        "--remux-video",
         "mp4",
         "--write-subs",
         "--write-auto-subs",
@@ -501,7 +531,7 @@ def _run_download_job(job_id: str) -> None:
         "100",
         "-o",
         str(stage_dir / "%(title).90s_[%(id)s].%(ext)s"),
-        *cookies_args(),
+        *cookies_args_isolated(stage_dir),
         "--",
         url,
     ]

@@ -416,14 +416,35 @@ def _update_job(job_id: str, **fields: Any) -> None:
 def _is_cookie_error(stderr_lines: list[str]) -> bool:
     joined = "\n".join(stderr_lines).lower()
     return (
-        "sign in to confirm you" in joined
+        "cookies are no longer valid" in joined
+        or "have likely been rotated" in joined
+        or "sign in to confirm you" in joined
         or "confirm you're not a bot" in joined
         or "confirm you’re not a bot" in joined
-        or "cookies" in joined and "authentication" in joined
+        or "only images are available" in joined
+        or "requested format is not available" in joined
+        or ("cookies" in joined and "authentication" in joined)
     )
 
 
-def _download_with_ytdlp(job_id: str, url: str, stage_dir: Path) -> tuple[Path, str]:
+def _is_format_retryable(stderr_lines: list[str]) -> bool:
+    joined = "\n".join(stderr_lines).lower()
+    return (
+        "requested format is not available" in joined
+        or "no video formats found" in joined
+        or "only images are available" in joined
+    )
+
+
+def _run_ytdlp_attempt(
+    job_id: str,
+    url: str,
+    stage_dir: Path,
+    *,
+    fmt: str,
+    sort_spec: str = "",
+    extra_args: list[str] | None = None,
+) -> tuple[int, list[str]]:
     cmd = [
         *media_downloader._ytdlp_base_cmd(),
         "--newline",
@@ -431,8 +452,11 @@ def _download_with_ytdlp(job_id: str, url: str, stage_dir: Path) -> tuple[Path, 
         "--progress-template",
         "download:PROGRESS|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
         "-f",
-        "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+        fmt,
+        *(["-S", sort_spec] if sort_spec else []),
         "--merge-output-format",
+        "mp4",
+        "--remux-video",
         "mp4",
         "--write-subs",
         "--write-auto-subs",
@@ -445,7 +469,8 @@ def _download_with_ytdlp(job_id: str, url: str, stage_dir: Path) -> tuple[Path, 
         "90",
         "-o",
         str(stage_dir / "%(title).80s_[%(id)s].%(ext)s"),
-        *media_downloader.cookies_args(),
+        *(extra_args or []),
+        *media_downloader.cookies_args_isolated(stage_dir),
         "--",
         url,
     ]
@@ -481,15 +506,40 @@ def _download_with_ytdlp(job_id: str, url: str, stage_dir: Path) -> tuple[Path, 
                 )
         else:
             stderr_lines.append(line)
-            if len(stderr_lines) > 80:
-                stderr_lines = stderr_lines[-80:]
+            if len(stderr_lines) > 100:
+                stderr_lines = stderr_lines[-100:]
     rc = proc.wait()
+    return rc, stderr_lines
+
+
+def _download_with_ytdlp(job_id: str, url: str, stage_dir: Path) -> tuple[Path, str]:
+    # Attempt 1: prefer <=1080p MP4/H264+M4A via soft format sort (never hard-fails on WebM/HLS/VP9/AV1).
+    rc, stderr_lines = _run_ytdlp_attempt(
+        job_id,
+        url,
+        stage_dir,
+        fmt="bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
+        sort_spec="res:1080,ext:mp4:m4a,vcodec:h264",
+    )
+    # Attempt 2: if YouTube's default client returned no playable video format, automatically retry wider clients & unconstrained format.
+    if rc != 0 and _is_format_retryable(stderr_lines):
+        _update_job(job_id, status="downloading", stage_label="主格式受限，自动切换备用视频流重试…", percent=8.0, speed="", eta="")
+        rc2, stderr2 = _run_ytdlp_attempt(
+            job_id,
+            url,
+            stage_dir,
+            fmt="bv*+ba/b",
+            extra_args=["--extractor-args", "youtube:player_client=tv,web,mweb"],
+        )
+        rc = rc2
+        stderr_lines = stderr_lines + stderr2
+
     if rc != 0:
         needs_ck = _is_cookie_error(stderr_lines)
         err_msg = media_downloader._friendly_download_error(stderr_lines, rc)
         raise _IngestFailure(err_msg, needs_cookies=needs_ck)
 
-    files = [p for p in stage_dir.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl", ".tmp"))]
+    files = [p for p in stage_dir.iterdir() if p.is_file() and not p.name.startswith(".") and not p.name.endswith((".part", ".ytdl", ".tmp"))]
     videos = [p for p in files if p.suffix.lower() in media_downloader.VIDEO_EXTS]
     if not videos:
         raise _IngestFailure("下载完成后未找到可用的 MP4 视频文件。")
@@ -504,12 +554,27 @@ class _IngestFailure(RuntimeError):
         self.needs_cookies = needs_cookies
 
 
+def _pick_best_candidate(results: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not results:
+        return None
+    for item in results:
+        if item.get("already_downloaded"):
+            return item
+    for item in results:
+        url = str(item.get("url") or "").lower()
+        dur = int(item.get("duration_sec") or 0)
+        if "/shorts/" not in url and (dur == 0 or dur >= 25):
+            return item
+    return results[0]
+
+
 def _run_project_ingest_job(store: storage_mod.Storage, job_id: str) -> None:
     with _JOBS_LOCK:
         job = _JOBS.get(job_id)
         if not job:
             return
         url = job["url"]
+        query = job.get("query", "")
         title = job["title"]
         scenes_to_clip = job["scenes_to_clip"]
         project_id = job["project_id"]
@@ -518,6 +583,18 @@ def _run_project_ingest_job(store: storage_mod.Storage, job_id: str) -> None:
 
     stage_dir = Path(tempfile.mkdtemp(prefix=f"majitv-ingest-{job_id}-"))
     try:
+        if not url and query:
+            _update_job(job_id, status="downloading", stage_label="正在自动匹配最佳 YouTube 视频…", percent=2.0)
+            cands = search_candidates(store, query, limit=3)
+            best = _pick_best_candidate(cands.get("results") or [])
+            if not best or not best.get("url"):
+                raise _IngestFailure("未搜索到匹配的公开视频，可点击「选候选」手动粘贴链接。")
+            url = media_downloader.validate_public_video_url(str(best["url"]))
+            video_key = extract_video_id(url)
+            if not title and best.get("title"):
+                title = str(best["title"])[:160]
+            _update_job(job_id, url=url, video_key=video_key, title=title or str(best.get("title") or url)[:160])
+
         cached = lookup_cached_video(store, video_key)
         srt_text = ""
         reused = False
@@ -643,14 +720,24 @@ def enqueue_project_ingest(
     *,
     project_id: str,
     card_key: str,
-    url: str,
+    url: str = "",
+    query: str = "",
     title: str = "",
     scenes_to_clip: str = "",
     category: str = "youtube_videos",
 ) -> dict[str, Any]:
-    """Queue a non-blocking download & project-ingest job for a recommended source card."""
-    clean_url = media_downloader.validate_public_video_url(url)
-    video_key = extract_video_id(clean_url)
+    """Queue a non-blocking download & project-ingest job (accepts direct `url` OR search `query` for 1-click auto-pick)."""
+    raw_url = (url or "").strip()
+    raw_query = (query or "").strip()
+    if raw_url:
+        clean_url = media_downloader.validate_public_video_url(raw_url)
+        video_key = extract_video_id(clean_url)
+    elif raw_query:
+        clean_url = ""
+        video_key = ""
+    else:
+        raise gateway.Failure("请提供有效的视频链接或搜索关键词。", 400)
+
     job_id = uuid.uuid4().hex[:10]
     job: dict[str, Any] = {
         "job_id": job_id,
@@ -658,8 +745,9 @@ def enqueue_project_ingest(
         "card_key": (card_key or "").strip(),
         "category": (category or "youtube_videos").strip(),
         "url": clean_url,
+        "query": raw_query[:240],
         "video_key": video_key,
-        "title": (title or clean_url).strip()[:160],
+        "title": (title or raw_query or clean_url).strip()[:160],
         "scenes_to_clip": (scenes_to_clip or "").strip()[:600],
         "status": "queued",
         "stage_label": "排队准备下载…",
@@ -689,6 +777,50 @@ def enqueue_project_ingest(
             _JOBS.pop(old, None)
     _EXECUTOR.submit(_run_project_ingest_job, store, job_id)
     return {"job": _snapshot_job(job)}
+
+
+def enqueue_project_ingest_batch(
+    store: storage_mod.Storage,
+    *,
+    project_id: str,
+    items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Queue 1-click batch download & project import for every pending card in a category tab."""
+    if not isinstance(items, list) or not items:
+        raise gateway.Failure("没有待下载的视频条目。", 400)
+    pid = (project_id or "").strip()
+    active_keys: set[str] = set()
+    with _JOBS_LOCK:
+        for job in _JOBS.values():
+            if (not pid or job["project_id"] == pid) and job["status"] in {"queued", "downloading", "ingesting", "proxying", "analyzing_cues"}:
+                if job["card_key"]:
+                    active_keys.add(job["card_key"])
+
+    queued: list[dict[str, Any]] = []
+    for entry in items[:24]:
+        if not isinstance(entry, dict):
+            continue
+        card_key = str(entry.get("card_key") or "").strip()
+        if card_key and card_key in active_keys:
+            continue
+        url = str(entry.get("url") or "").strip()
+        query = str(entry.get("query") or entry.get("title") or "").strip()
+        if not url and not query:
+            continue
+        res = enqueue_project_ingest(
+            store,
+            project_id=pid,
+            card_key=card_key,
+            url=url,
+            query=query,
+            title=str(entry.get("title") or ""),
+            scenes_to_clip=str(entry.get("scenes_to_clip") or ""),
+            category=str(entry.get("category") or "youtube_videos"),
+        )
+        queued.append(res["job"])
+        if card_key:
+            active_keys.add(card_key)
+    return {"jobs": queued, "queued_count": len(queued)}
 
 
 def list_project_ingest_jobs(project_id: str = "") -> dict[str, Any]:

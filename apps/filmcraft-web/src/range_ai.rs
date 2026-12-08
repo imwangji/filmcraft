@@ -45,6 +45,7 @@ async fn request_packaging_analyzer(endpoint: &str, body: Value, language: Langu
         "source-plan-load" => "/api/v1/packaging-analyzer/source-plan-load",
         "source-candidates" => "/api/v1/packaging-analyzer/source-candidates",
         "source-ingest" => "/api/v1/packaging-analyzer/source-ingest",
+        "source-ingest-batch" => "/api/v1/packaging-analyzer/source-ingest-batch",
         "source-ingest-status" => "/api/v1/packaging-analyzer/source-ingest-status",
         "source-promote-library" => "/api/v1/packaging-analyzer/source-promote-library",
         "media-search" => "/api/v1/packaging-analyzer/media-search",
