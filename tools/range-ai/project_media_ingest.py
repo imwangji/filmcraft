@@ -458,12 +458,6 @@ def _run_ytdlp_attempt(
         "mp4",
         "--remux-video",
         "mp4",
-        "--write-subs",
-        "--write-auto-subs",
-        "--sub-langs",
-        "zh.*,en.*",
-        "--convert-subs",
-        "srt",
         "--restrict-filenames",
         "--trim-filenames",
         "90",
@@ -512,6 +506,45 @@ def _run_ytdlp_attempt(
     return rc, stderr_lines
 
 
+def _fetch_subtitles_best_effort(url: str, stage_dir: Path) -> str:
+    """Fetch at most one non-fatal subtitle track after video download so HTTP 429 on subtitles never aborts video download."""
+    sub_dir = stage_dir / ".subs"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        *media_downloader._ytdlp_base_cmd(),
+        "--skip-download",
+        "--no-playlist",
+        "--ignore-errors",
+        "--write-subs",
+        "--write-auto-subs",
+        "--sub-langs",
+        "en,zh",
+        "--convert-subs",
+        "srt",
+        "--restrict-filenames",
+        "--trim-filenames",
+        "80",
+        "-o",
+        str(sub_dir / "sub.%(ext)s"),
+        *media_downloader.cookies_args_isolated(sub_dir),
+        "--",
+        url,
+    ]
+    try:
+        subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=media_downloader.WINDOWLESS,
+            timeout=20,
+        )
+    except Exception:
+        return ""
+    return _read_best_subtitle(sub_dir)
+
+
 def _download_with_ytdlp(job_id: str, url: str, stage_dir: Path) -> tuple[Path, str]:
     # Attempt 1: prefer <=1080p MP4/H264+M4A via soft format sort (never hard-fails on WebM/HLS/VP9/AV1).
     rc, stderr_lines = _run_ytdlp_attempt(
@@ -544,7 +577,10 @@ def _download_with_ytdlp(job_id: str, url: str, stage_dir: Path) -> tuple[Path, 
     if not videos:
         raise _IngestFailure("下载完成后未找到可用的 MP4 视频文件。")
     primary = max(videos, key=lambda p: p.stat().st_size)
-    srt_text = _read_best_subtitle(stage_dir)
+    try:
+        srt_text = _fetch_subtitles_best_effort(url, stage_dir)
+    except Exception:
+        srt_text = ""
     return primary, srt_text
 
 

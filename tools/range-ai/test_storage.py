@@ -1251,11 +1251,15 @@ class ServerApiTests(unittest.TestCase):
 
         retry_stage = ck_dir / "retry_stage"
         retry_stage.mkdir(parents=True, exist_ok=True)
-        with umock.patch.object(project_media_ingest, "_run_ytdlp_attempt", side_effect=fake_attempt):
-            video_path, _ = project_media_ingest._download_with_ytdlp("j_retry", "https://www.youtube.com/watch?v=P_fHJIYENdI", retry_stage)
+        with (
+            umock.patch.object(project_media_ingest, "_run_ytdlp_attempt", side_effect=fake_attempt),
+            umock.patch.object(project_media_ingest, "_fetch_subtitles_best_effort", side_effect=RuntimeError("HTTP Error 429: Too Many Requests")),
+        ):
+            video_path, srt_out = project_media_ingest._download_with_ytdlp("j_retry", "https://www.youtube.com/watch?v=P_fHJIYENdI", retry_stage)
         self.assertEqual(len(attempts), 2)
         self.assertEqual(attempts[1][0], "bv*+ba/b")
         self.assertTrue(video_path.is_file())
+        self.assertEqual(srt_out, "")
 
         # 3. /source-ingest-batch accepts query-only items, auto-picks best candidate, and downloads all
         status, _, data = self.request(
