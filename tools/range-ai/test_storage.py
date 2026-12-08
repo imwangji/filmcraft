@@ -1506,6 +1506,7 @@ class ServerApiTests(unittest.TestCase):
 
         fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + (b"\x00" * 4096)
         offline_calls: list[dict] = []
+        signed_ua: list[str] = []
 
         class _FakeOpenList(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -1527,6 +1528,10 @@ class ServerApiTests(unittest.TestCase):
                 if self.path.startswith("/api/admin/task/offline_download/"):
                     return self._send({"code": 200, "data": []})
                 if self.path.startswith("/d/"):
+                    if signed_ua and self.headers.get("User-Agent") != signed_ua[-1]:
+                        self.send_response(403)
+                        self.end_headers()
+                        return
                     self.send_response(200)
                     self.send_header("Content-Type", "video/mp4")
                     self.send_header("Content-Length", str(len(fake_mp4)))
@@ -1552,6 +1557,7 @@ class ServerApiTests(unittest.TestCase):
                     offline_calls.append(body)
                     return self._send({"code": 200, "data": {"tasks": [{"id": "tk1", "name": "Interstellar"}]}})
                 if self.path == "/api/fs/get":
+                    signed_ua.append(self.headers.get("User-Agent") or "")
                     return self._send({"code": 200, "data": {"name": "Interstellar.2014.1080p.mp4", "size": len(fake_mp4), "raw_url": f"http://127.0.0.1:{ol_port}/d/115/Interstellar.2014.1080p.mp4"}})
                 self._send({"code": 200, "data": {}})
 

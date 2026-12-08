@@ -35,6 +35,7 @@ import project_media_ingest
 import storage as storage_mod
 
 DEFAULT_OPENLIST_URL = "http://127.0.0.1:5244"
+OPENLIST_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".m4v", ".webm", ".ts", ".avi"}
 MAGNET_RE = re.compile(r"magnet:\?[^\s'\"<>]+", re.IGNORECASE)
 MAX_PULL_BYTES = 25 * 1024 * 1024 * 1024  # 25 GiB safety cap for 4K remux / movies
@@ -110,7 +111,7 @@ def _openlist_json(
     timeout: float = 12.0,
 ) -> dict[str, Any]:
     url = f"{base_url.rstrip('/')}{endpoint}"
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "User-Agent": OPENLIST_UA}
     data: bytes | None = None
     if body is not None:
         headers["Content-Type"] = "application/json"
@@ -714,7 +715,7 @@ BTIH_RE = re.compile(r"btih:([0-9a-fA-F]{32,40}|[A-Z2-7]{32})", re.IGNORECASE)
 
 
 def _download_headers_from_meta(info: dict[str, Any]) -> dict[str, str]:
-    headers: dict[str, str] = {"User-Agent": "FilmCraft-MAJITV/1.0"}
+    headers: dict[str, str] = {"User-Agent": OPENLIST_UA}
     raw_hdr = info.get("header")
     parsed_hdr: Any = None
     if isinstance(raw_hdr, dict):
