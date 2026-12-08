@@ -895,6 +895,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).id_salt("ai-advice-panel"));
+    child.set_clip_rect(inner);
     child.spacing_mut().item_spacing = egui::vec2(6.0, 8.0);
 
     draw_top_tabs_bar(app, &mut child, &t);
@@ -1376,6 +1377,7 @@ fn draw_filter_pill(
     let shown = if dot_color.is_some() { format!("● {label}") } else { label.to_owned() };
     let btn = ui.add(
         egui::Button::new(RichText::new(&shown).size(10.5).color(if active { text_color } else { dot_color.unwrap_or(text_color) }))
+            .wrap_mode(egui::TextWrapMode::Extend)
             .fill(fill)
             .stroke(stroke)
             .corner_radius(10.0),
@@ -1881,6 +1883,7 @@ fn draw_punch_checklist_group(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tok
 fn draw_timecode_seek(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, timecode: &str, base_offset: Tick, auto_id: &str) {
     let seek = ui.add(
         egui::Button::new(RichText::new(timecode).font(Tokens::mono(10.5)).color(t.hot_text))
+            .wrap_mode(egui::TextWrapMode::Extend)
             .fill(t.app_bg)
             .stroke(Stroke::new(1.0, t.separator))
             .corner_radius(3.0),
@@ -1901,21 +1904,41 @@ fn toggle_checked(set: &mut HashSet<String>, key: &str, checked: bool) {
     }
 }
 
+struct PillStyle {
+    font: egui::FontId,
+    fg: Color32,
+    fill: Color32,
+    stroke: Stroke,
+    pad: egui::Vec2,
+    radius: f32,
+}
+
+fn paint_pill(ui: &mut egui::Ui, text: &str, style: PillStyle) {
+    // Measure intrinsic width up-front so `horizontal_wrapped` moves the whole pill to a new row
+    // instead of squeezing text into a narrow single-character vertical column.
+    let single = ui.painter().layout_no_wrap(text.to_owned(), style.font.clone(), style.fg);
+    let max_text_w = (ui.max_rect().width() - style.pad.x * 2.0).max(72.0);
+    let galley = if single.size().x <= max_text_w { single } else { ui.painter().layout(text.to_owned(), style.font, style.fg, max_text_w) };
+    let desired = galley.size() + style.pad * 2.0;
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(rect, style.radius, style.fill, style.stroke, egui::StrokeKind::Inside);
+        ui.painter().galley(rect.min + style.pad, galley, style.fg);
+    }
+}
+
 fn paint_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
-    egui::Frame::NONE.fill(color).corner_radius(3.0).inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
-        ui.label(RichText::new(text).font(Tokens::semibold(10.5)).color(Color32::WHITE));
-    });
+    paint_pill(
+        ui,
+        text,
+        PillStyle { font: Tokens::semibold(10.5), fg: Color32::WHITE, fill: color, stroke: Stroke::NONE, pad: egui::vec2(6.0, 2.0), radius: 3.0 },
+    );
 }
 
 fn paint_subtle_tag(ui: &mut egui::Ui, text: &str, color: Color32) {
-    egui::Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 36))
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 120)))
-        .corner_radius(3.0)
-        .inner_margin(egui::Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(10.5).color(color));
-        });
+    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 32);
+    let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 110));
+    paint_pill(ui, text, PillStyle { font: Tokens::ui(10.5), fg: color, fill, stroke, pad: egui::vec2(6.0, 2.0), radius: 4.0 });
 }
 
 fn checklist_total(cl: &EditorChecklists) -> usize {
@@ -2307,84 +2330,66 @@ fn draw_recommended_sources_view(app: &mut FilmcraftApp, ctx: &egui::Context, ui
     let is_busy = app.ai_advice.source_pending.is_some();
     let can_run = app.session.active_sequence().is_some() && !is_busy;
 
-    // Clean top action bar: Analyze (first time) OR Append Analysis + Re-analyze (when cached)
-    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(7.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+    // Slim non-overlapping action bar: never steals vertical height from the card list.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+        if has_plan {
+            let append = ui.add_enabled(
+                can_run,
+                egui::Button::new(RichText::new(tl!("Append Analysis")).font(Tokens::semibold(11.0)).color(if can_run { Color32::WHITE } else { t.text_dim }))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .min_size(egui::vec2(0.0, 25.0))
+                    .fill(if can_run { t.accent } else { t.field_bg })
+                    .corner_radius(5.0),
+            );
+            app.auto.add_response("aiAdvice.sources.append", &append, tl!("Append Analysis"));
+            if append.clicked() {
+                request_whole_project_source_plan(app, ctx, true);
+            }
+
+            let rerun = ui.add_enabled(
+                can_run,
+                egui::Button::new(RichText::new(tl!("Re-analyze")).size(11.0).color(if can_run { t.text } else { t.text_dim }))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .min_size(egui::vec2(0.0, 25.0))
+                    .fill(t.control_surface)
+                    .stroke(Stroke::new(1.0, t.field_border))
+                    .corner_radius(5.0),
+            );
+            app.auto.add_response("aiAdvice.sources.reanalyze", &rerun, tl!("Re-analyze"));
+            if rerun.clicked() {
+                request_whole_project_source_plan(app, ctx, false);
+            }
+
             if let Some(plan) = &app.ai_advice.source_plan {
                 let total = plan.summary.total_recommended;
                 let rounds = plan.analysis_rounds.max(1);
-                ui.label(RichText::new(tlf!("{total} recommendations", total = total)).font(Tokens::semibold(12.5)).color(t.text));
-                paint_subtle_tag(ui, &tlf!("Round {rounds}", rounds = rounds), t.text_dim);
-                if plan.summary.in_library_count > 0 {
-                    paint_subtle_tag(ui, &tlf!("{count} in library", count = plan.summary.in_library_count), Color32::from_rgb(16, 185, 129));
-                }
-            } else {
-                ui.label(RichText::new(tl!("Whole-Film Recommendations")).font(Tokens::semibold(12.5)).color(t.text));
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if has_plan {
-                    let rerun = ui.add_enabled(
-                        can_run,
-                        egui::Button::new(RichText::new(tl!("Re-analyze")).size(11.5).color(if can_run { t.text } else { t.text_dim }))
-                            .min_size(egui::vec2(0.0, 26.0))
-                            .fill(t.control_surface)
-                            .stroke(Stroke::new(1.0, t.field_border))
-                            .corner_radius(5.0),
-                    );
-                    app.auto.add_response("aiAdvice.sources.reanalyze", &rerun, tl!("Re-analyze"));
-                    if rerun.clicked() {
-                        request_whole_project_source_plan(app, ctx, false);
-                    }
-
-                    let append = ui.add_enabled(
-                        can_run,
-                        egui::Button::new(RichText::new(tl!("Append Analysis")).font(Tokens::semibold(11.5)).color(if can_run {
-                            Color32::WHITE
-                        } else {
-                            t.text_dim
-                        }))
-                        .min_size(egui::vec2(0.0, 26.0))
-                        .fill(if can_run { t.accent } else { t.field_bg })
-                        .corner_radius(5.0),
-                    );
-                    app.auto.add_response("aiAdvice.sources.append", &append, tl!("Append Analysis"));
-                    if append.clicked() {
-                        request_whole_project_source_plan(app, ctx, true);
-                    }
+                let meta = if plan.summary.in_library_count > 0 {
+                    format!(
+                        "{} · {} · {}",
+                        tlf!("{total} recommendations", total = total),
+                        tlf!("Round {rounds}", rounds = rounds),
+                        tlf!("{count} in library", count = plan.summary.in_library_count)
+                    )
                 } else {
-                    let analyze = ui.add_enabled(
-                        can_run,
-                        egui::Button::new(RichText::new(tl!("Analyze")).font(Tokens::semibold(12.0)).color(if can_run { Color32::WHITE } else { t.text_dim }))
-                            .min_size(egui::vec2(76.0, 26.0))
-                            .fill(if can_run { t.accent } else { t.field_bg })
-                            .corner_radius(5.0),
-                    );
-                    app.auto.add_response("aiAdvice.sources.analyze", &analyze, tl!("Analyze"));
-                    if analyze.clicked() {
-                        request_whole_project_source_plan(app, ctx, false);
-                    }
-                }
-            });
-        });
-
-        if let Some(plan) = &app.ai_advice.source_plan {
-            if !plan.editor_note.is_empty() {
-                ui.add_space(4.0);
-                ui.label(RichText::new(&plan.editor_note).size(11.0).color(t.text_dim));
+                    format!("{} · {}", tlf!("{total} recommendations", total = total), tlf!("Round {rounds}", rounds = rounds))
+                };
+                ui.add(egui::Label::new(RichText::new(meta).size(11.0).color(t.text_dim)).extend());
             }
-            if !plan.core_themes.is_empty() {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-                    for theme in &plan.core_themes {
-                        paint_subtle_tag(ui, theme, t.accent);
-                    }
-                });
+        } else {
+            let analyze = ui.add_enabled(
+                can_run,
+                egui::Button::new(RichText::new(tl!("Analyze")).font(Tokens::semibold(11.5)).color(if can_run { Color32::WHITE } else { t.text_dim }))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .min_size(egui::vec2(72.0, 26.0))
+                    .fill(if can_run { t.accent } else { t.field_bg })
+                    .corner_radius(5.0),
+            );
+            app.auto.add_response("aiAdvice.sources.analyze", &analyze, tl!("Analyze"));
+            if analyze.clicked() {
+                request_whole_project_source_plan(app, ctx, false);
             }
+            ui.add(egui::Label::new(RichText::new(tl!("Whole-Film Recommendations")).size(11.5).color(t.text_dim)).extend());
         }
     });
 
@@ -2394,10 +2399,10 @@ fn draw_recommended_sources_view(app: &mut FilmcraftApp, ctx: &egui::Context, ui
             .fill(Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 24))
             .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 120)))
             .corner_radius(6.0)
-            .inner_margin(egui::Margin::symmetric(10, 8))
+            .inner_margin(egui::Margin::symmetric(10, 7))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     ui.spinner();
                     ui.add_space(4.0);
                     let msg = if app.ai_advice.source_appending {
@@ -2407,7 +2412,7 @@ fn draw_recommended_sources_view(app: &mut FilmcraftApp, ctx: &egui::Context, ui
                     } else {
                         tl!("Analyzing whole-film recommendation list in the background… You can keep editing freely.")
                     };
-                    ui.label(RichText::new(msg).font(Tokens::semibold(11.5)).color(t.text));
+                    ui.add(egui::Label::new(RichText::new(msg).font(Tokens::semibold(11.0)).color(t.text)).wrap());
                 });
             });
     }
@@ -2431,45 +2436,71 @@ fn draw_recommended_sources_view(app: &mut FilmcraftApp, ctx: &egui::Context, ui
     let accent = parse_hex_color(active_cat.color_hex()).unwrap_or(t.accent);
     let latest_round = plan.analysis_rounds.max(1);
 
-    egui::ScrollArea::vertical().id_salt("ai-advice-sources-cards-scroll").auto_shrink([false, false]).show(ui, |ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(6.0, 9.0);
-        if items.is_empty() {
-            ui.add_space(12.0);
-            egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(tl!("No recommendations in this category yet. Click Append Analysis to discover more.")).size(11.5).color(t.text_dim));
-            });
-            return;
-        }
-        for (idx, item) in items.iter().enumerate() {
-            draw_source_recommendation_card(app, ctx, ui, t, (active_cat.id(), idx), (accent, latest_round), item);
-        }
-    });
+    let scroll_h = ui.available_height().max(80.0);
+    egui::ScrollArea::vertical()
+        .id_salt(("ai-advice-sources-cards-scroll", active_cat.id()))
+        .max_height(scroll_h)
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 8.0).max(120.0));
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 9.0);
+            if !plan.editor_note.is_empty() {
+                egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(5.0).inner_margin(egui::Margin::symmetric(9, 6)).show(
+                    ui,
+                    |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(&plan.editor_note).size(11.0).color(t.text_dim)).wrap());
+                    },
+                );
+            }
+            if items.is_empty() {
+                ui.add_space(10.0);
+                egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(tl!("No recommendations in this category yet. Click Append Analysis to discover more.")).size(11.5).color(t.text_dim),
+                        )
+                        .wrap(),
+                    );
+                });
+                return;
+            }
+            for (idx, item) in items.iter().enumerate() {
+                draw_source_recommendation_card(app, ctx, ui, t, (active_cat.id(), idx), (accent, latest_round), item);
+            }
+            ui.add_space(6.0);
+        });
 }
 
 fn draw_source_category_tabs(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, plan: &SourcePlanDoc) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
-        for cat in SourceCategoryTab::ALL {
-            let active = app.ai_advice.source_cat_tab == cat;
-            let count = cat.items(plan).len();
-            let dot_color = parse_hex_color(cat.color_hex()).unwrap_or(t.accent);
-            let label = format!("● {} ({})", crate::i18n::t(cat.label()), count);
-            let fill = if active { Color32::from_rgba_unmultiplied(dot_color.r(), dot_color.g(), dot_color.b(), 36) } else { t.app_bg };
-            let stroke = if active { Stroke::new(1.0, dot_color) } else { Stroke::new(1.0, t.separator) };
-            let text_color = if active { t.text } else { t.text_dim };
-            let btn = ui.add(
-                egui::Button::new(RichText::new(&label).font(if active { Tokens::semibold(11.0) } else { Tokens::ui(11.0) }).color(text_color))
-                    .min_size(egui::vec2(0.0, 25.0))
-                    .fill(fill)
-                    .stroke(stroke)
-                    .corner_radius(12.0),
-            );
-            app.auto.add_response(&format!("aiAdvice.sources.cat.{}", cat.id()), &btn, &label);
-            if btn.clicked() {
-                app.ai_advice.source_cat_tab = cat;
+    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::symmetric(5, 4)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            for cat in SourceCategoryTab::ALL {
+                let active = app.ai_advice.source_cat_tab == cat;
+                let count = cat.items(plan).len();
+                let dot_color = parse_hex_color(cat.color_hex()).unwrap_or(t.accent);
+                let label = format!("● {} {}", crate::i18n::t(cat.label()), count);
+                let fill = if active { Color32::from_rgba_unmultiplied(dot_color.r(), dot_color.g(), dot_color.b(), 42) } else { t.control_surface };
+                let stroke = if active { Stroke::new(1.0, dot_color) } else { Stroke::new(1.0, t.separator) };
+                let text_color = if active { t.text } else { t.text_dim };
+                let btn = ui.add(
+                    egui::Button::new(RichText::new(&label).font(if active { Tokens::semibold(10.5) } else { Tokens::ui(10.5) }).color(text_color))
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .min_size(egui::vec2(0.0, 22.0))
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(11.0),
+                );
+                app.auto.add_response(&format!("aiAdvice.sources.cat.{}", cat.id()), &btn, &label);
+                if btn.clicked() {
+                    app.ai_advice.source_cat_tab = cat;
+                }
             }
-        }
+        });
     });
 }
 
@@ -2491,24 +2522,29 @@ fn draw_source_recommendation_card(
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
 
-            // Tier 1: Title + clean status pills
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                ui.label(RichText::new(&item.title).font(Tokens::semibold(13.0)).color(t.text));
-                if item.priority == "must" {
-                    paint_subtle_tag(ui, tl!("Core Pick"), Color32::from_rgb(245, 158, 11));
-                }
-                if latest_round > 1 && item.round >= latest_round {
-                    paint_subtle_tag(ui, tl!("New"), Color32::from_rgb(56, 189, 248));
-                }
-                if item.in_local_library {
-                    paint_subtle_tag(ui, tl!("In Library ✓"), Color32::from_rgb(16, 185, 129));
-                }
-            });
+            // Tier 1: Full-width crisp title (never squished by side badges)
+            ui.add(egui::Label::new(RichText::new(&item.title).font(Tokens::semibold(13.0)).color(t.text)).wrap());
 
-            // Tier 2: Metadata subtitle
-            if !item.subtitle.is_empty() {
-                ui.label(RichText::new(&item.subtitle).size(10.5).color(t.text_faint));
+            // Tier 2: Compact status badges + muted metadata subtitle
+            let is_core = item.priority == "must";
+            let is_new = latest_round > 1 && item.round >= latest_round;
+            let has_meta_row = is_core || is_new || item.in_local_library || !item.subtitle.is_empty();
+            if has_meta_row {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                    if is_core {
+                        paint_subtle_tag(ui, tl!("Core Pick"), Color32::from_rgb(245, 158, 11));
+                    }
+                    if is_new {
+                        paint_subtle_tag(ui, tl!("New"), Color32::from_rgb(56, 189, 248));
+                    }
+                    if item.in_local_library {
+                        paint_subtle_tag(ui, tl!("In Library ✓"), Color32::from_rgb(16, 185, 129));
+                    }
+                    if !item.subtitle.is_empty() {
+                        ui.label(RichText::new(&item.subtitle).size(11.0).color(t.text_faint));
+                    }
+                });
             }
 
             // Tier 3: Highlighted visual/scene pull callout
@@ -2518,35 +2554,42 @@ fn draw_source_recommendation_card(
                     |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.label(RichText::new(tl!("Suggested Shots")).font(Tokens::semibold(10.0)).color(accent));
-                        ui.label(RichText::new(&item.scenes_to_clip).size(11.5).color(t.text));
+                        ui.label(RichText::new(tl!("Suggested Shots")).font(Tokens::semibold(10.5)).color(accent));
+                        ui.add(egui::Label::new(RichText::new(&item.scenes_to_clip).size(11.5).color(t.text)).wrap());
                     },
                 );
             }
 
             // Tier 3b: Editorial rationale
             if !item.why.is_empty() {
-                ui.label(RichText::new(&item.why).size(11.0).color(t.text_dim));
+                ui.add(egui::Label::new(RichText::new(&item.why).size(11.0).color(t.text_dim)).wrap());
             }
 
-            // Tier 4: Footer (clickable timecodes on left, clean copy query action on right)
-            let query = if !item.search_query.is_empty() { item.search_query.as_str() } else { item.title.as_str() };
-            let has_footer = !item.covered_timecodes.is_empty() || !query.is_empty();
-            if has_footer {
-                ui.add_space(2.0);
+            // Tier 4a: Clickable playhead-seeking timecodes
+            if !item.covered_timecodes.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-                    if !item.covered_timecodes.is_empty() {
-                        ui.label(RichText::new(tl!("Covers:")).size(10.0).color(t.text_faint));
-                        for (ti, tc) in item.covered_timecodes.iter().enumerate() {
-                            draw_timecode_seek(app, ui, t, short_tc(tc), Tick::ZERO, &format!("aiAdvice.src.{cat_id}.{idx}.tc.{ti}"));
-                        }
+                    ui.label(RichText::new(tl!("Covers:")).size(10.5).color(t.text_faint));
+                    for (ti, tc) in item.covered_timecodes.iter().enumerate() {
+                        draw_timecode_seek(app, ui, t, short_tc(tc), Tick::ZERO, &format!("aiAdvice.src.{cat_id}.{idx}.tc.{ti}"));
                     }
+                });
+            }
+
+            // Tier 4b: Clean single-line search query footer + Copy Query button
+            let query = if !item.search_query.is_empty() { item.search_query.as_str() } else { item.title.as_str() };
+            if !query.is_empty() {
+                ui.add_space(1.0);
+                let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().rect_filled(sep_rect, 0.0, t.separator);
+                ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let copy_btn = ui.add(
-                            egui::Button::new(RichText::new(tl!("Copy Query")).size(10.5).color(t.text_dim))
+                            egui::Button::new(RichText::new(tl!("Copy Query")).size(10.5).color(t.text))
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .min_size(egui::vec2(0.0, 22.0))
                                 .fill(t.app_bg)
-                                .stroke(Stroke::new(1.0, t.separator))
+                                .stroke(Stroke::new(1.0, t.field_border))
                                 .corner_radius(4.0),
                         );
                         app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.copy"), &copy_btn, tl!("Copy Query"));
@@ -2554,6 +2597,9 @@ fn draw_source_recommendation_card(
                             ctx.copy_text(query.to_owned());
                             app.ui.status = tlf!("Copied search term: {term}", term = query);
                         }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(query).font(Tokens::mono(10.5)).color(t.text_faint)).truncate()).on_hover_text(query);
+                        });
                     });
                 });
             }
@@ -3689,5 +3735,25 @@ mod tests {
         .unwrap();
         assert_eq!(doc.total_clips, 2);
         assert_eq!(doc.clips[0].shots[0].film, "BBC Cell");
+    }
+
+    #[test]
+    fn subtle_tags_wrap_whole_pills_without_vertical_single_char_explosion() {
+        let ctx = egui::Context::default();
+        let mut total_height = 0.0_f32;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_max_width(360.0);
+                let resp = ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                    paint_subtle_tag(ui, "Core Pick", Color32::from_rgb(245, 158, 11));
+                    paint_subtle_tag(ui, "A very long Chinese/English theme label that exceeds one half row", Color32::from_rgb(56, 189, 248));
+                    paint_subtle_tag(ui, "Another long theme tag that must move to a clean new row", Color32::from_rgb(16, 185, 129));
+                });
+                total_height = resp.response.rect.height();
+            });
+        });
+        out.textures_delta.clear();
+        assert!(total_height < 140.0, "pills must wrap cleanly onto new rows, got exploded height {total_height}");
     }
 }
