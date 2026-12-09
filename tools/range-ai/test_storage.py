@@ -825,86 +825,6 @@ class ServerApiTests(unittest.TestCase):
             else:
                 os.environ["FILMCRAFT_FILM_LIBRARY_ROOT"] = prev_root
 
-    def test_search_clip_assets_searches_every_selected_clip_and_deduplicates_shots(self):
-        from unittest import mock as umock
-        import clip_asset_search
-        import source_planner
-
-        fake_lib = {"online": True, "url": "http://127.0.0.1:8765", "film_count": 31, "films": []}
-        fake_llm = {
-            "clips": [
-                {
-                    "clip_index": 1,
-                    "topic": "细胞衰老与显微镜观察",
-                    "visual_direction": "实验室显微镜细胞分裂特写",
-                    "library_queries": ["实验室 显微镜 细胞", "科学家 研究 特写"],
-                    "external_queries": ["cell division microscope 4k"],
-                },
-                {
-                    "clip_index": 2,
-                    "topic": "城市夜景与时间流逝",
-                    "visual_direction": "霓虹城市夜景车流延时镜头",
-                    "library_queries": ["夜晚城市 街道 霓虹"],
-                    "external_queries": ["cyberpunk city night timelapse"],
-                },
-            ]
-        }
-
-        def fake_shot_search(base_url: str, query: str, limit: int = 5):
-            if "显微镜" in query:
-                return [
-                    {
-                        "id": "shot-lab-1",
-                        "film": "BBC 细胞",
-                        "start": 10.0,
-                        "end": 16.5,
-                        "duration": 6.5,
-                        "description": "实验室显微镜下的细胞分裂特写画面",
-                        "dialogue": "",
-                        "tags": ["实验室", "显微镜", "细胞"],
-                        "score": 0.91,
-                        "clip_url": "http://127.0.0.1:8765/media/shot-lab-1/clip.mp4",
-                        "download_url": "http://127.0.0.1:8765/media/shot-lab-1/clip.mp4?download=1",
-                    }
-                ]
-            if "科学家" in query:
-                # Duplicate shot-lab-1 with lower score must deduplicate and keep 0.91
-                return [
-                    {"id": "shot-lab-1", "film": "BBC 细胞", "start": 10.0, "end": 16.5, "score": 0.72, "description": "dup"},
-                    {"id": "shot-lab-2", "film": "科学探索", "start": 22.0, "end": 27.0, "score": 0.84, "description": "穿白大褂科学家操作仪器"},
-                ]
-            if "夜晚城市" in query:
-                return [
-                    {"id": "shot-city-1", "film": "银翼杀手", "start": 45.0, "end": 52.0, "score": 0.88, "description": "霓虹雨夜城市街道全景"}
-                ]
-            return []
-
-        with (
-            umock.patch.object(source_planner, "fetch_local_film_library", return_value=fake_lib),
-            umock.patch.object(source_planner, "_call_openai", return_value=(fake_llm, "openai/mock")),
-            umock.patch.object(clip_asset_search, "search_film_library_shots", side_effect=fake_shot_search),
-        ):
-            payload = {
-                "title": "AI永生",
-                "clips": [
-                    {"clip_index": 1, "label": "clip_a.mp4", "start_ms": 5000, "end_ms": 12000, "start_tc": "00:05", "end_tc": "00:12", "text": "细胞每次分裂都会缩短端粒"},
-                    {"clip_index": 2, "label": "clip_c.mp4", "start_ms": 45000, "end_ms": 54000, "start_tc": "00:45", "end_tc": "00:54", "text": "当夜幕降临整座城市依然灯火通明"},
-                ],
-            }
-            status, _, data = self.request(
-                "POST",
-                "/api/v1/packaging-analyzer/search-clip-assets",
-                body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-            )
-            self.assertEqual(status, 200)
-            doc = json.loads(data)
-            self.assertEqual(doc["total_clips"], 2)
-            self.assertEqual(doc["total_shots"], 3)
-            self.assertEqual(len(doc["clips"][0]["shots"]), 2)
-            self.assertEqual(doc["clips"][0]["shots"][0]["shot_id"], "shot-lab-1")
-            self.assertAlmostEqual(doc["clips"][0]["shots"][0]["score"], 0.91)
-            self.assertEqual(doc["clips"][1]["shots"][0]["shot_id"], "shot-city-1")
 
     def test_source_plan_persists_per_project_and_supports_append_and_fresh_reanalysis(self):
         from unittest import mock as umock
@@ -1794,89 +1714,6 @@ class ServerApiTests(unittest.TestCase):
             self.assertGreaterEqual(len(res["highlight_cues"]), 1)
             self.assertAlmostEqual(res["highlight_cues"][0]["start_sec"], 725.0, delta=5.0)
 
-    def test_rough_cut_plan_and_sfx_generate(self) -> None:
-        import proxies as proxies_mod
-
-        ffmpeg = proxies_mod.find_ffmpeg()
-        if not ffmpeg:
-            self.skipTest("ffmpeg required for rough-cut and SFX synthesis test")
-
-        # 1. Generate a 5s WAV with a 2.0s silence gap in the middle (1.0s tone, 2.0s silence, 2.0s tone)
-        wav_path = Path(self.tmp.name) / "speech_with_pause.wav"
-        subprocess.run(
-            [
-                ffmpeg,
-                "-y",
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:duration=1.0",
-                "-f",
-                "lavfi",
-                "-i",
-                "anullsrc=r=48000:cl=stereo:d=2.0",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=520:duration=2.0",
-                "-filter_complex",
-                "[0:a][1:a][2:a]concat=n=3:v=0:a=1[out]",
-                "-map",
-                "[out]",
-                str(wav_path),
-            ],
-            check=True,
-        )
-        rec = self.server.storage.ingest_local_file(wav_path, "speech_with_pause.wav")
-        srt_sample = "1\n00:00:04,200 --> 00:00:04,800\n嗯\n"
-        st, _, data = self.request(
-            "POST",
-            "/api/v1/packaging-analyzer/rough-cut-plan",
-            body=json.dumps(
-                {
-                    "segments": [{"file_id": rec["id"], "source_in_sec": 0.0, "duration_sec": 5.0, "timeline_start_sec": 10.0}],
-                    "srt": srt_sample,
-                    "min_silence_sec": 0.75,
-                    "pad_sec": 0.12,
-                }
-            ).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        self.assertEqual(st, 200)
-        rc = json.loads(data)
-        self.assertTrue(rc["ok"])
-        self.assertGreaterEqual(rc["silence_count"], 1)
-        self.assertGreaterEqual(rc["filler_count"], 1)
-        silence_reg = next(r for r in rc["cut_regions"] if r["kind"] == "silence")
-        self.assertGreaterEqual(silence_reg["start_sec"], 10.9)
-        self.assertLessEqual(silence_reg["end_sec"], 13.1)
-
-        # 2. Synthesize whoosh SFX WAV into Storage and verify second call hits cache
-        st1, _, d1 = self.request(
-            "POST",
-            "/api/v1/packaging-analyzer/sfx-generate",
-            body=json.dumps({"preset": "whoosh"}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        self.assertEqual(st1, 200)
-        s1 = json.loads(d1)
-        self.assertTrue(s1["ok"])
-        self.assertFalse(s1["cached"])
-        self.assertTrue(s1["virtual_path"].startswith("/server-files/"))
-        self.assertGreater(s1["bytes"], 1000)
-
-        st2, _, d2 = self.request(
-            "POST",
-            "/api/v1/packaging-analyzer/sfx-generate",
-            body=json.dumps({"preset": "whoosh"}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        self.assertEqual(st2, 200)
-        s2 = json.loads(d2)
-        self.assertTrue(s2["cached"])
-        self.assertEqual(s1["file_id"], s2["file_id"])
 
     def test_storage_overview_and_safe_orphan_cleanup(self) -> None:
         # 1. Create a project and two files: one referenced by the project, one unreferenced orphan
@@ -2054,143 +1891,13 @@ class ServerApiTests(unittest.TestCase):
         header = out_path.read_bytes()[:12]
         self.assertEqual(header[4:8], b"ftyp")
 
-    def test_auto_broll_io_blends_project_assets_and_film_library_without_overlap(self) -> None:
-        import auto_broll
-        import clip_asset_search
-        import media_integrations
-        import source_planner
-        from unittest import mock as umock
 
-        # 1. Create a project with an imported movie in source_plan.json covering 00:00:05
-        st_p, _, pdata = self.request(
-            "POST",
-            "/api/v1/storage/projects",
-            body=json.dumps({"name": "AutoBrollTest"}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        self.assertEqual(st_p, 201)
-        pid = (json.loads(pdata).get("project") or json.loads(pdata))["id"]
-
-        her_mp4 = Path(self.tmp.name) / "Her.2013.mp4"
-        her_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"H" * 2048)
-        her_rec = self.server.storage.ingest_local_file(her_mp4, "Her.2013.mp4")
-
-        shot_mp4 = Path(self.tmp.name) / "FL_City_01.mp4"
-        shot_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"C" * 2048)
-        shot_rec = self.server.storage.ingest_local_file(shot_mp4, "FL_City_01.mp4")
-
-        source_planner.save_project_source_plan(
-            self.server.storage.projects_root,
-            pid,
-            {
-                "movies": [
-                    {
-                        "title": "她 Her",
-                        "scenes_to_clip": "AI 与人类情感对话 未来都市",
-                        "covered_timecodes": ["00:00:05"],
-                        "imported_file_id": her_rec["id"],
-                        "imported_name": her_rec["name"],
-                        "imported_virtual_path": her_rec["path"],
-                        "imported_file_url": her_rec["url"],
-                        "imported_bytes": her_rec["bytes"],
-                        "highlight_cues": [
-                            {"start_sec": 120.0, "end_sec": 126.0, "timecode": "02:00", "label": "AI 情感对话"},
-                        ],
-                    }
-                ]
-            },
-        )
-
-        srt = (
-            "1\n00:00:04,000 --> 00:00:09,000\n当人工智能能够理解人类情感时，我们与AI的关系会彻底改变。\n\n"
-            "2\n00:00:15,000 --> 00:00:21,000\n科学家在实验室里用显微镜观察细胞分裂和基因编辑的突破。\n"
-        )
-
-        with umock.patch.object(
-            clip_asset_search,
-            "_plan_queries_with_llm",
-            return_value=(
-                {
-                    1: {"library_queries": ["AI 情感对话 未来都市"]},
-                    2: {"library_queries": ["实验室 显微镜 细胞分裂"]},
-                },
-                "mock",
-            ),
-        ), umock.patch.object(
-            media_integrations,
-            "search_film_library_shots",
-            return_value={
-                "shots": [
-                    {
-                        "shot_id": "shot-lab-01",
-                        "film": "实验室纪录片",
-                        "duration_sec": 5.0,
-                        "timecode": "00:10 - 00:15",
-                        "description": "显微镜下细胞分裂特写",
-                        "score": 0.91,
-                    }
-                ]
-            },
-        ), umock.patch.object(
-            media_integrations,
-            "ingest_library_shot",
-            return_value={
-                "shot_id": "shot-lab-01",
-                "virtual_path": shot_rec["path"],
-                "file_url": shot_rec["url"],
-                "bytes": shot_rec["bytes"],
-                "proxy_path": "",
-                "proxy_url": "",
-                "proxy_bytes": 0,
-            },
-        ):
-            st, _, data = self.request(
-                "POST",
-                "/api/v1/packaging-analyzer/auto-broll-io",
-                body=json.dumps({"project_id": pid, "title": "AI永生", "start_ms": 0, "end_ms": 25000, "srt": srt}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-            )
-            self.assertEqual(st, 200)
-            res = json.loads(data)
-            self.assertTrue(res["ok"])
-            self.assertEqual(res["count"], 2)
-            self.assertEqual(res["project_asset_count"], 1)
-            self.assertEqual(res["film_library_count"], 1)
-            p0, p1 = res["placements"]
-            self.assertEqual(p0["source_kind"], "project_asset")
-            self.assertEqual(p0["source_in_sec"], 120.0)
-            self.assertEqual(p1["source_kind"], "film_library")
-            self.assertGreater(p1["timeline_start_sec"], p0["timeline_start_sec"] + p0["duration_sec"])
-
-    def test_maji53_regression_occupied_v2_asr_cache_and_adaptive_rough_cut(self) -> None:
-        import auto_broll
-        import clip_asset_search
-        import media_integrations
+    def test_maji53_regression_asr_cache(self) -> None:
         import proxies as proxies_mod
         import range_transcribe
-        import rough_cut
         from unittest import mock as umock
 
-        # 1. Auto-B-Roll skips occupied_v2 intervals, scales long ranges beyond 10 beats, and penalizes <3.2s micro-shots
-        long_srt = "\n\n".join(
-            f"{i + 1}\n00:{(i * 10) // 60:02d}:{(i * 10) % 60:02d},000 --> 00:{(i * 10 + 5) // 60:02d}:{(i * 10 + 5) % 60:02d},000\n第{i + 1}段人工智能科技讨论\n"
-            for i in range(30)
-        )
-        beats = auto_broll._build_visual_beats(
-            start_sec=0.0,
-            end_sec=300.0,
-            srt_text=long_srt,
-            advice_sentences=[],
-            max_beats=0,
-            occupied_v2=[(18.0, 26.0), (98.0, 108.0)],
-        )
-        self.assertGreater(len(beats), 10, "5-minute I/O must dynamically scale beyond hardcoded 10 beats")
-        for b in beats:
-            bs, be = b["timeline_start_sec"], b["timeline_start_sec"] + b["duration_sec"]
-            self.assertFalse(bs < 27.0 and be > 17.0, f"Beat {bs}-{be} overlapped occupied V2 [18,26]")
-            self.assertFalse(bs < 109.0 and be > 97.0, f"Beat {bs}-{be} overlapped occupied V2 [98,108]")
-
-        # 2. range_transcribe disk cache avoids calling Whisper twice for the exact same segment
+        # range_transcribe disk cache avoids calling Whisper twice for the exact same segment
         ffmpeg = proxies_mod.find_ffmpeg()
         if ffmpeg:
             wav_p = Path(self.tmp.name) / "asr_cache_src.wav"
@@ -2206,114 +1913,16 @@ class ServerApiTests(unittest.TestCase):
                 self.assertEqual(s1, s2)
                 self.assertEqual(mocked_asr.call_count, 1, "Second identical ASR call must hit _asr_cache")
 
-            # 3. Adaptive rough-cut detects pauses on audio with soft BGM floor (-24 dB) where -32 dB finds 0 pauses
-            bgm_wav = Path(self.tmp.name) / "speech_over_soft_bgm.wav"
-            subprocess.run(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-v",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "sine=frequency=440:duration=1.5,volume=-12dB",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "anoisesrc=d=2.2:c=pink:r=48000:a=0.025",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "sine=frequency=520:duration=1.5,volume=-12dB",
-                    "-filter_complex",
-                    "[0:a][1:a][2:a]concat=n=3:v=0:a=1[out]",
-                    "-map",
-                    "[out]",
-                    str(bgm_wav),
-                ],
-                check=True,
+    def test_maji60_removed_packaging_extras_return_404(self) -> None:
+        for sub in ("/rough-cut-plan", "/auto-broll-io", "/auto-package-io", "/sfx-generate", "/search-clip-assets"):
+            status, _, _ = self.request(
+                "POST",
+                f"/api/v1/packaging-analyzer{sub}",
+                body=b"{}",
+                headers={"Content-Type": "application/json"},
             )
-            bgm_rec = self.server.storage.ingest_local_file(bgm_wav, "speech_over_soft_bgm.wav")
-            rc = rough_cut.plan_rough_cut(
-                self.server.storage,
-                segments=[{"file_id": bgm_rec["id"], "source_in_sec": 0.0, "duration_sec": 5.2, "timeline_start_sec": 0.0}],
-                min_silence_sec=0.75,
-                pad_sec=0.12,
-                noise_db=-32.0,
-            )
-            self.assertGreaterEqual(rc["silence_count"], 1, "Adaptive threshold must detect low-energy pause over soft BGM floor")
+            self.assertEqual(status, 404, f"{sub} should be removed and return 404")
 
-    def test_maji54_xiaolin_packaging_blueprint_renderer_and_api(self) -> None:
-        import packaging_blueprint
-        import packaging_renderer
-        import proxies as proxies_mod
-
-        ffmpeg = proxies_mod.find_ffmpeg()
-        if not ffmpeg:
-            self.skipTest("ffmpeg required for MAJI-54 motion-graphics packaging test")
-
-        # 1. Blueprint extracts structured data across diverse Xiaolin templates & avoids occupied_v3
-        sample_srt = (
-            "1\n00:00:02,000 --> 00:00:07,000\n人类生物寿命的天然天花板大约只有120岁，细胞分裂端粒会逐渐耗尽。\n\n"
-            "2\n00:00:14,000 --> 00:00:20,000\n传统医疗只是修补老化的碳基身体，但是AI数字永生想把意识直接上传到云端。\n\n"
-            "3\n00:00:28,000 --> 00:00:34,000\n未来学家库兹韦尔教授预测，人类即将迎来长寿逃逸速度的关键拐点。\n\n"
-            "4\n00:00:42,000 --> 00:00:48,000\n从2012年CRISPR诞生，到2020年AlphaFold突破，再到2030年个性化抗衰普及。\n\n"
-            "5\n00:00:56,000 --> 00:01:02,000\n如果意识真的上传到AI模型里，为什么很多人依然觉得那只是一个拷贝？\n"
-        )
-        bp = packaging_blueprint.build_packaging_blueprint(
-            self.server.storage,
-            project_id="",
-            title="AI永生",
-            start_ms=0,
-            end_ms=65000,
-            style_id="xiaolin_dark",
-            srt=sample_srt,
-            occupied_v3=[(26.0, 36.0)],
-            max_cues=6,
-        )
-        self.assertTrue(bp["ok"])
-        self.assertGreaterEqual(bp["cue_count"], 3)
-        tpls = {c["template"] for c in bp["cues"]}
-        self.assertIn("data_metric", tpls, "Numeric sentence must trigger data_metric")
-        # Must strictly avoid occupied_v3 [26, 36]
-        for c in bp["cues"]:
-            cs, ce = c["timeline_start_sec"], c["timeline_end_sec"]
-            self.assertFalse(cs < 36.3 and ce > 25.7, f"Cue {cs}-{ce} overlapped occupied V3 [26,36]")
-
-        # 2. End-to-end API POST /api/v1/packaging-analyzer/auto-package-io renders real H.264 MP4s + A2 SFX WAVs
-        st, _, data = self.request(
-            "POST",
-            "/api/v1/packaging-analyzer/auto-package-io",
-            body=json.dumps(
-                {
-                    "project_id": "",
-                    "title": "AI永生",
-                    "start_ms": 0,
-                    "end_ms": 40000,
-                    "style_id": "xiaolin_dark",
-                    "srt": sample_srt,
-                    "occupied_v2": [[13.0, 21.0]],
-                    "max_cues": 2,
-                }
-            ).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        self.assertEqual(st, 200)
-        res = json.loads(data)
-        self.assertTrue(res["ok"])
-        self.assertEqual(len(res["placements"]), 2)
-        for p in res["placements"]:
-            self.assertTrue(p["virtual_path"].startswith("/server-files/"))
-            self.assertTrue(p["sfx_virtual_path"].startswith("/server-files/"))
-            self.assertTrue(p["sfx_url"].startswith("/api/v1/storage/files/"), f"sfx_url missing: {p}")
-            self.assertGreater(p["sfx_bytes"], 1000)
-            mp4_path, _, _ = self.server.storage.resolve_file(p["file_id"])
-            self.assertTrue(mp4_path.is_file())
-            self.assertGreater(mp4_path.stat().st_size, 4000)
-            probe = proxies_mod.probe_media(mp4_path)
-            self.assertTrue(probe["has_video"])
-            self.assertGreaterEqual(probe["duration"], 2.0)
 
     def test_maji57_default_analyzer_v2_port_8770_and_240s_timeout(self) -> None:
         self.assertEqual(majitv_server.DEFAULT_ANALYZER_URL, "http://127.0.0.1:8770")

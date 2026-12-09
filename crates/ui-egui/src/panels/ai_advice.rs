@@ -1,12 +1,8 @@
 //! AI Editing & Packaging Advice panel (`PanelKind::AiAdvice`).
 //!
-//! Connects FilmCraft's active timeline In/Out range to the local
-//! `ai-editing-packaging-analyzer` service (`http://127.0.0.1:8766`, proxied on
-//! Web through same-origin `/api/v1/packaging-analyzer/*`), displaying
-//! per-sentence packaging advice and role-based editor checklists, and writing
-//! colored timeline markers (`markers.add`) or 120% host punch-in edits
-//! (`timeline.razor` + `effects.setParam`) back to the sequence through
-//! registered engine commands.
+//! Connects FilmCraft's active timeline In/Out range or selected clip(s) to
+//! 2号 AI 包装系统 (`http://127.0.0.1:8770`, proxied on Web through same-origin
+//! `/api/v1/packaging-analyzer/*`) and displays the returned packaging plan.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -26,8 +22,7 @@ use crate::dock::PanelKind;
 use crate::theme::Tokens;
 
 #[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_ANALYZER_URL: &str = "http://127.0.0.1:8766";
-const MARKER_AUTHOR: &str = "AI Packaging";
+const DEFAULT_ANALYZER_URL: &str = "http://127.0.0.1:8770";
 
 /// The 8 packaging techniques defined by `API-CONTRACT.md`, in display order.
 const TECHNIQUES: [(&str, &str, &str); 8] = [
@@ -54,7 +49,6 @@ enum Tab {
     #[default]
     Sentences,
     Checklists,
-    Assets,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -150,9 +144,6 @@ pub struct State {
     range: Option<RangeAnchor>,
     target_label: Option<String>,
     last_was_clip: bool,
-    input_text: String,
-    input_is_srt: bool,
-    show_input: bool,
     analyzing_audio: bool,
     top_tab: TopTab,
     tab: Tab,
@@ -185,26 +176,6 @@ pub struct State {
     project_import_pending: Option<(String, PostImportAction, Receiver<Result<u64, String>>)>,
     promote_pending: Option<(String, Receiver<Result<String, String>>)>,
     locate_pending: Option<(String, Receiver<Result<Vec<HighlightCue>, String>>)>,
-    rough_cut_open: bool,
-    rough_cut_regions: Vec<RoughCutRegion>,
-    rough_cut_pending: Option<Receiver<Result<Vec<RoughCutRegion>, String>>>,
-    rough_cut_error: Option<String>,
-    sfx_pending: Option<(Tick, Receiver<Result<crate::hooks::ServerMediaImport, String>>)>,
-    auto_broll_pending: Option<Receiver<Result<AutoBrollResponse, String>>>,
-    auto_broll_queue: Vec<AutoBrollPlacement>,
-    auto_broll_import_pending: Option<(String, Receiver<Result<u64, String>>)>,
-    auto_broll_failed_paths: HashSet<String>,
-    auto_broll_results: Vec<AutoBrollPlacement>,
-    auto_broll_results_open: bool,
-    auto_broll_error: Option<String>,
-    pkg_style: PackagingStylePreset,
-    auto_pkg_pending: Option<Receiver<Result<AutoPackageResponse, String>>>,
-    auto_pkg_queue: Vec<AutoPackagePlacement>,
-    auto_pkg_import_pending: Option<(String, Receiver<Result<u64, String>>)>,
-    auto_pkg_failed_paths: HashSet<String>,
-    auto_pkg_results: Vec<AutoPackagePlacement>,
-    auto_pkg_results_open: bool,
-    auto_pkg_error: Option<String>,
     cookie_drawer_card: Option<String>,
     cookie_input: String,
     cookie_save_pending: Option<(String, String, Receiver<Result<usize, String>>)>,
@@ -271,10 +242,6 @@ pub struct State {
     openlist_pull_pending: Option<Receiver<Result<OpenListPullJob, String>>>,
     openlist_imported_pull_ids: HashSet<String>,
     openlist_error: Option<String>,
-    assets_doc: Option<ClipAssetSearchDoc>,
-    assets_pending: Option<Receiver<Result<ClipAssetSearchDoc, String>>>,
-    assets_error: Option<String>,
-    assets_searching_count: usize,
     checked_tasks: HashSet<String>,
     expanded_refs: HashSet<String>,
     expanded_details: HashSet<String>,
@@ -324,173 +291,12 @@ pub struct HighlightCue {
     pub label: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct RoughCutRegion {
-    pub id: String,
-    pub start_sec: f64,
-    pub end_sec: f64,
-    pub duration_sec: f64,
-    pub timecode: String,
-    pub kind: String,
-    pub label: String,
-    pub text: String,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct AutoBrollPlacement {
-    pub slot_index: usize,
-    pub timeline_start_sec: f64,
-    pub duration_sec: f64,
-    pub timecode: String,
-    pub spoken_text: String,
-    pub visual_query: String,
-    pub source_kind: String,
-    pub source_title: String,
-    pub shot_label: String,
-    pub source_in_sec: f64,
-    pub virtual_path: String,
-    pub file_url: String,
-    pub bytes: u64,
-    pub proxy_path: String,
-    pub proxy_url: String,
-    pub proxy_bytes: u64,
-    pub bin_category: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct AutoBrollResponse {
-    pub start_sec: f64,
-    pub end_sec: f64,
-    pub count: usize,
-    pub project_asset_count: usize,
-    pub film_library_count: usize,
-    pub placements: Vec<AutoBrollPlacement>,
-}
-
-/// Resolved timeline placement descriptor for atomic batch V2 insertion.
-#[derive(Clone, Copy, Debug)]
-pub struct AutoBrollPlacementSpec {
-    pub item_id: ItemId,
-    pub source_in: Tick,
-    pub duration: Tick,
-    pub timeline_start: Tick,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum PackagingStylePreset {
-    #[default]
-    XiaolinDark,
-    EditorialPaper,
-    TechSlate,
-}
-
-impl PackagingStylePreset {
-    const fn id(self) -> &'static str {
-        match self {
-            Self::XiaolinDark => "xiaolin_dark",
-            Self::EditorialPaper => "editorial_paper",
-            Self::TechSlate => "tech_slate",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::XiaolinDark => tl!("Style: Xiaolin Dark"),
-            Self::EditorialPaper => tl!("Style: Paper Contrast"),
-            Self::TechSlate => tl!("Style: Tech Slate"),
-        }
-    }
-
-    const fn next(self) -> Self {
-        match self {
-            Self::XiaolinDark => Self::EditorialPaper,
-            Self::EditorialPaper => Self::TechSlate,
-            Self::TechSlate => Self::XiaolinDark,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct AutoPackagePlacement {
-    #[serde(default)]
-    pub index: usize,
-    #[serde(default)]
-    pub template: String,
-    #[serde(default)]
-    pub template_label: String,
-    #[serde(default)]
-    pub summary: String,
-    #[serde(default)]
-    pub timeline_start_sec: f64,
-    #[serde(default)]
-    pub duration_sec: f64,
-    #[serde(default)]
-    pub layout_mode: String,
-    #[serde(default)]
-    pub pos_x: f64,
-    #[serde(default)]
-    pub pos_y: f64,
-    #[serde(default)]
-    pub enter_x: f64,
-    #[serde(default)]
-    pub enter_y: f64,
-    #[serde(default)]
-    pub virtual_path: String,
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub size: u64,
-    #[serde(default)]
-    pub sfx_preset: String,
-    #[serde(default)]
-    pub sfx_virtual_path: String,
-    #[serde(default)]
-    pub sfx_url: String,
-    #[serde(default)]
-    pub reference_shot_name: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct AutoPackageResponse {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default)]
-    pub error: String,
-    #[serde(default)]
-    pub message: String,
-    #[serde(default)]
-    pub placements: Vec<AutoPackagePlacement>,
-}
-
-#[derive(Debug, Clone)]
-pub struct AutoPackagePlacementSpec {
-    pub item_id: ItemId,
-    pub timeline_start: Tick,
-    pub duration: Tick,
-    pub floating: bool,
-    pub pos_x: f64,
-    pub pos_y: f64,
-    pub enter_x: f64,
-    pub enter_y: f64,
-    pub sfx_item_id: Option<ItemId>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Clone, Copy, Debug)]
 enum PostImportAction {
     None,
     OpenInSource(Option<f64>),
     PlaceOnV2(Option<Tick>),
     PlaceRangeOnV2 { source_in: Option<Tick>, duration: Option<Tick>, target_tick: Option<Tick> },
-    PlaceAudioOnA2(Tick),
 }
 
 struct PendingProjectImport {
@@ -747,47 +553,6 @@ pub struct SourceRecommendation {
     pub highlight_cues: Vec<HighlightCue>,
 }
 
-/// One distinct logical clip fragment selected on the timeline (linked V+A pairs merged).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SelectedClipUnit {
-    pub label: String,
-    pub start: Tick,
-    pub end: Tick,
-    pub clip_ids: Vec<ClipId>,
-    pub link_ids: Vec<u64>,
-}
-
-/// Batch multi-clip editing asset search result (`POST /api/v1/packaging-analyzer/search-clip-assets`).
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ClipAssetSearchDoc {
-    pub title: String,
-    pub provider: String,
-    pub film_library_online: bool,
-    pub film_library_url: String,
-    pub film_library_count: usize,
-    pub total_clips: usize,
-    pub total_shots: usize,
-    pub clips: Vec<ClipAssetGroup>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ClipAssetGroup {
-    pub clip_index: usize,
-    pub label: String,
-    pub start_ms: u64,
-    pub end_ms: u64,
-    pub start_tc: String,
-    pub end_tc: String,
-    pub spoken_text: String,
-    pub topic: String,
-    pub visual_direction: String,
-    pub library_queries: Vec<String>,
-    pub external_queries: Vec<String>,
-    pub shots: Vec<LibraryShotHit>,
-}
-
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct LibraryShotHit {
@@ -971,64 +736,45 @@ pub fn enabled(session: &filmcraft_engine::Session) -> bool {
     start >= Tick::ZERO && out >= start
 }
 
-/// Extract every distinct logical clip fragment currently selected on the active sequence.
-///
-/// Linked video/audio pairs sharing one `link` ID (or identical bounds) are collapsed into a
-/// single unit, while multiple separate or non-contiguous selected clips are preserved as
-/// individual units ordered by timeline start time so each one can be searched independently.
-pub fn selected_clip_units(session: &filmcraft_engine::Session) -> Vec<SelectedClipUnit> {
-    let Some(seq) = session.active_sequence() else {
-        return Vec::new();
-    };
-    let mut picked: Vec<&TrackItem> =
-        session.state.selection.iter().filter_map(|cid| seq.find_item(*cid).map(|(_, it)| it)).filter(|it| it.end() > it.start).collect();
-    if picked.is_empty() {
-        return Vec::new();
-    }
-    picked.sort_by_key(|it| (it.start, it.id.0));
-
-    let mut units: Vec<SelectedClipUnit> = Vec::new();
-    for it in picked {
-        let existing_idx =
-            units.iter().position(|u| (it.link.is_some() && it.link.is_some_and(|l| u.link_ids.contains(&l))) || (u.start == it.start && u.end == it.end()));
-        if let Some(idx) = existing_idx {
-            let unit = &mut units[idx];
-            unit.start = unit.start.min(it.start);
-            unit.end = unit.end.max(it.end());
-            if !unit.clip_ids.contains(&it.id) {
-                unit.clip_ids.push(it.id);
-            }
-            if let Some(link) = it.link
-                && !unit.link_ids.contains(&link)
-            {
-                unit.link_ids.push(link);
-            }
-        } else {
-            let label = if !it.name.trim().is_empty() {
-                it.name.trim().to_owned()
-            } else {
-                session.project.item(it.item).map(|p| p.name.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| tl!("Clip").to_owned())
-            };
-            units.push(SelectedClipUnit { label, start: it.start, end: it.end(), clip_ids: vec![it.id], link_ids: it.link.into_iter().collect() });
-        }
-    }
-    units.sort_by_key(|u| (u.start, u.end));
-    units
-}
-
 /// Compute the bounding timeline range `[min_start, max_end)` and display label
 /// for the currently selected clip(s) on the active sequence.
 pub fn selected_clips_range(session: &filmcraft_engine::Session) -> Option<(Tick, Tick, String)> {
-    let units = selected_clip_units(session);
-    if units.is_empty() {
+    let seq = session.active_sequence()?;
+    let mut picked: Vec<&TrackItem> =
+        session.state.selection.iter().filter_map(|cid| seq.find_item(*cid).map(|(_, it)| it)).filter(|it| it.end() > it.start).collect();
+    if picked.is_empty() {
         return None;
     }
-    let start = units.iter().map(|u| u.start).min()?;
-    let end = units.iter().map(|u| u.end).max()?;
+    picked.sort_by_key(|it| (it.start, it.id.0));
+    let mut group_count = 0usize;
+    let mut seen_links: Vec<u64> = Vec::new();
+    let mut seen_bounds: Vec<(Tick, Tick)> = Vec::new();
+    let mut first_label = String::new();
+    for it in &picked {
+        let already = it.link.is_some_and(|l| seen_links.contains(&l)) || seen_bounds.contains(&(it.start, it.end()));
+        if !already {
+            group_count += 1;
+            if first_label.is_empty() {
+                first_label = if !it.name.trim().is_empty() {
+                    it.name.trim().to_owned()
+                } else {
+                    session.project.item(it.item).map(|p| p.name.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| tl!("Clip").to_owned())
+                };
+            }
+        }
+        if let Some(l) = it.link
+            && !seen_links.contains(&l)
+        {
+            seen_links.push(l);
+        }
+        seen_bounds.push((it.start, it.end()));
+    }
+    let start = picked.iter().map(|it| it.start).min()?;
+    let end = picked.iter().map(|it| it.end()).max()?;
     if end <= start {
         return None;
     }
-    let label = if units.len() > 1 { format!("{} (+{})", units[0].label, units.len() - 1) } else { units[0].label.clone() };
+    let label = if group_count > 1 { format!("{first_label} (+{})", group_count - 1) } else { first_label };
     Some((start, end, label))
 }
 
@@ -1092,100 +838,14 @@ pub fn clip_menu_items(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egu
         }
         ui.close();
     }
-
-    let unit_count = selected_clip_units(&app.session).len();
-    let search_label = if unit_count > 1 { tlf!("Search Editing Assets ({count} clips)", count = unit_count) } else { tl!("Search Editing Assets").to_owned() };
-    let mut search_btn = ui.add_enabled(has_clip, egui::Button::new(&search_label));
-    if !has_clip {
-        search_btn = search_btn.on_disabled_hover_text(tl!("Select a clip on the timeline first."));
-    }
-    app.auto.add("timeline.clipMenu.searchEditingAssets", search_btn.rect, &search_label);
-    if search_btn.clicked() {
-        if let Err(error) = search_assets_for_selected_clips(app, ctx) {
-            app.ui.status = error;
-        }
-        ui.close();
-    }
-}
-
-/// Command handler for `timeline.searchEditingAssets`.
-///
-/// Opens/activates `PanelKind::AiAdvice`, activates the `Recommended Assets` (`推荐剪辑素材`)
-/// tab, and searches matching footage for EVERY selected timeline clip fragment.
-pub fn search_assets_for_selected_clips(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<(), String> {
-    let Some(seq) = app.session.active_sequence() else {
-        return Err(tl!("No active sequence.").to_owned());
-    };
-    let units = selected_clip_units(&app.session);
-    if units.is_empty() {
-        return Err(tl!("Select a clip on the timeline first.").to_owned());
-    }
-    let rate = seq.settings.frame_rate;
-    let drop_frame = seq.settings.drop_frame;
-
-    let mut clip_payloads = Vec::with_capacity(units.len());
-    for (idx, unit) in units.iter().enumerate() {
-        let start_tc = format_time(unit.start, rate, drop_frame, TimeDisplay::Timecode, 48_000);
-        let end_tc = format_time(unit.end, rate, drop_frame, TimeDisplay::Timecode, 48_000);
-        let text = extract_range_srt(&app.session, unit.start, unit.end).map(|(s, _)| s).unwrap_or_default();
-        let segments: Vec<RangeSegment> = if text.is_empty() {
-            collect_segments_for_clip_unit(&app.session, unit).into_iter().filter(|s| !s.file_id.is_empty()).collect()
-        } else {
-            Vec::new()
-        };
-        clip_payloads.push(json!({
-            "clip_index": idx + 1,
-            "label": unit.label,
-            "start_ms": tick_to_ms(unit.start),
-            "end_ms": tick_to_ms(unit.end),
-            "start_tc": start_tc,
-            "end_tc": end_tc,
-            "text": text,
-            "segments": segments,
-        }));
-    }
-
-    app.show_panel(PanelKind::AiAdvice);
-    app.ai_advice.top_tab = TopTab::IoAnalysis;
-    app.ai_advice.tab = Tab::Assets;
-    app.ai_advice.assets_error = None;
-    app.ai_advice.assets_searching_count = units.len();
-
-    let Some(hook) = &app.hooks.packaging_analyze else {
-        app.ai_advice.assets_error = Some(tl!("Editing asset search requires the MAJI TV web server.").to_owned());
-        return Ok(());
-    };
-
-    let payload = json!({
-        "title": active_title(app),
-        "clips": clip_payloads,
-        "shots_per_clip": 5,
-    });
-    let (tx, rx) = mpsc::channel();
-    let ctx_clone = ctx.clone();
-    app.ai_advice.assets_pending = Some(rx);
-    app.ui.status = tlf!("Searching editing assets for {count} selected clip(s)…", count = units.len());
-    hook(
-        "search-clip-assets".to_owned(),
-        payload,
-        Box::new(move |result| {
-            let parsed = result.and_then(|value| {
-                serde_json::from_value::<ClipAssetSearchDoc>(value).map_err(|e| tlf!("Invalid asset search response: {error}", error = e.to_string()))
-            });
-            let _ = tx.send(parsed);
-            ctx_clone.request_repaint();
-        }),
-    );
-    Ok(())
 }
 
 /// Command handler for `timeline.aiEditingAdvice`.
 ///
 /// Opens/activates `PanelKind::AiAdvice`, extracts the active In/Out range text
-/// as `.srt` (from captions or transcript), and immediately submits the analysis
-/// request when text is found. If no captions/transcript exist yet in the range,
-/// sends timestamp-only server clip segments for automatic server-side transcription,
-/// or opens the script/SRT input drawer as fallback.
+/// as `.srt` (from captions or transcript), and submits it to 2号AI包装系统.
+/// If no captions/transcript exist yet in the range, sends timestamp-only server
+/// clip segments for automatic server-side transcription.
 pub fn open_for_current_range(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<(), String> {
     let Some(range) = RangeAnchor::current(app) else {
         return Err(tl!("Mark In and Out points on the timeline first (I / O).").to_owned());
@@ -1198,23 +858,20 @@ pub fn open_for_current_range(app: &mut FilmcraftApp, ctx: &egui::Context) -> Re
     app.ai_advice.tab = Tab::Sentences;
     app.ai_advice.error = None;
     if let Some((srt, is_srt)) = extract_range_srt(&app.session, range.start, range.end) {
-        app.ai_advice.input_text = srt;
-        app.ai_advice.input_is_srt = is_srt;
-        app.ai_advice.show_input = false;
-        submit_analysis(app, ctx);
+        submit_analysis(app, ctx, srt, is_srt);
     } else {
         let segments = collect_range_segments(&app.session, range.start, range.end);
         let server_segments: Vec<RangeSegment> = segments.into_iter().filter(|s| !s.file_id.is_empty()).collect();
         if !server_segments.is_empty() && app.hooks.packaging_analyze.is_some() {
-            app.ai_advice.show_input = false;
             submit_range_analysis(app, ctx, range, server_segments);
         } else if !server_segments.is_empty() {
-            app.ai_advice.show_input = true;
-            app.ui.status =
-                tl!("Server-side range audio transcription is available in the MAJI TV web server edition. Please paste script or SRT below.").to_owned();
+            let msg = tl!("Server-side range audio transcription is available in the MAJI TV web server edition.").to_owned();
+            app.ai_advice.error = Some(msg.clone());
+            app.ui.status = msg;
         } else {
-            app.ai_advice.show_input = true;
-            app.ui.status = tl!("No clips or captions found in the selected In/Out range. Place media on the timeline or paste script / SRT below.").to_owned();
+            let msg = tl!("No clips or captions found in the selected In/Out range.").to_owned();
+            app.ai_advice.error = Some(msg.clone());
+            app.ui.status = msg;
         }
     }
     Ok(())
@@ -1223,7 +880,7 @@ pub fn open_for_current_range(app: &mut FilmcraftApp, ctx: &egui::Context) -> Re
 /// Command handler for `timeline.aiEditingAdviceClip`.
 ///
 /// Opens/activates `PanelKind::AiAdvice` and analyzes the currently selected timeline
-/// clip fragment(s) directly without requiring In/Out marks.
+/// clip fragment(s) directly with 2号AI包装系统 without requiring In/Out marks.
 pub fn open_for_selected_clips(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<(), String> {
     let Some(sequence) = app.session.state.active_sequence else {
         return Err(tl!("No active sequence.").to_owned());
@@ -1240,23 +897,20 @@ pub fn open_for_selected_clips(app: &mut FilmcraftApp, ctx: &egui::Context) -> R
     app.ai_advice.tab = Tab::Sentences;
     app.ai_advice.error = None;
     if let Some((srt, is_srt)) = extract_range_srt(&app.session, range.start, range.end) {
-        app.ai_advice.input_text = srt;
-        app.ai_advice.input_is_srt = is_srt;
-        app.ai_advice.show_input = false;
-        submit_analysis(app, ctx);
+        submit_analysis(app, ctx, srt, is_srt);
     } else {
         let segments = collect_selected_clip_segments(&app.session, range.start, range.end);
         let server_segments: Vec<RangeSegment> = segments.into_iter().filter(|s| !s.file_id.is_empty()).collect();
         if !server_segments.is_empty() && app.hooks.packaging_analyze.is_some() {
-            app.ai_advice.show_input = false;
             submit_range_analysis(app, ctx, range, server_segments);
         } else if !server_segments.is_empty() {
-            app.ai_advice.show_input = true;
-            app.ui.status =
-                tl!("Server-side range audio transcription is available in the MAJI TV web server edition. Please paste script or SRT below.").to_owned();
+            let msg = tl!("Server-side range audio transcription is available in the MAJI TV web server edition.").to_owned();
+            app.ai_advice.error = Some(msg.clone());
+            app.ui.status = msg;
         } else {
-            app.ai_advice.show_input = true;
-            app.ui.status = tl!("No captions or server media found in the selected clip. Paste script or SRT below.").to_owned();
+            let msg = tl!("No captions or server media found in the selected clip.").to_owned();
+            app.ai_advice.error = Some(msg.clone());
+            app.ui.status = msg;
         }
     }
     Ok(())
@@ -1278,10 +932,6 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 app.ai_advice.expanded_refs.clear();
                 app.ai_advice.expanded_details.clear();
                 app.ai_advice.collapsed_groups.clear();
-                if !doc.transcribed_srt.trim().is_empty() {
-                    app.ai_advice.input_text = doc.transcribed_srt.clone();
-                    app.ai_advice.input_is_srt = true;
-                }
                 let count = doc.sentences.len();
                 let action = doc.summary.action_sentences;
                 app.ai_advice.doc = Some(doc);
@@ -1314,10 +964,6 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
             Ok(Ok(Some(plan))) => {
                 app.ai_advice.source_load_pending = None;
                 if app.ai_advice.source_plan.is_none() {
-                    if !plan.transcribed_srt.trim().is_empty() && app.ai_advice.input_text.trim().is_empty() {
-                        app.ai_advice.input_text = plan.transcribed_srt.clone();
-                        app.ai_advice.input_is_srt = true;
-                    }
                     app.ai_advice.source_plan = Some(plan);
                 }
                 ctx.request_repaint();
@@ -1339,10 +985,6 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 app.ai_advice.source_transcribing = false;
                 app.ai_advice.source_appending = false;
                 app.ai_advice.source_error = None;
-                if !plan.transcribed_srt.trim().is_empty() && app.ai_advice.input_text.trim().is_empty() {
-                    app.ai_advice.input_text = plan.transcribed_srt.clone();
-                    app.ai_advice.input_is_srt = true;
-                }
                 let total = plan.summary.total_recommended;
                 let rounds = plan.analysis_rounds.max(1);
                 app.ai_advice.source_plan = Some(plan);
@@ -1376,41 +1018,8 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
         }
     }
 
-    if let Some(rx) = &app.ai_advice.assets_pending {
-        match rx.try_recv() {
-            Ok(Ok(doc)) => {
-                app.ai_advice.assets_pending = None;
-                app.ai_advice.assets_error = None;
-                let clips = doc.total_clips;
-                let shots = doc.total_shots;
-                app.ai_advice.assets_doc = Some(doc);
-                app.ui.status = tlf!("Editing assets ready: {clips} clip(s), {shots} matched shots.", clips = clips, shots = shots);
-                ctx.request_repaint();
-            }
-            Ok(Err(error)) => {
-                app.ai_advice.assets_pending = None;
-                app.ai_advice.assets_error = Some(error.clone());
-                app.ui.status = error;
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Disconnected) => {
-                app.ai_advice.assets_pending = None;
-                let error = tl!("Editing asset search request stopped unexpectedly.").to_owned();
-                app.ai_advice.assets_error = Some(error.clone());
-                app.ui.status = error;
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(120));
-            }
-        }
-    }
-
     poll_source_ingest_tasks(app, ctx);
     poll_integrations_and_agents(app, ctx);
-    poll_rough_cut_and_sfx(app, ctx);
-    poll_auto_broll(app, ctx);
-    poll_auto_package(app, ctx);
 }
 
 /// Draw the AI Editing Advice panel body.
@@ -1440,30 +1049,6 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 
     draw_toolbar(app, &ctx, &mut child, &t);
-    draw_auto_broll_status(app, &mut child, &t);
-    draw_auto_package_status(app, &mut child, &t);
-    draw_rough_cut_drawer(app, &ctx, &mut child, &t);
-    draw_input_drawer(app, &ctx, &mut child, &t);
-    draw_tabs_bar(app, &mut child, &t);
-
-    if app.ai_advice.tab == Tab::Assets {
-        if let Some(error) = app.ai_advice.assets_error.clone() {
-            draw_assets_error_banner(app, &ctx, &mut child, &t, &error);
-        }
-        if app.ai_advice.assets_pending.is_some() {
-            draw_assets_loading_state(&mut child, &t, app.ai_advice.assets_searching_count);
-            return;
-        }
-        let Some(assets_doc) = app.ai_advice.assets_doc.clone() else {
-            draw_assets_empty_state(app, &ctx, &mut child, &t);
-            return;
-        };
-        egui::ScrollArea::vertical().id_salt("ai-advice-assets-scroll").auto_shrink([false, false]).show(&mut child, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            draw_assets_tab(app, &ctx, ui, &t, &assets_doc);
-        });
-        return;
-    }
 
     if let Some(error) = app.ai_advice.error.clone() {
         draw_error_banner(app, &ctx, &mut child, &t, &error);
@@ -1475,18 +1060,18 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 
     let Some(doc) = app.ai_advice.doc.clone() else {
-        draw_empty_state(app, &ctx, &mut child, &t);
+        draw_empty_state(&mut child, &t);
         return;
     };
 
     draw_doc_summary_strip(&mut child, &t, &doc);
+    draw_tabs_bar(app, &mut child, &t);
 
     egui::ScrollArea::vertical().id_salt("ai-advice-body-scroll").auto_shrink([false, false]).show(&mut child, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
         match app.ai_advice.tab {
             Tab::Sentences => draw_sentences_tab(app, &ctx, ui, &t, &doc),
             Tab::Checklists => draw_checklists_tab(app, &ctx, ui, &t, &doc),
-            Tab::Assets => {}
         }
     });
 }
@@ -1550,7 +1135,7 @@ fn draw_loading_state(ui: &mut egui::Ui, t: &Tokens, analyzing_audio: bool) {
             ui.label(RichText::new(headline).font(Tokens::semibold(12.5)).color(t.text));
         });
         ui.add_space(4.0);
-        ui.label(RichText::new(tl!("Calling local AI packaging analyzer (127.0.0.1:8766).")).size(11.0).color(t.text_dim));
+        ui.label(RichText::new(tl!("Calling 2号 AI Packaging System (127.0.0.1:8770).")).size(11.0).color(t.text_dim));
     });
 }
 
@@ -1607,88 +1192,6 @@ fn draw_toolbar(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, 
                 app.ui.status = e;
             }
         }
-
-        let broll_busy = app.ai_advice.auto_broll_pending.is_some() || !app.ai_advice.auto_broll_queue.is_empty();
-        let can_broll = (has_io || has_clip) && !broll_busy;
-        let broll_label = if broll_busy { tl!("Populating V2…") } else { tl!("Auto-Populate V2") };
-        let broll_btn = ui
-            .add_enabled(
-                can_broll,
-                egui::Button::new(RichText::new(broll_label).font(Tokens::semibold(11.5)).color(if can_broll { Color32::WHITE } else { t.text_dim }))
-                    .wrap_mode(egui::TextWrapMode::Extend)
-                    .fill(if can_broll { Color32::from_rgb(16, 185, 129) } else { t.field_bg })
-                    .corner_radius(4.0),
-            )
-            .on_hover_text(tl!("Auto-match shots from Project AI Assets + FilmLibrary and place onto V2 across I/O (Ctrl+Z to undo)"))
-            .on_disabled_hover_text(tl!("Mark In/Out (I / O) or select a clip on the timeline first."));
-        app.auto.add_response("aiAdvice.autoPopulateV2", &broll_btn, broll_label);
-        if broll_btn.clicked() {
-            request_auto_broll_for_io(app, ctx);
-        }
-
-        let pkg_busy = app.ai_advice.auto_pkg_pending.is_some() || !app.ai_advice.auto_pkg_queue.is_empty();
-        let can_pkg = (has_io || has_clip) && !pkg_busy;
-        let pkg_label = if pkg_busy { tl!("Packaging V3…") } else { tl!("Auto-Package V3") };
-        let pkg_btn = ui
-            .add_enabled(
-                can_pkg,
-                egui::Button::new(RichText::new(pkg_label).font(Tokens::semibold(11.5)).color(if can_pkg { Color32::WHITE } else { t.text_dim }))
-                    .wrap_mode(egui::TextWrapMode::Extend)
-                    .fill(if can_pkg { Color32::from_rgb(139, 92, 246) } else { t.field_bg })
-                    .corner_radius(4.0),
-            )
-            .on_hover_text(tl!("Analyze Xiaolin-style packaging, render motion graphics onto V3 with Motion keyframes + A2 SFX (Ctrl+Z to undo)"))
-            .on_disabled_hover_text(tl!("Mark In/Out (I / O) or select a clip on the timeline first."));
-        app.auto.add_response("aiAdvice.autoPackageV3", &pkg_btn, pkg_label);
-        if pkg_btn.clicked() {
-            request_auto_package_for_io(app, ctx);
-        }
-
-        let style_lbl = app.ai_advice.pkg_style.label();
-        let style_btn = ui
-            .add(
-                egui::Button::new(RichText::new(style_lbl).size(10.5).color(t.text_dim))
-                    .wrap_mode(egui::TextWrapMode::Extend)
-                    .fill(t.field_bg)
-                    .stroke(Stroke::new(1.0, t.separator))
-                    .corner_radius(4.0),
-            )
-            .on_hover_text(tl!("Switch unified Xiaolin packaging visual style"));
-        app.auto.add_response("aiAdvice.pkgStyle", &style_btn, style_lbl);
-        if style_btn.clicked() {
-            app.ai_advice.pkg_style = app.ai_advice.pkg_style.next();
-        }
-
-        if let Some(doc) = app.ai_advice.doc.clone() {
-            let sync =
-                ui.add(egui::Button::new(RichText::new(tl!("Sync Markers")).size(11.5)).corner_radius(4.0)).on_hover_text(tl!("Sync Markers to Timeline"));
-            app.auto.add_response("aiAdvice.syncMarkers", &sync, tl!("Sync Markers to Timeline"));
-            if sync.clicked() {
-                match sync_markers_to_timeline(app, &doc) {
-                    Ok(added) => {
-                        app.ui.status = tlf!("Added {count} AI advice markers to the timeline.", count = added);
-                    }
-                    Err(e) => app.ui.status = e,
-                }
-            }
-
-            if !doc.analysis_id.is_empty() {
-                let export = ui.add(egui::Button::new(RichText::new(tl!("Export .md")).size(11.5)).corner_radius(4.0)).on_hover_text(tl!("Export Sheet (.md)"));
-                app.auto.add_response("aiAdvice.exportMarkdown", &export, tl!("Export Sheet (.md)"));
-                if export.clicked() {
-                    let url = markdown_export_url(&doc.analysis_id);
-                    crate::links::open(app, ctx, &url);
-                }
-            }
-        }
-
-        let open_v2 = ui
-            .add(egui::Button::new(RichText::new(tl!("Open System v2")).size(11.0)).corner_radius(4.0))
-            .on_hover_text(tl!("Open 2号 AI Packaging System web workspace (http://127.0.0.1:8770)"));
-        app.auto.add_response("aiAdvice.openSystemV2", &open_v2, tl!("Open System v2"));
-        if open_v2.clicked() {
-            crate::links::open(app, ctx, "http://127.0.0.1:8770/");
-        }
     });
 
     if let Some((clip_label, range_tc)) = target_display {
@@ -1705,42 +1208,6 @@ fn draw_toolbar(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, 
     }
 }
 
-fn draw_input_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
-    if !app.ai_advice.show_input {
-        return;
-    }
-    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-        ui.label(RichText::new(tl!("Paste spoken script or SRT captions for the selected range, then click Start Analysis.")).size(11.5).color(t.text_dim));
-        let edit = crate::widgets::accessible_name(
-            ui.add(
-                egui::TextEdit::multiline(&mut app.ai_advice.input_text)
-                    .id(egui::Id::unique("ai-advice-script-input"))
-                    .desired_rows(5)
-                    .desired_width(ui.available_width())
-                    .hint_text(tl!("Paste SRT captions or plain dialogue text…"))
-                    .font(Tokens::ui(12.0)),
-            ),
-            tl!("Dialogue or SRT input"),
-        );
-        app.auto.add_response("aiAdvice.scriptInput", &edit, tl!("Dialogue or SRT input"));
-        if edit.changed() {
-            app.ai_advice.input_is_srt = looks_like_srt(&app.ai_advice.input_text);
-        }
-        ui.horizontal(|ui| {
-            let can_submit = !app.ai_advice.input_text.trim().is_empty() && app.ai_advice.pending.is_none();
-            let btn = ui.add_enabled(can_submit, egui::Button::new(RichText::new(tl!("Start Analysis")).size(11.5).color(Color32::WHITE)).fill(t.accent));
-            app.auto.add_response("aiAdvice.startAnalysis", &btn, tl!("Start Analysis"));
-            if btn.clicked() {
-                app.ai_advice.input_is_srt = looks_like_srt(&app.ai_advice.input_text);
-                app.ai_advice.show_input = false;
-                submit_analysis(app, ctx);
-            }
-            let fmt_hint = if app.ai_advice.input_is_srt { tl!("Detected format: SRT") } else { tl!("Detected format: Plain text") };
-            ui.label(RichText::new(fmt_hint).size(11.0).color(t.text_dim));
-        });
-    });
-}
-
 fn draw_error_banner(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, error: &str) {
     egui::Frame::NONE
         .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 26))
@@ -1753,48 +1220,26 @@ fn draw_error_banner(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui:
                 let retry = ui.button(RichText::new(tl!("Retry")).size(11.5));
                 app.auto.add_response("aiAdvice.retry", &retry, tl!("Retry"));
                 if retry.clicked() {
-                    if app.ai_advice.input_text.trim().is_empty() {
-                        let _ = if app.ai_advice.last_was_clip { open_for_selected_clips(app, ctx) } else { open_for_current_range(app, ctx) };
-                    } else {
-                        submit_analysis(app, ctx);
-                    }
+                    let _ = if app.ai_advice.last_was_clip { open_for_selected_clips(app, ctx) } else { open_for_current_range(app, ctx) };
                 }
             });
         });
 }
 
-fn draw_empty_state(app: &mut FilmcraftApp, _ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
+fn draw_empty_state(ui: &mut egui::Ui, t: &Tokens) {
     ui.add_space(10.0);
-    egui::Frame::NONE
-        .fill(t.app_bg)
-        .stroke(Stroke::new(1.0, t.separator))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::same(14))
-        .show(ui, |ui| {
-            ui.label(RichText::new(tl!("AI Assistant")).font(Tokens::semibold(13.5)).color(t.text));
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(tl!(
-                    "Right-click any clip on the timeline (or mark In / Out with I / O) and choose AI Editing Advice. You can also paste spoken script or SRT captions directly."
-                ))
-                .size(11.5)
-                .color(t.text_dim),
-            );
-            if !app.ai_advice.show_input {
-                ui.add_space(6.0);
-                let btn = ui.add(egui::Button::new(RichText::new(tl!("Paste Script / SRT…")).size(11.5)).corner_radius(4.0));
-                app.auto.add_response("aiAdvice.openPaste", &btn, tl!("Paste Script / SRT…"));
-                if btn.clicked() {
-                    app.ai_advice.show_input = true;
-                }
-            }
-        });
+    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+        ui.label(RichText::new(tl!("Analyze Packaging")).font(Tokens::semibold(13.5)).color(t.text));
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tl!("Right-click any clip on the timeline (or mark In / Out with I / O) and choose AI Editing Advice.")).size(11.5).color(t.text_dim),
+        );
+    });
 }
 
 fn draw_tabs_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let sent_count = app.ai_advice.doc.as_ref().map_or(0, |d| d.sentences.len());
     let task_count = app.ai_advice.doc.as_ref().map_or(0, |d| checklist_total(&d.editor_checklists));
-    let assets_count = app.ai_advice.assets_doc.as_ref().map_or(0, |d| d.total_shots);
 
     egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1810,11 +1255,6 @@ fn draw_tabs_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                     Tab::Checklists,
                     "aiAdvice.tab.checklists",
                     if task_count > 0 { tlf!("Checklists ({count})", count = task_count) } else { tl!("Checklists").to_owned() },
-                ),
-                (
-                    Tab::Assets,
-                    "aiAdvice.tab.assets",
-                    if assets_count > 0 { tlf!("Recommended Assets ({count})", count = assets_count) } else { tl!("Recommended Assets").to_owned() },
                 ),
             ];
             for (kind, auto_id, label) in tabs {
@@ -1950,7 +1390,7 @@ fn draw_sentences_tab(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui
         let end_tick = base_offset + ms_to_tick(s.end_ms.max(s.start_ms + 200));
         let active_playhead = playhead >= start_tick && playhead < end_tick;
         if s.needs_action {
-            draw_sentence_card(app, ctx, ui, t, s, start_tick, end_tick, active_playhead);
+            draw_sentence_card(app, ctx, ui, t, s, start_tick, active_playhead);
         } else {
             draw_breather_row(app, ui, t, s, start_tick, active_playhead);
         }
@@ -2013,16 +1453,7 @@ fn draw_breather_row(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, s: &
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_sentence_card(
-    app: &mut FilmcraftApp,
-    ctx: &egui::Context,
-    ui: &mut egui::Ui,
-    t: &Tokens,
-    s: &SentenceAdvice,
-    start_tick: Tick,
-    end_tick: Tick,
-    active_playhead: bool,
-) {
+fn draw_sentence_card(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, s: &SentenceAdvice, start_tick: Tick, active_playhead: bool) {
     let badge_color = parse_hex_color(&s.primary_color).unwrap_or(t.accent);
     let fill = if active_playhead { Color32::from_rgba_unmultiplied(badge_color.r(), badge_color.g(), badge_color.b(), 22) } else { t.control_surface };
     let stroke = if active_playhead { Stroke::new(1.5, badge_color) } else { Stroke::new(1.0, t.separator) };
@@ -2070,58 +1501,6 @@ fn draw_sentence_card(
                 if active_playhead {
                     ui.label(RichText::new(tl!("NOW")).font(Tokens::semibold(10.0)).color(badge_color));
                 }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let add_m = ui.add(egui::Button::new(RichText::new(tl!("+ Marker")).size(10.5)).corner_radius(4.0)).on_hover_text(tl!("Add Marker"));
-                    app.auto.add_response(&format!("aiAdvice.sentence.{}.addMarker", s.index), &add_m, tl!("Add Marker"));
-                    if add_m.clicked() {
-                        match add_sentence_marker(&mut app.session, s, start_tick, end_tick) {
-                            Ok(true) => app.ui.status = tlf!("Added timeline marker at {tc}.", tc = s.start_tc),
-                            Ok(false) => app.ui.status = tl!("Marker already exists at this position.").to_owned(),
-                            Err(e) => app.ui.status = e,
-                        }
-                    }
-
-                    let title_btn = ui
-                        .add(egui::Button::new(RichText::new(tl!("+ Title")).size(10.5).color(t.text)).corner_radius(4.0))
-                        .on_hover_text(tl!("Insert styled title card graphic on V3 (Ctrl+Z to undo)"));
-                    app.auto.add_response(&format!("aiAdvice.sentence.{}.addTitle", s.index), &title_btn, tl!("+ Title"));
-                    if title_btn.clicked() {
-                        let copy = suggest_title_card_copy(s);
-                        match apply_title_card_clip(&mut app.session, &copy, start_tick, end_tick) {
-                            Ok(_) => {
-                                app.session.set_playhead(start_tick);
-                                app.ui.status = tlf!("Added title card at {tc} (Ctrl+Z to undo).", tc = s.start_tc);
-                            }
-                            Err(e) => app.ui.status = e,
-                        }
-                    }
-
-                    let sfx_busy = app.ai_advice.sfx_pending.is_some();
-                    let sfx_btn = ui
-                        .add_enabled(!sfx_busy, egui::Button::new(RichText::new(tl!("+ SFX")).size(10.5).color(t.text)).corner_radius(4.0))
-                        .on_hover_text(tl!("Generate & place subtle transition SFX on A2 (Ctrl+Z to undo)"));
-                    app.auto.add_response(&format!("aiAdvice.sentence.{}.addSfx", s.index), &sfx_btn, tl!("+ SFX"));
-                    if sfx_btn.clicked() {
-                        let preset = choose_sfx_preset(s);
-                        request_sfx_on_a2(app, ctx, preset, start_tick);
-                    }
-
-                    if s.primary_technique == "host_punch_in" {
-                        let punch = ui.add(
-                            egui::Button::new(RichText::new(tl!("Punch-In 120%")).font(Tokens::semibold(10.5)).color(Color32::WHITE))
-                                .fill(Color32::from_rgb(217, 119, 6))
-                                .corner_radius(4.0),
-                        );
-                        app.auto.add_response(&format!("aiAdvice.sentence.{}.punchIn", s.index), &punch, tl!("Apply Punch-In 120%"));
-                        if punch.clicked() {
-                            match apply_host_punch_in(&mut app.session, start_tick, end_tick) {
-                                Ok(()) => app.ui.status = tlf!("Applied 120% punch-in at {tc} (Ctrl+Z to undo).", tc = s.start_tc),
-                                Err(e) => app.ui.status = e,
-                            }
-                        }
-                    }
-                });
             });
 
             // Row 2: Spoken dialogue (clean softer quote)
@@ -2586,13 +1965,12 @@ fn timeline_offset_tick(app: &FilmcraftApp, doc: &AnalysisDoc) -> Tick {
     if doc.input_format == "srt" { Tick::ZERO } else { app.ai_advice.range.map_or(Tick::ZERO, |r| r.start) }
 }
 
-fn submit_analysis(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    let text = app.ai_advice.input_text.trim().to_owned();
+fn submit_analysis(app: &mut FilmcraftApp, ctx: &egui::Context, raw_text: String, is_srt: bool) {
+    let text = raw_text.trim().to_owned();
     if text.is_empty() {
-        app.ai_advice.error = Some(tl!("Please paste spoken script or SRT captions before starting analysis.").to_owned());
+        app.ai_advice.error = Some(tl!("No clips or captions found in the selected In/Out range.").to_owned());
         return;
     }
-    let is_srt = app.ai_advice.input_is_srt || looks_like_srt(&text);
     let title = analysis_title(app);
     let payload = json!({
         "title": title,
@@ -2667,315 +2045,6 @@ fn submit_range_analysis(app: &mut FilmcraftApp, ctx: &egui::Context, range: Ran
             }),
         );
     }
-}
-
-fn draw_assets_loading_state(ui: &mut egui::Ui, t: &Tokens, count: usize) {
-    ui.add_space(12.0);
-    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.add_space(4.0);
-            let headline = tlf!("Analyzing {count} selected clip(s) and searching local FilmLibrary…", count = count.max(1));
-            ui.label(RichText::new(headline).font(Tokens::semibold(12.5)).color(t.text));
-        });
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(tl!("Transcribing spoken dialogue (if needed), generating visual queries, and querying Z:\\FilmLibrary (127.0.0.1:8765)."))
-                .size(11.0)
-                .color(t.text_dim),
-        );
-    });
-}
-
-fn draw_assets_error_banner(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, error: &str) {
-    egui::Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 26))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(239, 68, 68)))
-        .corner_radius(4.0)
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            ui.label(RichText::new(error).size(12.0).color(t.text));
-            let retry = ui.button(RichText::new(tl!("Retry")).size(11.5));
-            app.auto.add_response("aiAdvice.assetsRetry", &retry, tl!("Retry"));
-            if retry.clicked()
-                && let Err(e) = search_assets_for_selected_clips(app, ctx)
-            {
-                app.ui.status = e;
-            }
-        });
-}
-
-fn draw_assets_empty_state(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
-    ui.add_space(10.0);
-    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
-        ui.label(RichText::new(tl!("Recommended Assets")).font(Tokens::semibold(13.5)).color(t.text));
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(tl!(
-                "Select one or more clips on the timeline, right-click and choose Search Editing Assets to find matching footage in your local FilmLibrary for every selected clip."
-            ))
-            .size(11.5)
-            .color(t.text_dim),
-        );
-        ui.add_space(8.0);
-        let can_search = clip_enabled(&app.session) && app.ai_advice.assets_pending.is_none();
-        let count = selected_clip_units(&app.session).len();
-        let label = if count > 1 {
-            tlf!("Search Editing Assets ({count} clips)", count = count)
-        } else {
-            tl!("Search Selected Clips").to_owned()
-        };
-        let btn = ui.add_enabled(
-            can_search,
-            egui::Button::new(RichText::new(&label).font(Tokens::semibold(12.0)).color(if can_search { Color32::WHITE } else { t.text_dim }))
-                .fill(if can_search { t.accent } else { t.field_bg })
-                .corner_radius(4.0),
-        );
-        app.auto.add_response("aiAdvice.emptySearchAssets", &btn, &label);
-        if btn.clicked()
-            && let Err(e) = search_assets_for_selected_clips(app, ctx)
-        {
-            app.ui.status = e;
-        }
-    });
-}
-
-fn draw_assets_tab(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, doc: &ClipAssetSearchDoc) {
-    // Summary bar
-    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            let summary = tlf!("Searched {clips} clip(s) · {shots} matched shots", clips = doc.total_clips, shots = doc.total_shots);
-            ui.label(RichText::new(summary).font(Tokens::semibold(12.0)).color(t.text));
-            if doc.film_library_online {
-                paint_badge(ui, &tlf!("FilmLibrary ({count})", count = doc.film_library_count), Color32::from_rgb(16, 185, 129));
-            } else {
-                paint_badge(ui, tl!("FilmLibrary Offline"), Color32::from_rgb(239, 68, 68));
-            }
-        });
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-            let can_rescan = clip_enabled(&app.session) && app.ai_advice.assets_pending.is_none();
-            let rescan = ui.add_enabled(
-                can_rescan,
-                egui::Button::new(RichText::new(tl!("Search Selected Clips")).size(10.5).color(if can_rescan { Color32::WHITE } else { t.text_dim }))
-                    .fill(if can_rescan { t.accent } else { t.field_bg })
-                    .corner_radius(4.0),
-            );
-            app.auto.add_response("aiAdvice.assets.rescan", &rescan, tl!("Search Selected Clips"));
-            if rescan.clicked()
-                && let Err(e) = search_assets_for_selected_clips(app, ctx)
-            {
-                app.ui.status = e;
-            }
-            if !doc.film_library_url.is_empty() {
-                let open_lib = ui.add(egui::Button::new(RichText::new(tl!("Open FilmLibrary")).size(10.5).color(t.hot_text)).frame(false));
-                app.auto.add_response("aiAdvice.assets.openLibrary", &open_lib, tl!("Open FilmLibrary"));
-                if open_lib.clicked() {
-                    crate::links::open(app, ctx, &doc.film_library_url);
-                }
-            }
-        });
-    });
-
-    for (ci, clip) in doc.clips.iter().enumerate() {
-        let group_key = format!("asset-clip-{}", clip.clip_index);
-        let heading = format!("{} {}/{} · {}", tl!("Fragment"), clip.clip_index, doc.total_clips.max(1), clip.label);
-        let accent = parse_hex_color(TECHNIQUES[ci % TECHNIQUES.len()].2).unwrap_or(t.accent);
-        if !draw_checklist_group_header(app, ui, t, &group_key, &heading, accent, (clip.shots.len(), clip.shots.len())) {
-            continue;
-        }
-
-        // Clip context header card
-        let header_resp = egui::Frame::NONE
-            .fill(t.control_surface)
-            .stroke(Stroke::new(1.0, t.separator))
-            .corner_radius(6.0)
-            .inner_margin(egui::Margin { left: 12, right: 10, top: 8, bottom: 8 })
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
-
-                ui.horizontal_wrapped(|ui| {
-                    let tc_label = format!("{} – {}", clip.start_tc, clip.end_tc);
-                    let jump = ui.add(
-                        egui::Button::new(RichText::new(&tc_label).font(Tokens::mono(10.5)).color(t.hot_text))
-                            .fill(t.app_bg)
-                            .stroke(Stroke::new(1.0, t.separator))
-                            .corner_radius(3.0),
-                    );
-                    app.auto.add_response(&format!("aiAdvice.assetClip.{ci}.jump"), &jump, &tc_label);
-                    if jump.on_hover_text(tl!("Jump playhead to this clip")).clicked() {
-                        app.session.set_playhead(ms_to_tick(clip.start_ms));
-                    }
-                    if !clip.topic.is_empty() {
-                        paint_badge(ui, &clip.topic, accent);
-                    }
-                });
-
-                if !clip.spoken_text.is_empty() {
-                    let snippet: String = clip.spoken_text.chars().take(120).collect();
-                    let shown = if clip.spoken_text.chars().count() > 120 { format!("“{snippet}…”") } else { format!("“{snippet}”") };
-                    ui.label(RichText::new(shown).size(11.0).color(t.text_dim));
-                }
-
-                if !clip.visual_direction.is_empty() {
-                    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 5)).show(
-                        ui,
-                        |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(RichText::new(&clip.visual_direction).font(Tokens::semibold(11.5)).color(t.text));
-                        },
-                    );
-                }
-
-                if !clip.library_queries.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                        ui.label(RichText::new(tl!("Search:")).size(10.5).color(t.text_faint));
-                        for (qi, q) in clip.library_queries.iter().enumerate() {
-                            let pill = ui.add(
-                                egui::Button::new(RichText::new(q).size(10.5).color(t.text))
-                                    .fill(t.app_bg)
-                                    .stroke(Stroke::new(1.0, t.separator))
-                                    .corner_radius(3.0),
-                            );
-                            app.auto.add_response(&format!("aiAdvice.assetClip.{ci}.q.{qi}"), &pill, q);
-                            if pill.on_hover_text(tl!("Click to copy search term")).clicked() {
-                                ctx.copy_text(q.clone());
-                                app.ui.status = tlf!("Copied search term: {term}", term = q);
-                            }
-                        }
-                    });
-                }
-
-                if clip.shots.is_empty() {
-                    ui.label(
-                        RichText::new(if doc.film_library_online {
-                            tl!("No close local FilmLibrary shots matched yet. You can search public videos below to download into FilmLibrary.")
-                        } else {
-                            tl!("Local FilmLibrary (127.0.0.1:8765) is offline. Start FilmLibrary or search public videos below.")
-                        })
-                        .size(11.0)
-                        .color(t.text_dim),
-                    );
-                } else {
-                    for (si, shot) in clip.shots.iter().enumerate() {
-                        draw_library_shot_card(app, ctx, ui, t, (ci, si), clip.start_ms, shot);
-                    }
-                }
-
-                if let Some(ext_q) = clip.external_queries.first().filter(|s| !s.is_empty()) {
-                    ui.horizontal_wrapped(|ui| {
-                        let copy_ext = ui.add(
-                            egui::Button::new(RichText::new(tl!("Copy Query")).size(10.5).color(t.hot_text))
-                                .fill(t.app_bg)
-                                .stroke(Stroke::new(1.0, t.separator))
-                                .corner_radius(4.0),
-                        );
-                        app.auto.add_response(&format!("aiAdvice.assetClip.{ci}.extSearch"), &copy_ext, tl!("Copy Query"));
-                        if copy_ext.on_hover_text(ext_q).clicked() {
-                            ctx.copy_text(ext_q.clone());
-                            app.ui.status = tlf!("Copied search term: {term}", term = ext_q);
-                        }
-                    });
-                }
-            });
-
-        let left_bar = Rect::from_min_size(header_resp.response.rect.min, egui::vec2(3.5, header_resp.response.rect.height()));
-        ui.painter().rect_filled(left_bar, 2.0, accent);
-    }
-}
-
-fn draw_library_shot_card(
-    app: &mut FilmcraftApp,
-    ctx: &egui::Context,
-    ui: &mut egui::Ui,
-    t: &Tokens,
-    (clip_idx, shot_idx): (usize, usize),
-    clip_start_ms: u64,
-    shot: &LibraryShotHit,
-) {
-    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(5.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-
-        ui.horizontal_wrapped(|ui| {
-            let pct = (shot.score * 100.0).round().clamp(0.0, 100.0) as u32;
-            paint_badge(ui, &format!("{pct}%"), Color32::from_rgb(16, 185, 129));
-            ui.label(RichText::new(&shot.film).font(Tokens::semibold(11.5)).color(t.text));
-            if !shot.timecode.is_empty() {
-                let dur_text = format!("{} · {:.1}s", shot.timecode, shot.duration_sec);
-                ui.label(RichText::new(dur_text).font(Tokens::mono(10.0)).color(t.text_faint));
-            }
-        });
-
-        if !shot.description.is_empty() {
-            ui.label(RichText::new(&shot.description).size(11.0).color(t.text_dim));
-        }
-        if !shot.dialogue.is_empty() {
-            ui.label(RichText::new(tlf!("Dialogue: {text}", text = shot.dialogue)).size(10.5).color(t.hot_text));
-        }
-
-        if !shot.tags.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
-                for tag in &shot.tags {
-                    paint_subtle_tag(ui, tag, t.text_dim);
-                }
-            });
-        }
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-            let shot_busy = app.ai_advice.lib_shot_ingest_busy.as_deref() == Some(shot.shot_id.as_str());
-            let any_shot_busy = app.ai_advice.lib_shot_ingest_pending.is_some();
-            let place_label = if shot_busy { tl!("Importing…") } else { tl!("Place on V2") };
-            let place_btn = ui.add_enabled(
-                !any_shot_busy && app.session.active_sequence().is_some(),
-                egui::Button::new(RichText::new(place_label).font(Tokens::semibold(10.5)).color(if any_shot_busy { t.text_dim } else { Color32::WHITE }))
-                    .wrap_mode(egui::TextWrapMode::Extend)
-                    .fill(if any_shot_busy { t.field_bg } else { t.accent })
-                    .corner_radius(3.0),
-            );
-            app.auto.add_response(&format!("aiAdvice.shot.{clip_idx}.{shot_idx}.placeV2"), &place_btn, place_label);
-            if place_btn.clicked() {
-                request_library_shot_ingest(app, ctx, shot, true, Some(ms_to_tick(clip_start_ms)));
-            }
-
-            let imp_btn = ui.add_enabled(
-                !any_shot_busy,
-                egui::Button::new(RichText::new(tl!("Import to Bin")).size(10.5).color(t.text))
-                    .wrap_mode(egui::TextWrapMode::Extend)
-                    .fill(t.control_surface)
-                    .stroke(Stroke::new(1.0, t.field_border))
-                    .corner_radius(3.0),
-            );
-            app.auto.add_response(&format!("aiAdvice.shot.{clip_idx}.{shot_idx}.importBin"), &imp_btn, tl!("Import to Bin"));
-            if imp_btn.clicked() {
-                request_library_shot_ingest(app, ctx, shot, false, None);
-            }
-
-            if !shot.clip_url.is_empty() {
-                let prev = ui.add(
-                    egui::Button::new(RichText::new(tl!("Preview Shot")).size(10.5).color(t.text_dim))
-                        .wrap_mode(egui::TextWrapMode::Extend)
-                        .fill(t.app_bg)
-                        .stroke(Stroke::new(1.0, t.separator))
-                        .corner_radius(3.0),
-                );
-                app.auto.add_response(&format!("aiAdvice.shot.{clip_idx}.{shot_idx}.preview"), &prev, tl!("Preview Shot"));
-                if prev.clicked() {
-                    crate::links::open(app, ctx, &shot.clip_url);
-                }
-            }
-            let jump = ui.add(egui::Button::new(RichText::new(tl!("Jump to Clip")).size(10.5).color(t.hot_text)).frame(false));
-            if jump.clicked() {
-                app.session.set_playhead(ms_to_tick(clip_start_ms));
-            }
-        });
-    });
 }
 
 fn draw_recommended_sources_view(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
@@ -3962,22 +3031,6 @@ fn sync_project_source_plan_cache(app: &mut FilmcraftApp, ctx: &egui::Context) {
     app.ai_advice.project_import_pending = None;
     app.ai_advice.promote_pending = None;
     app.ai_advice.locate_pending = None;
-    app.ai_advice.rough_cut_regions.clear();
-    app.ai_advice.rough_cut_pending = None;
-    app.ai_advice.rough_cut_error = None;
-    app.ai_advice.sfx_pending = None;
-    app.ai_advice.auto_broll_pending = None;
-    app.ai_advice.auto_broll_queue.clear();
-    app.ai_advice.auto_broll_import_pending = None;
-    app.ai_advice.auto_broll_failed_paths.clear();
-    app.ai_advice.auto_broll_results.clear();
-    app.ai_advice.auto_broll_error = None;
-    app.ai_advice.auto_pkg_pending = None;
-    app.ai_advice.auto_pkg_queue.clear();
-    app.ai_advice.auto_pkg_import_pending = None;
-    app.ai_advice.auto_pkg_failed_paths.clear();
-    app.ai_advice.auto_pkg_results.clear();
-    app.ai_advice.auto_pkg_error = None;
     app.ai_advice.cookie_drawer_card = None;
     app.ai_advice.ia_open_card = None;
     app.ai_advice.ia_by_card.clear();
@@ -4720,15 +3773,6 @@ fn poll_project_import_and_locate(app: &mut FilmcraftApp, ctx: &egui::Context) {
                             }
                         }
                     }
-                    PostImportAction::PlaceAudioOnA2(target_tick) => match place_audio_sfx_on_a2(&mut app.session, ItemId(item_id), target_tick) {
-                        Ok(at) => {
-                            app.session.set_playhead(at);
-                            app.ui.status = tl!("Placed SFX clip on A2 track (Ctrl+Z to undo).").to_owned();
-                        }
-                        Err(e) => {
-                            app.ui.status = e;
-                        }
-                    },
                 }
                 ctx.request_repaint();
             }
@@ -6845,6 +5889,7 @@ fn request_whole_project_source_plan_focused(app: &mut FilmcraftApp, ctx: &egui:
     let mode = if append && app.ai_advice.source_plan.is_some() { "append" } else { "fresh" };
     let focus = focus_category.unwrap_or("");
     let cached_srt = app.ai_advice.source_plan.as_ref().map(|p| p.transcribed_srt.trim()).filter(|s| !s.is_empty()).map(str::to_owned);
+    let doc_srt = app.ai_advice.doc.as_ref().map(|d| d.transcribed_srt.trim()).filter(|s| !s.is_empty()).map(str::to_owned);
 
     // Priority 1: full-sequence captions or transcript.
     let (mut payload, transcribing) = if let Some((srt, is_srt)) = extract_range_srt(&app.session, Tick::ZERO, seq_end) {
@@ -6852,9 +5897,8 @@ fn request_whole_project_source_plan_focused(app: &mut FilmcraftApp, ctx: &egui:
     } else if let Some(srt) = cached_srt {
         // Priority 2: reuse cached project transcription for instant append / re-analysis.
         (json!({ "title": title, "project_id": project_id, "mode": mode, "text": srt, "is_srt": true }), false)
-    } else if !app.ai_advice.input_text.trim().is_empty() && app.ai_advice.doc.as_ref().is_some_and(|d| d.total_duration_ms as f64 >= seq_end.seconds() * 800.0)
-    {
-        (json!({ "title": title, "project_id": project_id, "mode": mode, "text": app.ai_advice.input_text, "is_srt": app.ai_advice.input_is_srt }), false)
+    } else if let Some(srt) = doc_srt.as_ref().filter(|_| app.ai_advice.doc.as_ref().is_some_and(|d| d.total_duration_ms as f64 >= seq_end.seconds() * 800.0)) {
+        (json!({ "title": title, "project_id": project_id, "mode": mode, "text": srt, "is_srt": true }), false)
     } else {
         // Priority 3: send whole-sequence server clip timestamps for automatic GPU transcription.
         let server_segments: Vec<RangeSegment> =
@@ -6871,8 +5915,8 @@ fn request_whole_project_source_plan_focused(app: &mut FilmcraftApp, ctx: &egui:
                 }),
                 true,
             )
-        } else if !app.ai_advice.input_text.trim().is_empty() {
-            (json!({ "title": title, "project_id": project_id, "mode": mode, "text": app.ai_advice.input_text, "is_srt": app.ai_advice.input_is_srt }), false)
+        } else if let Some(srt) = doc_srt {
+            (json!({ "title": title, "project_id": project_id, "mode": mode, "text": srt, "is_srt": true }), false)
         } else {
             app.ai_advice.source_error = Some(tl!("No captions or server media found in this sequence.").to_owned());
             return;
@@ -6979,56 +6023,6 @@ pub fn collect_range_segments(session: &filmcraft_engine::Session, start: Tick, 
     out
 }
 
-/// Collect timestamp-only segments for a single logical `SelectedClipUnit` without mixing
-/// unrelated neighboring clips.
-pub fn collect_segments_for_clip_unit(session: &filmcraft_engine::Session, unit: &SelectedClipUnit) -> Vec<RangeSegment> {
-    let Some(seq) = session.active_sequence() else {
-        return Vec::new();
-    };
-    if unit.end <= unit.start {
-        return Vec::new();
-    }
-    let selected_ids: HashSet<ClipId> = unit.clip_ids.iter().copied().collect();
-    let linked_ids: HashSet<u64> = unit.link_ids.iter().copied().collect();
-    let matches_unit = |it: &TrackItem| selected_ids.contains(&it.id) || it.link.is_some_and(|l| linked_ids.contains(&l));
-
-    let mut out = Vec::new();
-    let mut seen: HashSet<(String, u64, u64, u64)> = HashSet::new();
-    collect_filtered_segments(&session.project, &seq.audio_tracks, true, (unit.start, unit.end), &matches_unit, &mut out, &mut seen);
-    if out.is_empty() {
-        collect_filtered_segments(
-            &session.project,
-            &seq.video_tracks,
-            false,
-            (unit.start, unit.end),
-            &|it| matches_unit(it) && resolve_media_has_audio(&session.project, it.item, 0),
-            &mut out,
-            &mut seen,
-        );
-    }
-    if out.is_empty() {
-        collect_segments_from_tracks(&session.project, &seq.audio_tracks, true, (unit.start, unit.end), &mut out, &mut seen);
-    }
-    if out.is_empty() {
-        collect_filtered_segments(&session.project, &seq.video_tracks, false, (unit.start, unit.end), &matches_unit, &mut out, &mut seen);
-    }
-    if out.is_empty() {
-        collect_segments_from_tracks(&session.project, &seq.video_tracks, false, (unit.start, unit.end), &mut out, &mut seen);
-    }
-    out.sort_by(|a, b| a.timeline_offset_sec.total_cmp(&b.timeline_offset_sec));
-    out
-}
-
-/// Collect timestamp-only segments for the currently selected timeline clip fragment(s)
-/// within `[start, end)` without requiring In/Out marks.
-///
-/// Priority order:
-/// 1. Selected clips (and their linked partners) on enabled, unmuted audio tracks.
-/// 2. Selected clips (and their linked partners) on enabled video tracks carrying embedded audio.
-/// 3. Any overlapping enabled, unmuted audio tracks in `[start, end)` (so right-clicking a
-///    silent B-roll or title clip sitting over host dialogue still analyzes the dialogue).
-/// 4. Selected clips (and their linked partners) on enabled video tracks, or finally all
-///    overlapping video tracks in `[start, end)`.
 pub fn collect_selected_clip_segments(session: &filmcraft_engine::Session, start: Tick, end: Tick) -> Vec<RangeSegment> {
     let Some(seq) = session.active_sequence() else {
         return Vec::new();
@@ -7163,17 +6157,6 @@ fn analyzer_base_url() -> String {
         .map(|s| s.trim().trim_end_matches('/').to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_ANALYZER_URL.to_owned())
-}
-
-fn markdown_export_url(analysis_id: &str) -> String {
-    #[cfg(target_arch = "wasm32")]
-    {
-        format!("/api/v1/packaging-analyzer/analyses/{analysis_id}.md")
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        format!("{}/api/analyses/{analysis_id}.md", analyzer_base_url())
-    }
 }
 
 fn reference_clip_url(case_id: &str) -> String {
@@ -7331,10 +6314,6 @@ fn ms_to_tick(ms: u64) -> Tick {
     Tick::from_seconds_f64(ms as f64 / 1000.0)
 }
 
-fn looks_like_srt(text: &str) -> bool {
-    text.contains("-->")
-}
-
 fn ends_sentence(s: &str) -> bool {
     s.chars().last().is_some_and(|ch| matches!(ch, '。' | '！' | '？' | '.' | '!' | '?' | '；' | ';'))
 }
@@ -7357,10 +6336,6 @@ pub fn parse_hex_color(hex: &str) -> Option<Color32> {
     Some(Color32::from_rgb(r, g, b))
 }
 
-fn validated_hex_color(hex: &str) -> String {
-    if parse_hex_color(hex).is_some() { hex.trim().to_owned() } else { "#3b82f6".to_owned() }
-}
-
 /// Parse a start timecode from strings like `"00:12 - 00:18"` or `"00:01:12"` into milliseconds.
 fn parse_tc_start_ms(tc: &str) -> Option<u64> {
     let first = tc.split(['-', '–', '—']).next()?.trim();
@@ -7371,1277 +6346,6 @@ fn parse_tc_start_ms(tc: &str) -> Option<u64> {
         [h, m, s] => Some((h * 3600 + m * 60 + s) * 1000),
         _ => None,
     }
-}
-
-fn marker_name_for(s: &SentenceAdvice) -> String {
-    let badge = if !s.primary_short.is_empty() { s.primary_short.as_str() } else { s.primary_technique.as_str() };
-    let snippet: String = s.text.chars().take(24).collect();
-    if snippet.is_empty() { format!("[{badge}]") } else { format!("[{badge}] {snippet}") }
-}
-
-fn marker_comment_for(s: &SentenceAdvice) -> String {
-    let mut lines = Vec::new();
-    if !s.editor_action.is_empty() {
-        lines.push(format!("执行动作：{}", s.editor_action));
-    }
-    if !s.highlight_keywords.is_empty() {
-        lines.push(format!("重点词：{}", s.highlight_keywords.join(" / ")));
-    }
-    if !s.asset_search_terms.is_empty() {
-        lines.push(format!("检索词：{}", s.asset_search_terms.join(" | ")));
-    }
-    if !s.sfx_cue.is_empty() {
-        lines.push(format!("音效：{}", s.sfx_cue));
-    }
-    if !s.reason.is_empty() {
-        lines.push(format!("原因：{}", s.reason));
-    }
-    lines.join("\n")
-}
-
-/// Add a single colored marker to the active sequence via registered `markers.add`.
-/// Returns `Ok(true)` if added, `Ok(false)` if an identical AI marker already exists.
-pub fn add_sentence_marker(session: &mut filmcraft_engine::Session, s: &SentenceAdvice, start_tick: Tick, end_tick: Tick) -> Result<bool, String> {
-    let name = marker_name_for(s);
-    let (frame_dur, duplicate) = {
-        let seq = session.active_sequence().ok_or_else(|| tl!("No active sequence.").to_owned())?;
-        let duplicate = seq.markers.iter().any(|m| m.author == MARKER_AUTHOR && m.start == start_tick && m.name == name);
-        (seq.settings.frame_rate.frame_duration(), duplicate)
-    };
-    if duplicate {
-        return Ok(false);
-    }
-    let dur_frames = if frame_dur.0 > 0 { ((end_tick.0 - start_tick.0).max(0) / frame_dur.0).clamp(0, 10_000_000) } else { 0 };
-    session
-        .execute(
-            "markers.add",
-            json!({
-                "target": "program",
-                "time": start_tick.0,
-                "name": name,
-                "comment": marker_comment_for(s),
-                "color": validated_hex_color(&s.primary_color),
-                "author": MARKER_AUTHOR,
-                "durationFrames": dur_frames,
-            }),
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(true)
-}
-
-/// Batch-sync all `needs_action` sentences as colored timeline markers inside one undo group.
-pub fn sync_markers_to_timeline(app: &mut FilmcraftApp, doc: &AnalysisDoc) -> Result<usize, String> {
-    let base_offset = timeline_offset_tick(app, doc);
-    let mut added = 0usize;
-    app.session
-        .edit_group("Sync AI Advice Markers", |session| {
-            for s in doc.sentences.iter().filter(|s| s.needs_action) {
-                let start_tick = base_offset + ms_to_tick(s.start_ms);
-                let end_tick = base_offset + ms_to_tick(s.end_ms.max(s.start_ms + 200));
-                match add_sentence_marker(session, s, start_tick, end_tick) {
-                    Ok(true) => added += 1,
-                    Ok(false) => {}
-                    Err(e) => return Err(filmcraft_engine::EngineError::Other(e)),
-                }
-            }
-            Ok(())
-        })
-        .map_err(|e| e.to_string())?;
-    Ok(added)
-}
-
-/// Apply a 120% host punch-in across `[start_tick, end_tick)` on the top visible video track
-/// using only registered engine commands (`timeline.razor` + `effects.setParam`) in one undo group.
-pub fn apply_host_punch_in(session: &mut filmcraft_engine::Session, start_tick: Tick, end_tick: Tick) -> Result<(), String> {
-    if end_tick <= start_tick {
-        return Err(tl!("Invalid sentence time range for punch-in.").to_owned());
-    }
-    let mid = Tick(start_tick.0 + (end_tick.0 - start_tick.0) / 2);
-    let (track_id, initial_clip_id, initial_start, initial_end) = {
-        let seq = session.active_sequence().ok_or_else(|| tl!("No active sequence.").to_owned())?;
-        seq.video_tracks
-            .iter()
-            .rev()
-            .filter(|tr| tr.enabled && !tr.locked)
-            .find_map(|tr| {
-                let item = tr
-                    .items
-                    .iter()
-                    .find(|it| it.enabled && it.start <= mid && it.end() > mid)
-                    .or_else(|| tr.items.iter().find(|it| it.enabled && it.start < end_tick && it.end() > start_tick))?;
-                Some((tr.id, item.id, item.start, item.end()))
-            })
-            .ok_or_else(|| tl!("No unlocked video clip found at this sentence's time range.").to_owned())?
-    };
-
-    session
-        .edit_group("Apply Host Punch-In 120%", |session| {
-            if start_tick > initial_start && start_tick < initial_end {
-                session.execute("timeline.razor", json!({"time": start_tick.0, "track": track_id.0, "clip": initial_clip_id.0}))?;
-            }
-            let mid_item = {
-                let seq = session.active_sequence().ok_or_else(|| filmcraft_engine::EngineError::Other("no active sequence".into()))?;
-                let tr = seq.track(track_id).ok_or_else(|| filmcraft_engine::EngineError::Other("video track missing".into()))?;
-                tr.items
-                    .iter()
-                    .find(|it| it.enabled && it.start <= mid && it.end() > mid)
-                    .or_else(|| tr.items.iter().find(|it| it.enabled && it.start < end_tick && it.end() > start_tick))
-                    .map(|it| (it.id, it.start, it.end()))
-                    .ok_or_else(|| filmcraft_engine::EngineError::Other("no video clip after start split".into()))?
-            };
-            if end_tick > mid_item.1 && end_tick < mid_item.2 {
-                session.execute("timeline.razor", json!({"time": end_tick.0, "track": track_id.0, "clip": mid_item.0.0}))?;
-            }
-            let target_clip = {
-                let seq = session.active_sequence().ok_or_else(|| filmcraft_engine::EngineError::Other("no active sequence".into()))?;
-                let tr = seq.track(track_id).ok_or_else(|| filmcraft_engine::EngineError::Other("video track missing".into()))?;
-                tr.items
-                    .iter()
-                    .find(|it| it.enabled && it.start <= mid && it.end() > mid)
-                    .or_else(|| tr.items.iter().find(|it| it.enabled && it.start < end_tick && it.end() > start_tick))
-                    .map(|it| it.id)
-                    .ok_or_else(|| filmcraft_engine::EngineError::Other("no video clip after end split".into()))?
-            };
-            session.execute("effects.setParam", json!({"clip": target_clip.0, "effect": "motion", "param": "scale", "value": 120.0}))?;
-            Ok(())
-        })
-        .map_err(|e| e.to_string())
-}
-
-// ---------------------------------------------------------------------------
-// MAJI-47: AI Smart Rough-Cut, 1-Click Title Card Graphic, and A2 SFX Helper
-// ---------------------------------------------------------------------------
-
-fn suggest_title_card_copy(s: &SentenceAdvice) -> String {
-    if !s.highlight_keywords.is_empty() {
-        return s.highlight_keywords.iter().take(3).cloned().collect::<Vec<_>>().join(" · ");
-    }
-    let clean = s.editor_action.trim();
-    if !clean.is_empty() {
-        return clean.chars().take(24).collect();
-    }
-    let text = s.text.trim();
-    if !text.is_empty() {
-        return text.chars().take(24).collect();
-    }
-    tl!("Key Point").to_owned()
-}
-
-fn choose_sfx_preset(s: &SentenceAdvice) -> &'static str {
-    let hint = format!("{} {}", s.sfx_cue, s.primary_technique).to_lowercase();
-    if hint.contains("pop") || hint.contains("弹") || hint.contains("叮") || hint.contains("keyword") {
-        "pop"
-    } else if hint.contains("chime") || hint.contains("bell") || hint.contains("金句") || hint.contains("card") {
-        "chime"
-    } else if hint.contains("rise") || hint.contains("swell") || hint.contains("紧张") {
-        "riser"
-    } else {
-        "whoosh"
-    }
-}
-
-/// Ripple-extract a set of `[start, end)` bad intervals (silences / filler words) right-to-left
-/// inside ONE single `Ctrl+Z` undoable edit group using only registered commands
-/// (`markers.markIn`, `markers.markOut`, `sequence.extract`), restoring previous In/Out marks.
-pub fn apply_rough_cut_intervals(session: &mut filmcraft_engine::Session, intervals: &[(Tick, Tick)]) -> Result<usize, String> {
-    let mut valid: Vec<(Tick, Tick)> = intervals.iter().copied().filter(|(s, e)| *e > *s).collect();
-    if valid.is_empty() {
-        return Err(tl!("No valid rough-cut intervals selected.").to_owned());
-    }
-    valid.sort_by_key(|(s, e)| (*s, *e));
-    let mut merged: Vec<(Tick, Tick)> = Vec::with_capacity(valid.len());
-    for (s, e) in valid {
-        if let Some(last) = merged.last_mut()
-            && s <= last.1
-        {
-            last.1 = last.1.max(e);
-        } else {
-            merged.push((s, e));
-        }
-    }
-    let prev_marks = session.active_sequence().map(|q| (q.mark_in, q.mark_out)).ok_or_else(|| tl!("No active sequence.").to_owned())?;
-    let count = merged.len();
-    session
-        .edit_group("Apply AI Rough Cut", |s| {
-            for (start, end) in merged.into_iter().rev() {
-                s.execute("markers.markIn", json!({"time": start.0}))?;
-                s.execute("markers.markOut", json!({"time": end.0}))?;
-                s.execute("sequence.extract", json!({}))?;
-            }
-            if let Some(mi) = prev_marks.0 {
-                let _ = s.execute("markers.markIn", json!({"time": mi.0}));
-            }
-            if let Some(mo) = prev_marks.1 {
-                let _ = s.execute("markers.markOut", json!({"time": mo.0}));
-            }
-            Ok(())
-        })
-        .map_err(|e| e.to_string())?;
-    Ok(count)
-}
-
-/// Insert a styled Chinese emphasis title graphic clip spanning `[start_tick, end_tick)` on an upper
-/// video track (V3 if present, else top video track) using `graphics.newText` in one undo group.
-pub fn apply_title_card_clip(session: &mut filmcraft_engine::Session, text: &str, start_tick: Tick, end_tick: Tick) -> Result<u64, String> {
-    let clean = text.trim();
-    if clean.is_empty() {
-        return Err(tl!("Title card text cannot be empty.").to_owned());
-    }
-    let (w, h, track_idx) = {
-        let seq = session.active_sequence().ok_or_else(|| tl!("No active sequence.").to_owned())?;
-        let idx = seq.video_tracks.len().saturating_sub(1).min(2);
-        (seq.settings.width as f64, seq.settings.height as f64, idx)
-    };
-    let dur_secs = if end_tick > start_tick { (end_tick - start_tick).seconds().clamp(1.2, 8.0) } else { 3.0 };
-    let mut created_id = 0u64;
-    session
-        .edit_group("Add AI Title Card", |s| {
-            let res = s.execute(
-                "graphics.newText",
-                json!({
-                    "text": clean,
-                    "newClip": true,
-                    "position": [w * 0.12, h * 0.74],
-                    "box": [w * 0.76, h * 0.18],
-                    "size": (h * 0.062).clamp(44.0, 96.0),
-                    "seconds": dur_secs,
-                    "track": track_idx,
-                    "time": start_tick.0,
-                }),
-            )?;
-            created_id = res.get("clip").and_then(serde_json::Value::as_u64).unwrap_or(0);
-            if created_id > 0 {
-                let _ = s.execute(
-                    "graphics.set",
-                    json!({
-                        "clip": created_id,
-                        "layer": 0,
-                        "props": {
-                            "fill": "#ffffff",
-                            "stroke_enabled": true,
-                            "stroke": "#0f172a",
-                            "stroke_width": 6.0,
-                            "background_enabled": true,
-                            "background": "#0f172acc",
-                            "align": "center",
-                        }
-                    }),
-                );
-            }
-            Ok(())
-        })
-        .map_err(|e| e.to_string())?;
-    Ok(created_id)
-}
-
-/// Place an audio SFX project item onto `A2` (creating a new audio track if fewer than 2 exist)
-/// as audio-only (`video: false, audio: true`) at `target_tick`.
-pub fn place_audio_sfx_on_a2(session: &mut filmcraft_engine::Session, item_id: ItemId, target_tick: Tick) -> Result<Tick, String> {
-    let (track_arg, at) = {
-        let seq = session.active_sequence().ok_or_else(|| tl!("No active sequence.").to_owned())?;
-        let track = if seq.audio_tracks.len() >= 2 { json!(seq.audio_tracks[1].id.0) } else { json!("new") };
-        (track, target_tick.max(Tick::ZERO))
-    };
-    session
-        .execute(
-            "timeline.place",
-            json!({
-                "item": item_id.0,
-                "audioTrack": track_arg,
-                "time": at.0,
-                "video": false,
-                "audio": true,
-            }),
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(at)
-}
-
-fn request_rough_cut_scan(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    let Some(hook) = &app.hooks.packaging_analyze else {
-        app.ai_advice.rough_cut_error = Some(tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned());
-        return;
-    };
-    let (start, end) = if let Some(r) = RangeAnchor::current(app) {
-        (r.start, r.end)
-    } else if let Some(seq) = app.session.active_sequence() {
-        let max_end = seq
-            .audio_tracks
-            .iter()
-            .flat_map(|t| t.items.iter())
-            .chain(seq.video_tracks.iter().flat_map(|t| t.items.iter()))
-            .map(|it| it.end())
-            .max()
-            .unwrap_or(Tick::ZERO);
-        (Tick::ZERO, max_end)
-    } else {
-        app.ai_advice.rough_cut_error = Some(tl!("No active sequence.").to_owned());
-        return;
-    };
-    if end <= start {
-        app.ai_advice.rough_cut_error = Some(tl!("Place dialogue clips on the timeline before scanning for rough-cut pauses.").to_owned());
-        return;
-    }
-    let segs = collect_range_segments(&app.session, start, end);
-    let srt = extract_range_srt(&app.session, start, end).map(|(s, _)| s).unwrap_or_default();
-    if segs.is_empty() && srt.trim().is_empty() {
-        app.ai_advice.rough_cut_error = Some(tl!("No server audio segments or captions found in the active timeline range.").to_owned());
-        return;
-    }
-    let seg_json: Vec<serde_json::Value> = segs
-        .iter()
-        .map(|s| {
-            json!({
-                "file_id": s.file_id,
-                "source_in_sec": s.source_in_sec,
-                "duration_sec": s.duration_sec,
-                "timeline_start_sec": start.seconds() + s.timeline_offset_sec,
-            })
-        })
-        .collect();
-    let (tx, rx) = mpsc::channel();
-    let ctx_clone = ctx.clone();
-    app.ai_advice.rough_cut_open = true;
-    app.ai_advice.rough_cut_error = None;
-    app.ai_advice.rough_cut_pending = Some(rx);
-    hook(
-        "rough-cut-plan".to_owned(),
-        json!({ "segments": seg_json, "srt": srt, "min_silence_sec": 0.75, "pad_sec": 0.12 }),
-        Box::new(move |result| {
-            let parsed = result.and_then(|val| {
-                let arr = val.get("cut_regions").cloned().unwrap_or_else(|| json!([]));
-                serde_json::from_value::<Vec<RoughCutRegion>>(arr).map_err(|e| e.to_string())
-            });
-            let _ = tx.send(parsed);
-            ctx_clone.request_repaint();
-        }),
-    );
-}
-
-fn request_sfx_on_a2(app: &mut FilmcraftApp, ctx: &egui::Context, preset: &str, target_tick: Tick) {
-    let Some(hook) = &app.hooks.packaging_analyze else {
-        app.ui.status = tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned();
-        return;
-    };
-    let (tx, rx) = mpsc::channel();
-    let ctx_clone = ctx.clone();
-    app.ai_advice.sfx_pending = Some((target_tick, rx));
-    hook(
-        "sfx-generate".to_owned(),
-        json!({ "preset": preset }),
-        Box::new(move |result| {
-            let parsed = result.and_then(|val| {
-                let virtual_path = val.get("virtual_path").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
-                let file_url = val.get("file_url").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
-                let bytes = val.get("bytes").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                if virtual_path.is_empty() || file_url.is_empty() {
-                    return Err("Invalid SFX response".to_owned());
-                }
-                Ok(crate::hooks::ServerMediaImport {
-                    virtual_path,
-                    file_url,
-                    bytes,
-                    proxy_path: None,
-                    proxy_url: None,
-                    proxy_bytes: 0,
-                    bin_path: vec![tl!("AI Assets").to_owned(), tl!("SFX").to_owned()],
-                })
-            });
-            let _ = tx.send(parsed);
-            ctx_clone.request_repaint();
-        }),
-    );
-}
-
-fn poll_rough_cut_and_sfx(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    if let Some(rx) = app.ai_advice.rough_cut_pending.take() {
-        match rx.try_recv() {
-            Ok(Ok(regions)) => {
-                let count = regions.len();
-                let saved: f64 = regions.iter().map(|r| r.duration_sec).sum();
-                app.ai_advice.rough_cut_regions = regions;
-                app.ai_advice.rough_cut_error = None;
-                app.ui.status = tlf!("Found {count} rough-cut intervals ({secs}s removable).", count = count, secs = format!("{saved:.1}"));
-                ctx.request_repaint();
-            }
-            Ok(Err(err)) => {
-                app.ai_advice.rough_cut_error = Some(err.clone());
-                app.ui.status = err;
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Disconnected) => {
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Empty) => {
-                app.ai_advice.rough_cut_pending = Some(rx);
-                ctx.request_repaint_after(std::time::Duration::from_millis(120));
-            }
-        }
-    }
-
-    if let Some((target_tick, rx)) = app.ai_advice.sfx_pending.take() {
-        match rx.try_recv() {
-            Ok(Ok(req)) => {
-                if let Some(id) = find_project_item_by_path(&app.session, &req.virtual_path) {
-                    match place_audio_sfx_on_a2(&mut app.session, id, target_tick) {
-                        Ok(at) => {
-                            app.session.set_playhead(at);
-                            app.ui.status = tl!("Placed SFX clip on A2 track (Ctrl+Z to undo).").to_owned();
-                        }
-                        Err(e) => app.ui.status = e,
-                    }
-                } else {
-                    trigger_project_media_import(app, ctx, "sfx", req, PostImportAction::PlaceAudioOnA2(target_tick));
-                }
-                ctx.request_repaint();
-            }
-            Ok(Err(err)) => {
-                app.ui.status = err;
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Disconnected) => {
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Empty) => {
-                app.ai_advice.sfx_pending = Some((target_tick, rx));
-                ctx.request_repaint_after(std::time::Duration::from_millis(120));
-            }
-        }
-    }
-}
-
-fn draw_rough_cut_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
-    let busy = app.ai_advice.rough_cut_pending.is_some();
-    let count = app.ai_advice.rough_cut_regions.len();
-    let open = app.ai_advice.rough_cut_open;
-    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(5.0).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            let arrow = if open { "-" } else { "+" };
-            let header_lbl = if count > 0 {
-                tlf!("{arrow} Smart Rough-Cut ({count})", arrow = arrow, count = count)
-            } else {
-                tlf!("{arrow} Smart Rough-Cut (Pauses / Fillers)", arrow = arrow)
-            };
-            let toggle = ui.add(egui::Button::new(RichText::new(&header_lbl).font(Tokens::semibold(11.0)).color(t.text)).frame(false));
-            app.auto.add_response("aiAdvice.roughCut.toggle", &toggle, &header_lbl);
-            if toggle.clicked() {
-                app.ai_advice.rough_cut_open = !app.ai_advice.rough_cut_open;
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let scan_lbl = if busy { tl!("Scanning…") } else { tl!("Scan Pauses") };
-                let scan = ui.add_enabled(
-                    !busy,
-                    egui::Button::new(RichText::new(scan_lbl).font(Tokens::semibold(10.5)).color(t.text))
-                        .wrap_mode(egui::TextWrapMode::Extend)
-                        .fill(t.panel_bg)
-                        .stroke(Stroke::new(1.0, t.field_border))
-                        .corner_radius(4.0),
-                );
-                app.auto.add_response("aiAdvice.roughCut.scan", &scan, scan_lbl);
-                if scan.clicked() {
-                    request_rough_cut_scan(app, ctx);
-                }
-            });
-        });
-
-        if !app.ai_advice.rough_cut_open {
-            return;
-        }
-        if let Some(err) = app.ai_advice.rough_cut_error.clone() {
-            ui.label(RichText::new(err).size(10.5).color(Color32::from_rgb(239, 68, 68)));
-        }
-        if app.ai_advice.rough_cut_regions.is_empty() {
-            if !busy {
-                ui.label(RichText::new(tl!("Click Scan Pauses to detect long breath gaps and filler words.")).size(10.5).color(t.text_dim));
-            }
-            return;
-        }
-        let enabled_count = app.ai_advice.rough_cut_regions.iter().filter(|r| r.enabled).count();
-        let saved_sec: f64 = app.ai_advice.rough_cut_regions.iter().filter(|r| r.enabled).map(|r| r.duration_sec).sum();
-        ui.horizontal(|ui| {
-            let apply_lbl = tlf!("Apply Rough-Cut ({count} · -{secs}s)", count = enabled_count, secs = format!("{saved_sec:.1}"));
-            let apply = ui.add_enabled(
-                enabled_count > 0,
-                egui::Button::new(RichText::new(&apply_lbl).font(Tokens::semibold(10.5)).color(Color32::WHITE))
-                    .wrap_mode(egui::TextWrapMode::Extend)
-                    .fill(Color32::from_rgb(220, 38, 38))
-                    .corner_radius(4.0),
-            );
-            app.auto.add_response("aiAdvice.roughCut.apply", &apply, &apply_lbl);
-            if apply.clicked() {
-                let intervals: Vec<(Tick, Tick)> = app
-                    .ai_advice
-                    .rough_cut_regions
-                    .iter()
-                    .filter(|r| r.enabled)
-                    .map(|r| (Tick::from_seconds_f64(r.start_sec), Tick::from_seconds_f64(r.end_sec)))
-                    .collect();
-                match apply_rough_cut_intervals(&mut app.session, &intervals) {
-                    Ok(removed) => {
-                        app.ai_advice.rough_cut_regions.clear();
-                        app.ui.status = tlf!("Removed {count} pause/filler regions (Ctrl+Z to undo).", count = removed);
-                    }
-                    Err(e) => app.ui.status = e,
-                }
-            }
-        });
-
-        egui::ScrollArea::vertical().id_salt("ai-advice-rough-cut-list").max_height(130.0).show(ui, |ui| {
-            let mut seek_to: Option<Tick> = None;
-            for region in &mut app.ai_advice.rough_cut_regions {
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut region.enabled, "");
-                    let tc_btn = ui.add(
-                        egui::Button::new(RichText::new(&region.timecode).font(Tokens::mono(10.0)).color(t.accent))
-                            .fill(t.panel_bg)
-                            .stroke(Stroke::new(1.0, t.separator))
-                            .corner_radius(3.0),
-                    );
-                    if tc_btn.clicked() {
-                        seek_to = Some(Tick::from_seconds_f64(region.start_sec));
-                    }
-                    ui.label(RichText::new(&region.label).size(10.5).color(t.text_dim));
-                });
-            }
-            if let Some(tk) = seek_to {
-                app.session.set_playhead(tk);
-            }
-        });
-    });
-}
-
-// ---------------------------------------------------------------------------
-// MAJI-52: One-Click I/O Auto-Populate Visuals (V2)
-// ---------------------------------------------------------------------------
-
-/// Atomically place a batch of video-only B-roll slices onto track `V2` (creating `V2` once if
-/// absent) inside a single `Ctrl+Z` undoable edit group.
-pub fn apply_auto_broll_batch(session: &mut filmcraft_engine::Session, specs: &[AutoBrollPlacementSpec]) -> Result<usize, String> {
-    if specs.is_empty() {
-        return Err(tl!("No matched shots available to place on V2.").to_owned());
-    }
-    session.active_sequence().ok_or_else(|| tl!("No active sequence.").to_owned())?;
-    let mut placed = 0usize;
-    session
-        .edit_group("Auto-Populate B-Roll on V2", |s| {
-            for spec in specs {
-                let track_arg = {
-                    let seq = s.active_sequence().ok_or_else(|| filmcraft_engine::EngineError::Other("no active sequence".into()))?;
-                    if seq.video_tracks.len() >= 2 { json!(seq.video_tracks[1].id.0) } else { json!("new") }
-                };
-                let mut params = json!({
-                    "item": spec.item_id.0,
-                    "track": track_arg,
-                    "time": spec.timeline_start.max(Tick::ZERO).0,
-                    "video": true,
-                    "audio": false,
-                });
-                if let Some(obj) = params.as_object_mut() {
-                    if spec.source_in > Tick::ZERO {
-                        obj.insert("sourceIn".into(), json!(spec.source_in.0));
-                    }
-                    if spec.duration > Tick::ZERO {
-                        obj.insert("duration".into(), json!(spec.duration.0));
-                    }
-                }
-                s.execute("timeline.place", params)?;
-                placed += 1;
-            }
-            Ok(())
-        })
-        .map_err(|e| e.to_string())?;
-    Ok(placed)
-}
-
-fn request_auto_broll_for_io(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    let Some(hook) = &app.hooks.packaging_analyze else {
-        app.ai_advice.auto_broll_error = Some(tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned());
-        return;
-    };
-    let (start, end) = if let Some(r) = RangeAnchor::current(app) {
-        (r.start, r.end)
-    } else if let Some((s, e, _)) = selected_clips_range(&app.session) {
-        (s, e)
-    } else {
-        app.ai_advice.auto_broll_error = Some(tl!("Mark In/Out (I / O) or select a clip on the timeline first.").to_owned());
-        return;
-    };
-    if end <= start {
-        app.ai_advice.auto_broll_error = Some(tl!("Invalid I/O range for Auto-Populate V2.").to_owned());
-        return;
-    }
-    let project_id = active_server_project_id(&app.session).unwrap_or_default();
-    let title = app.session.project.name.clone();
-    let start_ms = tick_to_ms(start);
-    let end_ms = tick_to_ms(end);
-    let srt = extract_range_srt(&app.session, start, end).map(|(s, _)| s).unwrap_or_default();
-    let segs = collect_range_segments(&app.session, start, end);
-    let seg_json: Vec<serde_json::Value> = segs
-        .iter()
-        .map(|s| {
-            json!({
-                "file_id": s.file_id,
-                "source_in_sec": s.source_in_sec,
-                "duration_sec": s.duration_sec,
-                "timeline_offset_sec": s.timeline_offset_sec,
-                "speed": s.speed,
-            })
-        })
-        .collect();
-    let advice_json: Vec<serde_json::Value> = app
-        .ai_advice
-        .doc
-        .as_ref()
-        .map(|d| {
-            d.sentences
-                .iter()
-                .map(|s| {
-                    json!({
-                        "start_ms": s.start_ms,
-                        "end_ms": s.end_ms,
-                        "text": s.text,
-                        "needs_action": s.needs_action,
-                        "primary_technique": s.primary_technique,
-                        "editor_action": s.editor_action,
-                        "highlight_keywords": s.highlight_keywords,
-                        "asset_search_terms": s.asset_search_terms,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let (tx, rx) = mpsc::channel();
-    let ctx_clone = ctx.clone();
-    let span_secs = (end - start).seconds().max(1.0);
-    let max_beats = (span_secs / 15.0).round().clamp(3.0, 48.0) as usize;
-    let occupied_v2: Vec<serde_json::Value> = app
-        .session
-        .active_sequence()
-        .and_then(|seq| seq.video_tracks.get(1))
-        .map(|v2| v2.items.iter().filter(|it| it.end() > start && it.start < end).map(|it| json!([it.start.seconds(), it.end().seconds()])).collect())
-        .unwrap_or_default();
-    app.ai_advice.auto_broll_error = None;
-    app.ai_advice.auto_broll_queue.clear();
-    app.ai_advice.auto_broll_failed_paths.clear();
-    app.ai_advice.auto_broll_pending = Some(rx);
-    app.ui.status = tl!("Analyzing I/O speech and matching visuals from Project AI Assets + FilmLibrary…").to_owned();
-    hook(
-        "auto-broll-io".to_owned(),
-        json!({
-            "project_id": project_id,
-            "title": title,
-            "start_ms": start_ms,
-            "end_ms": end_ms,
-            "srt": srt,
-            "segments": seg_json,
-            "advice_sentences": advice_json,
-            "occupied_v2": occupied_v2,
-            "max_beats": max_beats,
-        }),
-        Box::new(move |result| {
-            let parsed = result.and_then(|val| serde_json::from_value::<AutoBrollResponse>(val).map_err(|e| e.to_string()));
-            let _ = tx.send(parsed);
-            ctx_clone.request_repaint();
-        }),
-    );
-}
-
-fn poll_auto_broll(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    if let Some(rx) = app.ai_advice.auto_broll_pending.take() {
-        match rx.try_recv() {
-            Ok(Ok(resp)) => {
-                app.ai_advice.auto_broll_error = None;
-                app.ai_advice.auto_broll_failed_paths.clear();
-                app.ai_advice.auto_broll_queue = resp.placements.clone();
-                app.ai_advice.auto_broll_results = resp.placements;
-                app.ai_advice.auto_broll_results_open = true;
-                ctx.request_repaint();
-            }
-            Ok(Err(err)) => {
-                app.ai_advice.auto_broll_error = Some(err.clone());
-                app.ui.status = err;
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Disconnected) => {
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Empty) => {
-                app.ai_advice.auto_broll_pending = Some(rx);
-                ctx.request_repaint_after(std::time::Duration::from_millis(120));
-            }
-        }
-    }
-
-    if let Some((vpath, rx)) = app.ai_advice.auto_broll_import_pending.take() {
-        match rx.try_recv() {
-            Ok(Ok(_)) => {
-                ctx.request_repaint();
-            }
-            Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
-                app.ai_advice.auto_broll_failed_paths.insert(vpath);
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Empty) => {
-                app.ai_advice.auto_broll_import_pending = Some((vpath, rx));
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                return;
-            }
-        }
-    }
-
-    if !app.ai_advice.auto_broll_queue.is_empty() {
-        advance_auto_broll_imports_and_commit(app, ctx);
-    }
-}
-
-fn advance_auto_broll_imports_and_commit(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    let next_missing = app
-        .ai_advice
-        .auto_broll_queue
-        .iter()
-        .find(|p| {
-            !app.ai_advice.auto_broll_failed_paths.contains(&p.virtual_path)
-                && find_project_item_by_path(&app.session, &p.virtual_path).is_none()
-                && (p.proxy_path.is_empty() || find_project_item_by_path(&app.session, &p.proxy_path).is_none())
-        })
-        .cloned();
-    if let Some(missing) = next_missing {
-        if let Some(hook) = &app.hooks.import_server_media {
-            let bin = if missing.bin_category == "film_library" {
-                vec![tl!("AI Assets").to_owned(), tl!("FilmLibrary Shots").to_owned()]
-            } else {
-                bin_path_for_category(&missing.bin_category)
-            };
-            let req = crate::hooks::ServerMediaImport {
-                virtual_path: missing.virtual_path.clone(),
-                file_url: missing.file_url.clone(),
-                bytes: missing.bytes,
-                proxy_path: (!missing.proxy_path.is_empty()).then(|| missing.proxy_path.clone()),
-                proxy_url: (!missing.proxy_url.is_empty()).then(|| missing.proxy_url.clone()),
-                proxy_bytes: missing.proxy_bytes,
-                bin_path: bin,
-            };
-            let (tx, rx) = mpsc::channel();
-            let ctx_clone = ctx.clone();
-            app.ai_advice.auto_broll_import_pending = Some((missing.virtual_path, rx));
-            hook(
-                req,
-                Box::new(move |res| {
-                    let _ = tx.send(res);
-                    ctx_clone.request_repaint();
-                }),
-            );
-            return;
-        }
-        app.ai_advice.auto_broll_failed_paths.insert(missing.virtual_path);
-    }
-
-    let queue = std::mem::take(&mut app.ai_advice.auto_broll_queue);
-    let mut specs = Vec::new();
-    let mut proj_cnt = 0usize;
-    let mut lib_cnt = 0usize;
-    for p in &queue {
-        let item_id = find_project_item_by_path(&app.session, &p.virtual_path)
-            .or_else(|| (!p.proxy_path.is_empty()).then(|| find_project_item_by_path(&app.session, &p.proxy_path)).flatten());
-        if let Some(id) = item_id {
-            specs.push(AutoBrollPlacementSpec {
-                item_id: id,
-                source_in: Tick::from_seconds_f64(p.source_in_sec.max(0.0)),
-                duration: Tick::from_seconds_f64(p.duration_sec.max(1.5)),
-                timeline_start: Tick::from_seconds_f64(p.timeline_start_sec.max(0.0)),
-            });
-            if p.source_kind == "project_asset" {
-                proj_cnt += 1;
-            } else {
-                lib_cnt += 1;
-            }
-        }
-    }
-    match apply_auto_broll_batch(&mut app.session, &specs) {
-        Ok(placed) => {
-            if let Some(first) = specs.first() {
-                app.session.set_playhead(first.timeline_start);
-            }
-            app.ui.status =
-                tlf!("Placed {count} visuals on V2 ({proj} Project + {lib} FilmLibrary, Ctrl+Z to undo).", count = placed, proj = proj_cnt, lib = lib_cnt);
-        }
-        Err(err) => {
-            app.ai_advice.auto_broll_error = Some(err.clone());
-            app.ui.status = err;
-        }
-    }
-    ctx.request_repaint();
-}
-
-fn draw_auto_broll_status(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
-    let busy = app.ai_advice.auto_broll_pending.is_some() || !app.ai_advice.auto_broll_queue.is_empty();
-    let has_err = app.ai_advice.auto_broll_error.is_some();
-    let has_res = !app.ai_advice.auto_broll_results.is_empty();
-    if !busy && !has_err && !has_res {
-        return;
-    }
-    egui::Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 18))
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 185, 129, 95)))
-        .corner_radius(5.0)
-        .inner_margin(egui::Margin::symmetric(8, 5))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if busy {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    let msg = if app.ai_advice.auto_broll_pending.is_some() {
-                        tl!("Matching visuals from Project AI Assets + FilmLibrary…")
-                    } else {
-                        tl!("Importing & placing matched clips onto V2…")
-                    };
-                    ui.label(RichText::new(msg).font(Tokens::semibold(10.5)).color(t.text));
-                });
-                return;
-            }
-            if let Some(err) = app.ai_advice.auto_broll_error.clone() {
-                ui.label(RichText::new(err).size(10.5).color(Color32::from_rgb(239, 68, 68)));
-                return;
-            }
-            let open = app.ai_advice.auto_broll_results_open;
-            let count = app.ai_advice.auto_broll_results.len();
-            ui.horizontal(|ui| {
-                let arrow = if open { "-" } else { "+" };
-                let lbl = tlf!("{arrow} Auto-Populated V2 ({count} shots · Ctrl+Z undo)", arrow = arrow, count = count);
-                if ui.add(egui::Button::new(RichText::new(&lbl).font(Tokens::semibold(10.5)).color(Color32::from_rgb(16, 185, 129))).frame(false)).clicked() {
-                    app.ai_advice.auto_broll_results_open = !app.ai_advice.auto_broll_results_open;
-                }
-            });
-            if !app.ai_advice.auto_broll_results_open {
-                return;
-            }
-            let mut seek_to: Option<Tick> = None;
-            egui::ScrollArea::vertical().id_salt("ai-advice-auto-broll-list").max_height(130.0).show(ui, |ui| {
-                for p in &app.ai_advice.auto_broll_results {
-                    ui.horizontal(|ui| {
-                        let tc = ui.add(
-                            egui::Button::new(RichText::new(&p.timecode).font(Tokens::mono(10.0)).color(t.accent))
-                                .fill(t.panel_bg)
-                                .stroke(Stroke::new(1.0, t.separator))
-                                .corner_radius(3.0),
-                        );
-                        if tc.clicked() {
-                            seek_to = Some(Tick::from_seconds_f64(p.timeline_start_sec));
-                        }
-                        let src_tag = if p.source_kind == "project_asset" { tl!("Project") } else { tl!("Library") };
-                        paint_subtle_tag(
-                            ui,
-                            src_tag,
-                            if p.source_kind == "project_asset" { Color32::from_rgb(59, 130, 246) } else { Color32::from_rgb(16, 185, 129) },
-                        );
-                        let desc = format!("{} · {:.1}s", p.source_title, p.duration_sec);
-                        ui.add(egui::Label::new(RichText::new(desc).size(10.5).color(t.text_dim)).truncate());
-                    });
-                }
-            });
-            if let Some(tk) = seek_to {
-                app.session.set_playhead(tk);
-            }
-        });
-}
-
-// ---------------------------------------------------------------------------
-// MAJI-54: Xiaolin-Style Motion-Graphics Auto-Packaging (V3 + A2)
-// ---------------------------------------------------------------------------
-
-fn ensure_video_track_at(session: &mut filmcraft_engine::Session, index: usize) -> Result<u64, filmcraft_engine::EngineError> {
-    loop {
-        let len = session.active_sequence().ok_or_else(|| filmcraft_engine::EngineError::Other("no active sequence".into()))?.video_tracks.len();
-        if len > index {
-            let seq = session.active_sequence().ok_or_else(|| filmcraft_engine::EngineError::Other("no active sequence".into()))?;
-            return Ok(seq.video_tracks[index].id.0);
-        }
-        session.execute("timeline.addTracks", json!({"video": 1, "audio": 0}))?;
-    }
-}
-
-fn ensure_audio_track_at(session: &mut filmcraft_engine::Session, index: usize) -> Result<u64, filmcraft_engine::EngineError> {
-    loop {
-        let len = session.active_sequence().ok_or_else(|| filmcraft_engine::EngineError::Other("no active sequence".into()))?.audio_tracks.len();
-        if len > index {
-            let seq = session.active_sequence().ok_or_else(|| filmcraft_engine::EngineError::Other("no active sequence".into()))?;
-            return Ok(seq.audio_tracks[index].id.0);
-        }
-        session.execute("timeline.addTracks", json!({"video": 0, "audio": 1}))?;
-    }
-}
-
-fn apply_floating_packaging_keyframes(
-    session: &mut filmcraft_engine::Session,
-    clip_id: u64,
-    spec: &AutoPackagePlacementSpec,
-) -> Result<(), filmcraft_engine::EngineError> {
-    let t0 = spec.timeline_start.max(Tick::ZERO);
-    let dur = spec.duration.max(Tick::from_seconds_f64(1.2));
-    let t_end = t0 + dur;
-    let in_dur = Tick::from_seconds_f64(0.28).min(Tick(dur.0 / 4));
-    let out_dur = Tick::from_seconds_f64(0.24).min(Tick(dur.0 / 4));
-    let t_in = t0 + in_dur;
-    let t_out = (t_end - out_dur).max(t_in);
-
-    for (tk, x, y) in [(t0, spec.enter_x, spec.enter_y), (t_in, spec.pos_x, spec.pos_y), (t_out, spec.pos_x, spec.pos_y), (t_end, spec.enter_x, spec.enter_y)] {
-        session
-            .execute("effects.setParam", json!({"clip": clip_id, "effect": "motion", "param": "position", "value": [x, y], "time": tk.0, "keyframe": true}))?;
-    }
-    for (tk, op) in [(t0, 0.0_f64), (t_in, 100.0_f64), (t_out, 100.0_f64), (t_end, 0.0_f64)] {
-        session.execute("effects.setParam", json!({"clip": clip_id, "effect": "opacity", "param": "opacity", "value": op, "time": tk.0, "keyframe": true}))?;
-    }
-    Ok(())
-}
-
-/// Atomically place a batch of rendered Xiaolin packaging motion-graphics clips onto V3
-/// (with Motion slide-in/out + Opacity keyframes for floating overlays) and entry-aligned SFX
-/// onto A2 inside a single `Ctrl+Z` undoable edit group.
-pub fn apply_auto_packaging_batch(session: &mut filmcraft_engine::Session, specs: &[AutoPackagePlacementSpec]) -> Result<(usize, usize), String> {
-    if specs.is_empty() {
-        return Err(tl!("No rendered packaging clips available to place on V3.").to_owned());
-    }
-    session.active_sequence().ok_or_else(|| tl!("No active sequence.").to_owned())?;
-    let mut v3_placed = 0usize;
-    let mut a2_placed = 0usize;
-    session
-        .edit_group("Auto-Package Motion Graphics on V3+A2", |s| {
-            let v3_id = ensure_video_track_at(s, 2)?;
-            let needs_sfx = specs.iter().any(|sp| sp.sfx_item_id.is_some());
-            let a2_id = if needs_sfx { Some(ensure_audio_track_at(s, 1)?) } else { None };
-            for spec in specs {
-                let mut params = json!({
-                    "item": spec.item_id.0,
-                    "track": v3_id,
-                    "time": spec.timeline_start.max(Tick::ZERO).0,
-                    "video": true,
-                    "audio": false,
-                });
-                if let Some(obj) = params.as_object_mut()
-                    && spec.duration > Tick::ZERO
-                {
-                    obj.insert("duration".into(), json!(spec.duration.0));
-                }
-                let res = s.execute("timeline.place", params)?;
-                v3_placed += 1;
-                if spec.floating
-                    && let Some(clip_id) = res.get("clips").and_then(|c| c.as_array()).and_then(|arr| arr.first()).and_then(|v| v.as_u64())
-                {
-                    apply_floating_packaging_keyframes(s, clip_id, spec)?;
-                }
-                if let (Some(sfx_id), Some(audio_track)) = (spec.sfx_item_id, a2_id) {
-                    s.execute(
-                        "timeline.place",
-                        json!({
-                            "item": sfx_id.0,
-                            "audioTrack": audio_track,
-                            "time": spec.timeline_start.max(Tick::ZERO).0,
-                            "video": false,
-                            "audio": true,
-                        }),
-                    )?;
-                    a2_placed += 1;
-                }
-            }
-            Ok(())
-        })
-        .map_err(|e| e.to_string())?;
-    Ok((v3_placed, a2_placed))
-}
-
-fn collect_occupied_track_intervals(session: &filmcraft_engine::Session, track_idx: usize, start: Tick, end: Tick) -> Vec<serde_json::Value> {
-    session
-        .active_sequence()
-        .and_then(|seq| seq.video_tracks.get(track_idx))
-        .map(|tr| tr.items.iter().filter(|it| it.end() > start && it.start < end).map(|it| json!([it.start.seconds(), it.end().seconds()])).collect())
-        .unwrap_or_default()
-}
-
-fn request_auto_package_for_io(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    let Some(hook) = &app.hooks.packaging_analyze else {
-        app.ai_advice.auto_pkg_error = Some(tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned());
-        return;
-    };
-    let (start, end) = if let Some(r) = RangeAnchor::current(app) {
-        (r.start, r.end)
-    } else if let Some((s, e, _)) = selected_clips_range(&app.session) {
-        (s, e)
-    } else {
-        app.ai_advice.auto_pkg_error = Some(tl!("Mark In/Out (I / O) or select a clip on the timeline first.").to_owned());
-        return;
-    };
-    if end <= start {
-        app.ai_advice.auto_pkg_error = Some(tl!("Invalid I/O range for Auto-Package V3.").to_owned());
-        return;
-    }
-    let project_id = active_server_project_id(&app.session).unwrap_or_default();
-    let title = app.session.project.name.clone();
-    let start_ms = tick_to_ms(start);
-    let end_ms = tick_to_ms(end);
-    let srt = extract_range_srt(&app.session, start, end).map(|(s, _)| s).unwrap_or_default();
-    let seg_json: Vec<serde_json::Value> = collect_range_segments(&app.session, start, end)
-        .into_iter()
-        .map(|s| json!({"file_id": s.file_id, "source_in_sec": s.source_in_sec, "duration_sec": s.duration_sec, "timeline_offset_sec": s.timeline_offset_sec, "speed": s.speed}))
-        .collect();
-    let advice_json: Vec<serde_json::Value> = app
-        .ai_advice
-        .doc
-        .as_ref()
-        .map(|d| d.sentences.iter().map(|s| json!({"start_ms": s.start_ms, "end_ms": s.end_ms, "text": s.text, "technique": s.primary_technique})).collect())
-        .unwrap_or_default();
-    let occupied_v2 = collect_occupied_track_intervals(&app.session, 1, start, end);
-    let occupied_v3 = collect_occupied_track_intervals(&app.session, 2, start, end);
-    let style_id = app.ai_advice.pkg_style.id().to_owned();
-
-    let (tx, rx) = mpsc::channel();
-    let ctx_clone = ctx.clone();
-    app.ai_advice.auto_pkg_error = None;
-    app.ai_advice.auto_pkg_queue.clear();
-    app.ai_advice.auto_pkg_failed_paths.clear();
-    app.ai_advice.auto_pkg_pending = Some(rx);
-    app.ui.status = tl!("Analyzing Xiaolin packaging blueprint & rendering motion graphics…").to_owned();
-    hook(
-        "auto-package-io".to_owned(),
-        json!({
-            "project_id": project_id,
-            "title": title,
-            "start_ms": start_ms,
-            "end_ms": end_ms,
-            "style_id": style_id,
-            "srt": srt,
-            "segments": seg_json,
-            "advice_sentences": advice_json,
-            "occupied_v2": occupied_v2,
-            "occupied_v3": occupied_v3,
-        }),
-        Box::new(move |result| {
-            let parsed = result.and_then(|val| serde_json::from_value::<AutoPackageResponse>(val).map_err(|e| e.to_string()));
-            let _ = tx.send(parsed);
-            ctx_clone.request_repaint();
-        }),
-    );
-}
-
-fn poll_auto_package(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    if let Some(rx) = app.ai_advice.auto_pkg_pending.take() {
-        match rx.try_recv() {
-            Ok(Ok(resp)) => {
-                if !resp.ok && !resp.error.is_empty() {
-                    app.ai_advice.auto_pkg_error = Some(resp.error.clone());
-                    app.ui.status = resp.error;
-                } else if resp.placements.is_empty() {
-                    let msg = if resp.message.is_empty() { tl!("No new V3 packaging cues needed in this I/O range.").to_owned() } else { resp.message };
-                    app.ai_advice.auto_pkg_error = Some(msg.clone());
-                    app.ui.status = msg;
-                } else {
-                    app.ai_advice.auto_pkg_error = None;
-                    app.ai_advice.auto_pkg_failed_paths.clear();
-                    app.ai_advice.auto_pkg_queue = resp.placements.clone();
-                    app.ai_advice.auto_pkg_results = resp.placements;
-                    app.ai_advice.auto_pkg_results_open = true;
-                }
-                ctx.request_repaint();
-            }
-            Ok(Err(err)) => {
-                app.ai_advice.auto_pkg_error = Some(err.clone());
-                app.ui.status = err;
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Disconnected) => {
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Empty) => {
-                app.ai_advice.auto_pkg_pending = Some(rx);
-                ctx.request_repaint_after(std::time::Duration::from_millis(120));
-            }
-        }
-    }
-
-    if let Some((vpath, rx)) = app.ai_advice.auto_pkg_import_pending.take() {
-        match rx.try_recv() {
-            Ok(Ok(_)) => {
-                ctx.request_repaint();
-            }
-            Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
-                app.ai_advice.auto_pkg_failed_paths.insert(vpath);
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Empty) => {
-                app.ai_advice.auto_pkg_import_pending = Some((vpath, rx));
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                return;
-            }
-        }
-    }
-
-    if !app.ai_advice.auto_pkg_queue.is_empty() {
-        advance_auto_package_imports_and_commit(app, ctx);
-    }
-}
-
-fn next_missing_package_media(app: &FilmcraftApp) -> Option<(String, String, u64, Vec<String>)> {
-    for p in &app.ai_advice.auto_pkg_queue {
-        if !p.virtual_path.is_empty()
-            && !app.ai_advice.auto_pkg_failed_paths.contains(&p.virtual_path)
-            && find_project_item_by_path(&app.session, &p.virtual_path).is_none()
-        {
-            return Some((p.virtual_path.clone(), p.url.clone(), p.size, vec![tl!("AI Assets").to_owned(), tl!("AI Packaging").to_owned()]));
-        }
-        if !p.sfx_virtual_path.is_empty()
-            && !app.ai_advice.auto_pkg_failed_paths.contains(&p.sfx_virtual_path)
-            && find_project_item_by_path(&app.session, &p.sfx_virtual_path).is_none()
-        {
-            return Some((p.sfx_virtual_path.clone(), p.sfx_url.clone(), 0, vec![tl!("AI Assets").to_owned(), tl!("AI SFX").to_owned()]));
-        }
-    }
-    None
-}
-
-fn advance_auto_package_imports_and_commit(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    if let Some((vpath, url, bytes, bin)) = next_missing_package_media(app) {
-        if let Some(hook) = &app.hooks.import_server_media {
-            let req = crate::hooks::ServerMediaImport {
-                virtual_path: vpath.clone(),
-                file_url: url,
-                bytes,
-                proxy_path: None,
-                proxy_url: None,
-                proxy_bytes: 0,
-                bin_path: bin,
-            };
-            let (tx, rx) = mpsc::channel();
-            let ctx_clone = ctx.clone();
-            app.ai_advice.auto_pkg_import_pending = Some((vpath, rx));
-            hook(
-                req,
-                Box::new(move |res| {
-                    let _ = tx.send(res);
-                    ctx_clone.request_repaint();
-                }),
-            );
-            return;
-        }
-        app.ai_advice.auto_pkg_failed_paths.insert(vpath);
-    }
-
-    let queue = std::mem::take(&mut app.ai_advice.auto_pkg_queue);
-    let mut specs = Vec::new();
-    for p in &queue {
-        if let Some(id) = find_project_item_by_path(&app.session, &p.virtual_path) {
-            let sfx_id = (!p.sfx_virtual_path.is_empty()).then(|| find_project_item_by_path(&app.session, &p.sfx_virtual_path)).flatten();
-            specs.push(AutoPackagePlacementSpec {
-                item_id: id,
-                timeline_start: Tick::from_seconds_f64(p.timeline_start_sec.max(0.0)),
-                duration: Tick::from_seconds_f64(p.duration_sec.max(1.5)),
-                floating: p.layout_mode != "fullscreen",
-                pos_x: p.pos_x,
-                pos_y: p.pos_y,
-                enter_x: p.enter_x,
-                enter_y: p.enter_y,
-                sfx_item_id: sfx_id,
-            });
-        }
-    }
-    match apply_auto_packaging_batch(&mut app.session, &specs) {
-        Ok((v3_cnt, a2_cnt)) => {
-            if let Some(first) = specs.first() {
-                app.session.set_playhead(first.timeline_start);
-            }
-            app.ui.status = tlf!("Placed {v3} motion-graphics packaging clips on V3 + {a2} synced SFX on A2 (Ctrl+Z to undo).", v3 = v3_cnt, a2 = a2_cnt);
-        }
-        Err(err) => {
-            app.ai_advice.auto_pkg_error = Some(err.clone());
-            app.ui.status = err;
-        }
-    }
-    ctx.request_repaint();
-}
-
-fn format_short_tc(sec: f64) -> String {
-    let total = sec.max(0.0).round() as u64;
-    format!("{:02}:{:02}", total / 60, total % 60)
-}
-
-fn draw_auto_package_status(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
-    let busy = app.ai_advice.auto_pkg_pending.is_some() || !app.ai_advice.auto_pkg_queue.is_empty();
-    let has_err = app.ai_advice.auto_pkg_error.is_some();
-    let has_res = !app.ai_advice.auto_pkg_results.is_empty();
-    if !busy && !has_err && !has_res {
-        return;
-    }
-    egui::Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(139, 92, 246, 18))
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(139, 92, 246, 95)))
-        .corner_radius(5.0)
-        .inner_margin(egui::Margin::symmetric(8, 5))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if busy {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    let msg = if app.ai_advice.auto_pkg_pending.is_some() {
-                        tl!("Rendering Xiaolin motion-graphics packaging clips…")
-                    } else {
-                        tl!("Importing & placing packaging clips onto V3 + A2…")
-                    };
-                    ui.label(RichText::new(msg).font(Tokens::semibold(10.5)).color(t.text));
-                });
-                return;
-            }
-            if let Some(err) = app.ai_advice.auto_pkg_error.clone() {
-                ui.label(RichText::new(err).size(10.5).color(Color32::from_rgb(239, 68, 68)));
-                return;
-            }
-            let open = app.ai_advice.auto_pkg_results_open;
-            let count = app.ai_advice.auto_pkg_results.len();
-            ui.horizontal(|ui| {
-                let arrow = if open { "-" } else { "+" };
-                let lbl = tlf!("{arrow} Auto-Packaged V3+A2 ({count} motion graphics · Ctrl+Z undo)", arrow = arrow, count = count);
-                if ui.add(egui::Button::new(RichText::new(&lbl).font(Tokens::semibold(10.5)).color(Color32::from_rgb(167, 139, 250))).frame(false)).clicked() {
-                    app.ai_advice.auto_pkg_results_open = !app.ai_advice.auto_pkg_results_open;
-                }
-            });
-            if !app.ai_advice.auto_pkg_results_open {
-                return;
-            }
-            let mut seek_to: Option<Tick> = None;
-            egui::ScrollArea::vertical().id_salt("ai-advice-auto-pkg-list").max_height(150.0).show(ui, |ui| {
-                for p in &app.ai_advice.auto_pkg_results {
-                    ui.horizontal(|ui| {
-                        let tc_str = format_short_tc(p.timeline_start_sec);
-                        let tc = ui.add(
-                            egui::Button::new(RichText::new(&tc_str).font(Tokens::mono(10.0)).color(t.accent))
-                                .fill(t.panel_bg)
-                                .stroke(Stroke::new(1.0, t.separator))
-                                .corner_radius(3.0),
-                        );
-                        if tc.clicked() {
-                            seek_to = Some(Tick::from_seconds_f64(p.timeline_start_sec));
-                        }
-                        let badge_col = match p.template.as_str() {
-                            "side_card" => Color32::from_rgb(56, 189, 248),
-                            "kinetic_callout" => Color32::from_rgb(245, 158, 11),
-                            "data_metric" => Color32::from_rgb(239, 68, 68),
-                            "dual_compare" => Color32::from_rgb(168, 85, 247),
-                            "quote_card" => Color32::from_rgb(16, 185, 129),
-                            _ => Color32::from_rgb(99, 102, 241),
-                        };
-                        paint_subtle_tag(ui, &p.template_label, badge_col);
-                        let desc = if p.reference_shot_name.is_empty() {
-                            format!("{} · {:.1}s", p.summary, p.duration_sec)
-                        } else {
-                            format!("{} · {:.1}s · {}", p.summary, p.duration_sec, p.reference_shot_name)
-                        };
-                        ui.add(egui::Label::new(RichText::new(desc).size(10.5).color(t.text_dim)).truncate());
-                    });
-                }
-            });
-            if let Some(tk) = seek_to {
-                app.session.set_playhead(tk);
-            }
-        });
 }
 
 #[cfg(test)]
@@ -8703,7 +6407,7 @@ mod tests {
     }
 
     #[test]
-    fn deserializes_api_contract_response_and_adds_colored_markers() {
+    fn deserializes_api_contract_response() {
         let payload = json!({
             "analysis_id": "20260417-demo",
             "title": "Demo",
@@ -8757,40 +6461,6 @@ mod tests {
         let doc: AnalysisDoc = serde_json::from_value(payload).unwrap();
         assert_eq!(doc.sentences.len(), 2);
         assert_eq!(doc.editor_checklists.punch_in_cues.len(), 1);
-
-        let mut session = test_session();
-        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
-        let added = add_sentence_marker(&mut session, &doc.sentences[0], ms_to_tick(2000), ms_to_tick(5000)).unwrap();
-        assert!(added);
-        // Re-adding the same AI marker at the same timestamp skips duplicates.
-        let added_again = add_sentence_marker(&mut session, &doc.sentences[0], ms_to_tick(2000), ms_to_tick(5000)).unwrap();
-        assert!(!added_again);
-        let seq = session.active_sequence().unwrap();
-        assert_eq!(seq.markers.len(), 1);
-        assert_eq!(seq.markers[0].author, MARKER_AUTHOR);
-        assert_eq!(seq.markers[0].custom_color.map(|c| c.hex()), Some("#F59E0B".to_owned()));
-        assert!(seq.markers[0].duration > Tick::ZERO);
-    }
-
-    #[test]
-    fn apply_host_punch_in_splits_clip_sets_scale_120_and_undoes_cleanly() {
-        let mut session = test_session();
-        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
-        let matte = session.execute("file.newColorMatte", json!({"name": "Host", "color": "#223344"})).unwrap()["item"].as_u64().unwrap();
-        session.execute("timeline.place", json!({"item": matte, "track": "V1", "time": 0, "duration": Tick::from_seconds_f64(10.0).0})).unwrap();
-
-        apply_host_punch_in(&mut session, Tick::from_seconds_f64(2.0), Tick::from_seconds_f64(5.0)).unwrap();
-        let seq = session.active_sequence().unwrap();
-        let items = &seq.video_tracks[0].items;
-        assert_eq!(items.len(), 3, "clip should split into before, punch-in segment, and after");
-        let mid_clip = &items[1];
-        let scale = mid_clip.effects.iter().find(|e| e.effect == "motion").and_then(|e| e.param("scale")).map(|p| p.value.clone());
-        assert_eq!(scale, Some(filmcraft_project::ParamValue::Float(120.0)));
-
-        // Single undo reverts both cuts and scale.
-        assert!(session.undo().is_some());
-        let seq_after_undo = session.active_sequence().unwrap();
-        assert_eq!(seq_after_undo.video_tracks[0].items.len(), 1);
     }
 
     #[test]
@@ -8938,78 +6608,6 @@ mod tests {
     }
 
     #[test]
-    fn selected_clip_units_keeps_non_contiguous_multi_selection_separate() {
-        let mut session = test_session();
-        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
-        let host_id = session.execute("file.newColorMatte", json!({"name": "host.mp4", "color": "#223344"})).unwrap()["item"].as_u64().unwrap();
-        session.execute("timeline.place", json!({"item": host_id, "track": "V1", "time": 0, "duration": Tick::from_seconds_f64(30.0).0})).unwrap();
-        {
-            let proj = std::sync::Arc::make_mut(&mut session.project);
-            if let Some(item) = proj.items.get_mut(&ItemId(host_id))
-                && let ItemKind::Media(clip) = &mut item.kind
-            {
-                clip.media = MediaRef::File { path: "/server-files/20261208-000000-multi/host.mp4".into() };
-            }
-        }
-        let v1_id = session.active_sequence().unwrap().video_tracks[0].id;
-        let c0 = session.active_sequence().unwrap().video_tracks[0].items[0].id;
-        session.execute("timeline.razor", json!({"time": Tick::from_seconds_f64(10.0).0, "track": v1_id.0, "clip": c0.0})).unwrap();
-        let c1 = session.active_sequence().unwrap().video_tracks[0].items[1].id;
-        session.execute("timeline.razor", json!({"time": Tick::from_seconds_f64(20.0).0, "track": v1_id.0, "clip": c1.0})).unwrap();
-
-        let items = &session.active_sequence().unwrap().video_tracks[0].items;
-        let first_id = items[0].id;
-        let (first_start, first_end) = (items[0].start, items[0].end());
-        let third_id = items[2].id;
-        let (third_start, third_end) = (items[2].start, items[2].end());
-        // Multi-select fragment #1 [0..10s] and fragment #3 [20..end], intentionally skipping #2 [10..20s].
-        session.execute("timeline.select", json!({"clips": [third_id.0, first_id.0]})).unwrap();
-
-        let units = selected_clip_units(&session);
-        assert_eq!(units.len(), 2, "two non-contiguous selected fragments must remain separate");
-        assert_eq!((units[0].start, units[0].end), (first_start, first_end));
-        assert_eq!((units[1].start, units[1].end), (third_start, third_end));
-        assert!(units[1].start > units[0].end, "unselected middle fragment must not be merged");
-
-        let segs0 = collect_segments_for_clip_unit(&session, &units[0]);
-        let segs1 = collect_segments_for_clip_unit(&session, &units[1]);
-        assert_eq!(segs0.len(), 1);
-        assert_eq!(segs1.len(), 1);
-        assert!((segs0[0].source_in_sec - first_start.seconds()).abs() < 1e-2);
-        assert!((segs0[0].duration_sec - (first_end - first_start).seconds()).abs() < 1e-2);
-        assert!((segs1[0].source_in_sec - third_start.seconds()).abs() < 1e-2);
-        assert!((segs1[0].duration_sec - (third_end - third_start).seconds()).abs() < 1e-2);
-
-        let doc: ClipAssetSearchDoc = serde_json::from_value(json!({
-            "title": "Demo",
-            "film_library_online": true,
-            "film_library_url": "http://127.0.0.1:8765",
-            "film_library_count": 31,
-            "total_clips": 2,
-            "total_shots": 1,
-            "clips": [{
-                "clip_index": 1,
-                "label": "host.mp4",
-                "start_ms": 0,
-                "end_ms": 10000,
-                "start_tc": "00:00:00:00",
-                "end_tc": "00:00:10:00",
-                "topic": "细胞分裂",
-                "shots": [{
-                    "shot_id": "s1",
-                    "film": "BBC Cell",
-                    "timecode": "00:10 – 00:16",
-                    "duration_sec": 6.0,
-                    "score": 0.91
-                }]
-            }]
-        }))
-        .unwrap();
-        assert_eq!(doc.total_clips, 2);
-        assert_eq!(doc.clips[0].shots[0].film, "BBC Cell");
-    }
-
-    #[test]
     fn subtle_tags_wrap_whole_pills_without_vertical_single_char_explosion() {
         let ctx = egui::Context::default();
         let mut total_height = 0.0_f32;
@@ -9125,44 +6723,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_rough_cut_intervals_extracts_right_to_left_and_undoes_cleanly() {
-        let mut session = test_session();
-        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
-        let clip_id =
-            session.execute("file.newColorMatte", json!({"name": "Host.mp4", "color": "#112233", "seconds": 20.0})).unwrap()["item"].as_u64().unwrap();
-        session.execute("timeline.place", json!({"item": clip_id, "track": "V1", "time": 0})).unwrap();
-        let before_end = session.active_sequence().unwrap().video_tracks[0].items.iter().map(|i| i.end().seconds()).fold(0.0_f64, f64::max);
-        assert!((before_end - 20.0).abs() < 0.2);
-
-        let removed = apply_rough_cut_intervals(
-            &mut session,
-            &[(Tick::from_seconds_f64(2.0), Tick::from_seconds_f64(4.0)), (Tick::from_seconds_f64(10.0), Tick::from_seconds_f64(13.0))],
-        )
-        .unwrap();
-        assert_eq!(removed, 2);
-        let after_end = session.active_sequence().unwrap().video_tracks[0].items.iter().map(|i| i.end().seconds()).fold(0.0_f64, f64::max);
-        assert!(after_end < before_end - 4.0, "expected ~5s ripple-extracted, got before={before_end} after={after_end}");
-
-        assert!(session.undo().is_some());
-        let restored_end = session.active_sequence().unwrap().video_tracks[0].items.iter().map(|i| i.end().seconds()).fold(0.0_f64, f64::max);
-        assert!((restored_end - before_end).abs() < 0.2);
-    }
-
-    #[test]
-    fn apply_title_card_clip_creates_graphic_and_undoes_cleanly() {
-        let mut session = test_session();
-        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
-        let clip_id = apply_title_card_clip(&mut session, "数字永生 · 核心分歧", Tick::from_seconds_f64(3.0), Tick::from_seconds_f64(6.0)).unwrap();
-        assert!(clip_id > 0);
-        let has_clip = session.active_sequence().unwrap().video_tracks.iter().flat_map(|t| t.items.iter()).any(|it| it.id.0 == clip_id);
-        assert!(has_clip);
-
-        assert!(session.undo().is_some());
-        let still_there = session.active_sequence().unwrap().video_tracks.iter().flat_map(|t| t.items.iter()).any(|it| it.id.0 == clip_id);
-        assert!(!still_there);
-    }
-
-    #[test]
     fn missing_imported_cards_for_bin_sync_finds_cards_missing_from_media_bin() {
         let session = test_session();
         let mut plan = SourcePlanDoc::default();
@@ -9181,96 +6741,6 @@ mod tests {
 
         attempted.insert("/server-files/her-id/Her.2013.mp4".into());
         assert!(missing_imported_cards_for_bin_sync(&session, &plan, &attempted).is_empty());
-    }
-
-    #[test]
-    fn apply_auto_broll_batch_places_multiple_v2_clips_in_one_undo_group() {
-        let mut session = test_session();
-        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
-        let m1 = session.execute("file.newColorMatte", json!({"name": "Her.mp4", "color": "#aa4422", "seconds": 30.0})).unwrap()["item"].as_u64().unwrap();
-        let m2 = session.execute("file.newColorMatte", json!({"name": "Shot2.mp4", "color": "#2244aa", "seconds": 10.0})).unwrap()["item"].as_u64().unwrap();
-        let specs = vec![
-            AutoBrollPlacementSpec {
-                item_id: ItemId(m1),
-                source_in: Tick::from_seconds_f64(4.0),
-                duration: Tick::from_seconds_f64(4.5),
-                timeline_start: Tick::from_seconds_f64(2.0),
-            },
-            AutoBrollPlacementSpec {
-                item_id: ItemId(m2),
-                source_in: Tick::ZERO,
-                duration: Tick::from_seconds_f64(4.0),
-                timeline_start: Tick::from_seconds_f64(10.0),
-            },
-            AutoBrollPlacementSpec {
-                item_id: ItemId(m1),
-                source_in: Tick::from_seconds_f64(12.0),
-                duration: Tick::from_seconds_f64(5.0),
-                timeline_start: Tick::from_seconds_f64(18.0),
-            },
-        ];
-        let placed = apply_auto_broll_batch(&mut session, &specs).unwrap();
-        assert_eq!(placed, 3);
-        let seq = session.active_sequence().unwrap();
-        assert_eq!(seq.video_tracks[1].items.len(), 3, "all 3 shots must land on V2");
-        assert!(seq.audio_tracks.iter().all(|tr| tr.items.is_empty()), "auto-broll must be video-only");
-
-        // Single Ctrl+Z removes all 3 clips together
-        assert!(session.undo().is_some());
-        assert!(session.active_sequence().unwrap().video_tracks.get(1).is_none_or(|tr| tr.items.is_empty()));
-    }
-
-    #[test]
-    fn apply_auto_packaging_batch_places_v3_with_motion_keyframes_and_a2_sfx_in_one_undo_group() {
-        let mut session = test_session();
-        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
-        let side_card =
-            session.execute("file.newColorMatte", json!({"name": "pkg_side_card.mp4", "color": "#152038", "seconds": 4.5})).unwrap()["item"].as_u64().unwrap();
-        let data_card = session.execute("file.newColorMatte", json!({"name": "pkg_data_metric.mp4", "color": "#0b1120", "seconds": 4.0})).unwrap()["item"]
-            .as_u64()
-            .unwrap();
-        let specs = vec![
-            AutoPackagePlacementSpec {
-                item_id: ItemId(side_card),
-                timeline_start: Tick::from_seconds_f64(4.0),
-                duration: Tick::from_seconds_f64(4.2),
-                floating: true,
-                pos_x: 1560.0,
-                pos_y: 520.0,
-                enter_x: 2260.0,
-                enter_y: 520.0,
-                sfx_item_id: None,
-            },
-            AutoPackagePlacementSpec {
-                item_id: ItemId(data_card),
-                timeline_start: Tick::from_seconds_f64(14.0),
-                duration: Tick::from_seconds_f64(4.0),
-                floating: false,
-                pos_x: 960.0,
-                pos_y: 540.0,
-                enter_x: 960.0,
-                enter_y: 540.0,
-                sfx_item_id: None,
-            },
-        ];
-        let (v3_cnt, a2_cnt) = apply_auto_packaging_batch(&mut session, &specs).unwrap();
-        assert_eq!(v3_cnt, 2);
-        assert_eq!(a2_cnt, 0);
-        let seq = session.active_sequence().unwrap();
-        assert!(seq.video_tracks.len() >= 3, "V3 track must exist");
-        assert_eq!(seq.video_tracks[2].items.len(), 2, "both packaging clips must land on V3");
-        let floating_clip = &seq.video_tracks[2].items[0];
-        let pos_kfs = floating_clip.effect("motion").and_then(|e| e.param("position")).map(|p| p.keyframes.len()).unwrap_or(0);
-        assert_eq!(pos_kfs, 4, "floating side card must have 4 slide-in/slide-out Motion position keyframes");
-        let op_kfs = floating_clip.effect("opacity").and_then(|e| e.param("opacity")).map(|p| p.keyframes.len()).unwrap_or(0);
-        assert_eq!(op_kfs, 4, "floating side card must have 4 fade-in/fade-out Opacity keyframes");
-        let fullscreen_clip = &seq.video_tracks[2].items[1];
-        let full_pos_kfs = fullscreen_clip.effect("motion").and_then(|e| e.param("position")).map(|p| p.keyframes.len()).unwrap_or(0);
-        assert_eq!(full_pos_kfs, 0, "fullscreen MG clip should stay centered without position slide keyframes");
-
-        // Single Ctrl+Z removes both V3 clips cleanly
-        assert!(session.undo().is_some());
-        assert!(session.active_sequence().unwrap().video_tracks.get(2).is_none_or(|tr| tr.items.is_empty()));
     }
 
     #[test]

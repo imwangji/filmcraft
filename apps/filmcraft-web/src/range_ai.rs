@@ -49,10 +49,6 @@ async fn request_packaging_analyzer(endpoint: &str, body: Value, language: Langu
         "source-ingest-status" => "/api/v1/packaging-analyzer/source-ingest-status",
         "source-promote-library" => "/api/v1/packaging-analyzer/source-promote-library",
         "source-locate-clips" => "/api/v1/packaging-analyzer/source-locate-clips",
-        "rough-cut-plan" => "/api/v1/packaging-analyzer/rough-cut-plan",
-        "auto-broll-io" => "/api/v1/packaging-analyzer/auto-broll-io",
-        "auto-package-io" => "/api/v1/packaging-analyzer/auto-package-io",
-        "sfx-generate" => "/api/v1/packaging-analyzer/sfx-generate",
         "storage-overview" => "/api/v1/packaging-analyzer/storage-overview",
         "storage-cleanup" => "/api/v1/packaging-analyzer/storage-cleanup",
         "ia-search" => "/api/v1/packaging-analyzer/ia-search",
@@ -77,7 +73,6 @@ async fn request_packaging_analyzer(endpoint: &str, body: Value, language: Langu
         "media-download" => "/api/v1/packaging-analyzer/media-download",
         "media-downloads" => "/api/v1/packaging-analyzer/media-downloads",
         "media-cookies" => "/api/v1/packaging-analyzer/media-cookies",
-        "search-clip-assets" => "/api/v1/packaging-analyzer/search-clip-assets",
         _ => return Err(JsValue::from_str(language.tr("Invalid AI packaging analyzer endpoint."))),
     };
     let window = web_sys::window().ok_or_else(|| JsValue::from_str(language.tr("Browser window unavailable")))?;

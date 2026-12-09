@@ -3897,7 +3897,7 @@
 	AI editing advice ready: {count} sentences ({action} need packaging).	2 号 AI 包装方案已就绪：共 {count} 句，其中 {action} 句需包装。
 	AI packaging analyzer request stopped unexpectedly.	AI 包装分析请求意外中断。
 	Analyzing editing & packaging suggestions…	正在分析剪辑与包装建议…
-	Calling local AI packaging analyzer (127.0.0.1:8766).	正在调用本机 AI 剪辑与包装分析服务（127.0.0.1:8766）。
+	Calling 2号 AI Packaging System (127.0.0.1:8770).	正在调用 2 号 AI 包装系统（127.0.0.1:8770）。
 	Analyze I/O Range	重新分析当前 I/O
 	Hide Script	收起口播稿
 	Edit Script	编辑口播稿
@@ -3957,9 +3957,11 @@
 	Invalid sentence time range for punch-in.	该句时间范围无效，无法应用推近放大。
 	No unlocked video clip found at this sentence's time range.	该句时间点上没有可编辑的视频片段。
 	Invalid AI packaging analyzer endpoint.	无效的 AI 包装分析接口地址。
-	Extracting range audio on server and transcribing speech…	正在按时间戳从服务端原片提取音频、识别口播并生成剪辑建议…
-	No clips or captions found in the selected In/Out range. Place media on the timeline or paste script / SRT below.	当前 I/O 区间内没有可分析的素材或字幕，请先将素材放到时间线上，或在下方粘贴口播稿 / SRT。
-	Server-side range audio transcription is available in the MAJI TV web server edition. Please paste script or SRT below.	按时间戳自动识别原片口播需连接 MAJI TV 服务端；桌面离线模式请先转写或直接粘贴口播稿 / SRT。
+	Extracting range audio on server and transcribing speech…	正在从服务端原片提取音频、识别口播并请求 2 号 AI 包装系统…
+	No clips or captions found in the selected In/Out range.	当前 I/O 区间内没有可分析的素材或字幕。
+	No captions or server media found in the selected clip.	当前选中片段没有可分析的字幕或服务端素材。
+	Server-side range audio transcription is available in the MAJI TV web server edition.	按时间戳自动识别原片口播需连接 MAJI TV 服务端。
+	Right-click any clip on the timeline (or mark In / Out with I / O) and choose AI Editing Advice.	右键点击时间线上的任意片段（或按 I / O 标记区间后右键），选择「分析包装方案」，即可对接 2 号 AI 包装系统。
 	Analyze I/O	分析包装方案
 	Sync Markers	同步标记
 	Export .md	导出 .md

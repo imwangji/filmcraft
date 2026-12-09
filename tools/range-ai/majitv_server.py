@@ -15,15 +15,11 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 import agent_mcp_bridge
-import clip_asset_search
+import clip_locator
 import gateway
 import media_downloader
 import media_integrations
-import auto_broll
-import clip_locator
 import openlist_bridge
-import packaging_renderer
-import rough_cut
 import project_media_ingest
 import range_transcribe
 import source_planner
@@ -704,70 +700,6 @@ class Handler(SimpleHTTPRequestHandler):
                 raise gateway.Failure(str(err), 400) from None
             return self.json(result)
 
-        if sub == "/rough-cut-plan" and self.command == "POST":
-            parsed = self._read_json_dict(512 * 1024)
-            segments = parsed.get("segments") if isinstance(parsed.get("segments"), list) else []
-            srt = parsed.get("srt") if isinstance(parsed.get("srt"), str) else ""
-            if not segments and not srt.strip():
-                raise gateway.Failure("时间轴上暂无可分析的音频片段或字幕。", 400)
-            result = rough_cut.plan_rough_cut(
-                self.server.storage,
-                segments=segments,
-                srt=srt,
-                min_silence_sec=float(parsed.get("min_silence_sec") or 0.75),
-                pad_sec=float(parsed.get("pad_sec") or 0.12),
-                noise_db=float(parsed.get("noise_db") or -32.0),
-            )
-            return self.json(result)
-
-        if sub == "/auto-broll-io" and self.command == "POST":
-            parsed = self._read_json_dict(1024 * 1024)
-            result = auto_broll.plan_auto_broll_for_io(
-                self.server.storage,
-                project_id=parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else "",
-                title=parsed.get("title") if isinstance(parsed.get("title"), str) else "",
-                start_ms=int(parsed.get("start_ms") or 0),
-                end_ms=int(parsed.get("end_ms") or 0),
-                srt=parsed.get("srt") if isinstance(parsed.get("srt"), str) else "",
-                segments=parsed.get("segments") if isinstance(parsed.get("segments"), list) else [],
-                advice_sentences=parsed.get("advice_sentences") if isinstance(parsed.get("advice_sentences"), list) else [],
-                occupied_v2=parsed.get("occupied_v2") if isinstance(parsed.get("occupied_v2"), list) else [],
-                max_beats=int(parsed.get("max_beats") or 0),
-            )
-            return self.json(result)
-
-        if sub == "/auto-package-io" and self.command == "POST":
-            parsed = self._read_json_dict(1024 * 1024)
-            raw_max = parsed.get("max_cues")
-            max_cues = int(raw_max) if isinstance(raw_max, (int, float)) and int(raw_max) > 0 else None
-            try:
-                result = packaging_renderer.plan_and_render_auto_packaging(
-                    self.server.storage,
-                    project_id=parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else "",
-                    title=parsed.get("title") if isinstance(parsed.get("title"), str) else "",
-                    start_ms=int(parsed.get("start_ms") or 0),
-                    end_ms=int(parsed.get("end_ms") or 0),
-                    style_id=parsed.get("style_id") if isinstance(parsed.get("style_id"), str) else "xiaolin_dark",
-                    srt=parsed.get("srt") if isinstance(parsed.get("srt"), str) else "",
-                    segments=parsed.get("segments") if isinstance(parsed.get("segments"), list) else [],
-                    advice_sentences=parsed.get("advice_sentences") if isinstance(parsed.get("advice_sentences"), list) else [],
-                    occupied_v2=parsed.get("occupied_v2") if isinstance(parsed.get("occupied_v2"), list) else [],
-                    occupied_v3=parsed.get("occupied_v3") if isinstance(parsed.get("occupied_v3"), list) else [],
-                    max_cues=max_cues,
-                )
-            except RuntimeError as err:
-                raise gateway.Failure(str(err), 500) from None
-            return self.json(result)
-
-        if sub == "/sfx-generate" and self.command == "POST":
-            parsed = self._read_json_dict(16 * 1024)
-            preset = parsed.get("preset") if isinstance(parsed.get("preset"), str) else "whoosh"
-            try:
-                result = rough_cut.generate_sfx_asset(self.server.storage, preset=preset)
-            except RuntimeError as err:
-                raise gateway.Failure(str(err), 500) from None
-            return self.json(result)
-
         if sub == "/storage-overview" and self.command == "POST":
             return self.json(self.server.storage.storage_stats())
 
@@ -999,28 +931,6 @@ class Handler(SimpleHTTPRequestHandler):
             if "cookies" in parsed and isinstance(parsed.get("cookies"), str):
                 return self.json(media_downloader.save_cookies(parsed["cookies"]))
             return self.json(media_downloader.get_cookies_status())
-
-        if sub == "/search-clip-assets" and self.command == "POST":
-            if self.headers.get_content_type() != "application/json":
-                raise gateway.Failure("请求类型须为 application/json。", 415)
-            length = self.read_content_length(ANALYZER_BODY_LIMIT)
-            raw_body = self.read_exact(length)
-            try:
-                parsed = json.loads(raw_body.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                raise gateway.Failure("请求内容不是有效的 JSON。", 400) from None
-            if not isinstance(parsed, dict):
-                raise gateway.Failure("请求内容必须是 JSON 对象。", 400)
-            title = parsed.get("title") if isinstance(parsed.get("title"), str) and parsed.get("title").strip() else "FilmCraft 工程"
-            clips = parsed.get("clips")
-            shots_per_clip = parsed.get("shots_per_clip", 5)
-            result = clip_asset_search.search_assets_for_clips(
-                self.server.storage,
-                title,
-                clips,
-                shots_per_clip=shots_per_clip,
-            )
-            return self.json(result)
 
         if sub.startswith("/source-plan/") and sub.endswith(".md") and self.command in {"GET", "HEAD"}:
             plan_id = sub.removeprefix("/source-plan/").removesuffix(".md")
