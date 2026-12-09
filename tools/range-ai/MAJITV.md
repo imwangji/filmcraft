@@ -23,6 +23,16 @@ E:\majitv\filmcraft\
 需要 Python 3.10 或以上。在部署目录（例如 `E:\majitv\filmcraft\app`）运行以下命令。Windows 用 `py -3`，Linux 用 `python3`。
 
 ```powershell
+# 一键启动全部 4 个本地服务（OpenList 5244 + 镜头库 8765 + AI 包装分析 8766 + FilmCraft 8788）
+.\Start-MajitvStack.ps1 -Action start -OpenBrowser
+
+# 查看 4 个服务运行状态与健康自检
+.\Start-MajitvStack.ps1 -Action status
+
+# 一键无残留重启（自动清理 Windows 端口幽灵进程并清除 OpenList 代理变量）
+.\Start-MajitvStack.ps1 -Action restart
+
+# 仅启动 FilmCraft 主服务
 py -3 .\Start-Majitv.py
 ```
 

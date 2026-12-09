@@ -186,6 +186,44 @@ class Handler(SimpleHTTPRequestHandler):
             if (origin and origin not in self.server.allowed_origins) or self.headers.get("Sec-Fetch-Site") == "cross-site":
                 raise gateway.Failure("请在 FilmCraft 网页内访问该接口。", 403)
 
+    def probe_stack_health(self) -> dict:
+        """Probe all 4 local MAJI TV stack services concurrently (bypassing any HTTP proxy)."""
+        from concurrent.futures import ThreadPoolExecutor
+        import urllib.request
+
+        openlist_cfg = openlist_bridge._load_raw_config(self.server.storage)
+        openlist_base = (openlist_cfg.get("url") or "http://127.0.0.1:5244").rstrip("/")
+        analyzer_base = (getattr(self.server, "analyzer_url", "") or os.environ.get("FILMCRAFT_PACKAGING_ANALYZER_URL") or "http://127.0.0.1:8766").rstrip("/")
+        targets = [
+            ("packaging_analyzer", f"{analyzer_base}/health"),
+            ("film_library", "http://127.0.0.1:8765/"),
+            ("openlist", f"{openlist_base}/ping"),
+        ]
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def _probe(pair: tuple[str, str]) -> tuple[str, dict]:
+            name, url = pair
+            try:
+                req = urllib.request.Request(url, method="GET")
+                with opener.open(req, timeout=1.2) as resp:
+                    code = int(getattr(resp, "status", 200))
+                    return name, {"online": 200 <= code < 400, "status": code, "url": url}
+            except Exception as err:
+                return name, {"online": False, "error": str(err)[:120], "url": url}
+
+        services: dict[str, dict] = {
+            "filmcraft": {"online": True, "status": 200, "release": self.server.release},
+        }
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for name, info in pool.map(_probe, targets):
+                services[name] = info
+        return {
+            "ok": True,
+            "all_online": all(bool(s.get("online")) for s in services.values()),
+            "release": self.server.release,
+            "services": services,
+        }
+
     def storage_api(self, path: str, query: dict[str, list[str]]):
         store: storage.Storage = self.server.storage
         projects_base = f"{STORAGE_API}/projects"
@@ -334,6 +372,8 @@ class Handler(SimpleHTTPRequestHandler):
         path = split.path
         if path == "/api/health" and self.command in {"GET", "HEAD"}:
             return self.json({"status": "ok", "service": "filmcraft-majitv", "release": self.server.release})
+        if path == "/api/v1/stack/health" and self.command in {"GET", "HEAD"}:
+            return self.json(self.probe_stack_health())
         if path == STORAGE_API or path.startswith(f"{STORAGE_API}/"):
             return self.storage_api(path, parse_qs(split.query, keep_blank_values=False))
         if path == ANALYZER_API or path.startswith(f"{ANALYZER_API}/"):
@@ -689,6 +729,9 @@ class Handler(SimpleHTTPRequestHandler):
             parsed = self._read_json_dict(16 * 1024)
             include_proxies = bool(parsed.get("include_proxies", False))
             return self.json(self.server.storage.cleanup_unused(include_proxies=include_proxies))
+
+        if sub == "/stack-health" and self.command in {"GET", "POST"}:
+            return self.json(self.probe_stack_health())
 
         if sub == "/ia-search" and self.command == "POST":
             parsed = self._read_json_dict(64 * 1024)

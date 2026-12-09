@@ -630,11 +630,17 @@ class Storage:
                 sz = self._dir_bytes(child)
                 pdir = self.proxies_root / fid
                 psz = self._dir_bytes(pdir) if pdir.is_dir() else 0
-                shutil.rmtree(child, ignore_errors=True)
-                if pdir.is_dir():
-                    shutil.rmtree(pdir, ignore_errors=True)
-                removed_files += 1
-                freed_bytes += sz + psz
+                for _attempt in range(3):
+                    shutil.rmtree(child, ignore_errors=True)
+                    if not child.exists():
+                        break
+                    import time
+                    time.sleep(0.15)
+                if not child.exists():
+                    if pdir.is_dir():
+                        shutil.rmtree(pdir, ignore_errors=True)
+                    removed_files += 1
+                    freed_bytes += sz + psz
         if include_proxies and self.proxies_root.is_dir():
             for child in list(self.proxies_root.iterdir()):
                 if not child.is_dir() or child.name.startswith("."):

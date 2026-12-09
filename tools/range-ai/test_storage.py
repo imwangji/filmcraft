@@ -1889,13 +1889,13 @@ class ServerApiTests(unittest.TestCase):
         self.assertEqual(st_p, 201)
         pid = (json.loads(pdata).get("project") or json.loads(pdata))["id"]
 
-        used_src = Path(self.tmp.name) / "used_clip.mp4"
-        used_src.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"A" * 4096)
-        used_rec = self.server.storage.ingest_local_file(used_src, "used_clip.mp4")
+        used_src = Path(self.tmp.name) / "used_clip.bin"
+        used_src.write_bytes(b"USED" * 1024)
+        used_rec = self.server.storage.ingest_local_file(used_src, "used_clip.bin")
 
-        orphan_src = Path(self.tmp.name) / "orphan_clip.mp4"
-        orphan_src.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"B" * 8192)
-        orphan_rec = self.server.storage.ingest_local_file(orphan_src, "orphan_clip.mp4")
+        orphan_src = Path(self.tmp.name) / "orphan_clip.bin"
+        orphan_src.write_bytes(b"ORPH" * 2048)
+        orphan_rec = self.server.storage.ingest_local_file(orphan_src, "orphan_clip.bin")
 
         # Save minimal valid .fcproj referencing only used_rec["path"]
         fcproj = json.dumps({"version": 1, "name": "StorageGovTest", "items": {"1": {"path": used_rec["path"]}}}).encode("utf-8")
@@ -1921,6 +1921,16 @@ class ServerApiTests(unittest.TestCase):
         self.server.storage.resolve_file(used_rec["id"])
         with self.assertRaises(Exception):
             self.server.storage.resolve_file(orphan_rec["id"])
+
+    def test_stack_health_endpoint_reports_all_four_services(self) -> None:
+        st, _, data = self.request("GET", "/api/v1/stack/health")
+        self.assertEqual(st, 200)
+        payload = json.loads(data)
+        self.assertTrue(payload["ok"])
+        services = payload["services"]
+        for key in ("filmcraft", "packaging_analyzer", "film_library", "openlist"):
+            self.assertIn(key, services)
+        self.assertTrue(services["filmcraft"]["online"])
 
 
 if __name__ == "__main__":

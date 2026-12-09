@@ -109,6 +109,7 @@ try {
     [IO.Directory]::Move($filmStage, $filmRelease)
 
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Start-Majitv.py') -Destination $filmRoot
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Start-MajitvStack.ps1') -Destination $filmRoot
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'MAJITV.md') -Destination (Join-Path $filmRoot 'README.md')
     if ($Activate) {
         $filmPointer = Join-Path $filmRoot 'current.txt'
