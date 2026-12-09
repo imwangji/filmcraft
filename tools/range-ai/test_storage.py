@@ -1932,6 +1932,56 @@ class ServerApiTests(unittest.TestCase):
             self.assertIn(key, services)
         self.assertTrue(services["filmcraft"]["online"])
 
+    def test_openlist_115_errcode_10008_parsing_and_duplicate_skip_fallback(self) -> None:
+        import openlist_bridge
+        import project_media_ingest
+        from unittest import mock as umock
+
+        # 1. Long base64 `"data"` precedes `"errcode": 10008` -> must extract clean Chinese message without base64 leak
+        raw_10008 = 'failed to add offline download task: {"data":"' + ("A" * 1800) + '","errcode":10008,"error_msg":"任务已存在，请勿输入重复的链接地址","state":false}: unexpected error'
+        code, msg = openlist_bridge._parse_openlist_error(raw_10008)
+        self.assertEqual(code, 10008)
+        self.assertIn("任务已存在", msg)
+        self.assertNotIn("AAAA", msg)
+
+        code99, msg99 = openlist_bridge._parse_openlist_error('{"state":false,"error_msg":"请重新登录","errno":99}')
+        self.assertEqual(code99, 99)
+        self.assertIn("重新扫码", msg99)
+
+        # 2. When magnet #1 is already stuck in OpenList undone queue and no fresh magnets remain -> cascades to YouTube
+        stuck_hash = "cf24624d4ee4639229189acc94ca7de0a9ed756e"
+        yt_called: list[str] = []
+
+        def _fake_yt_run(st_arg, jid_arg):
+            yt_called.append(jid_arg)
+            project_media_ingest._update_job(jid_arg, status="done", stage_label="YT fallback ok", percent=100.0, virtual_path="/server-files/yt-fb/imm.mp4")
+
+        with umock.patch.object(
+            openlist_bridge, "search_torrents_structured", return_value={"results": [{"id": "t1", "filename": "The.Immortalists.2014.1080p.mkv"}]}
+        ), umock.patch.object(
+            openlist_bridge, "resolve_magnet_from_torrent_id", return_value=f"magnet:?xt=urn:btih:{stuck_hash}&dn=The+Immortalists"
+        ), umock.patch.object(
+            openlist_bridge, "_ensure_token", return_value="tok"
+        ), umock.patch.object(
+            openlist_bridge, "_active_openlist_offline_hashes", return_value={stuck_hash}
+        ), umock.patch.object(
+            project_media_ingest,
+            "search_candidates",
+            return_value={"results": [{"id": "ytImm1", "title": "The Immortalists Full Documentary", "url": "https://www.youtube.com/watch?v=ytImm1", "duration_sec": 4500}]},
+        ), umock.patch.object(project_media_ingest, "_run_project_ingest_job", side_effect=_fake_yt_run):
+            st, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/openlist-auto-ingest",
+                body=json.dumps({"project_id": "", "card_key": "documentaries:3", "category": "documentaries", "query": "The Immortalists", "title": "The Immortalists"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 202)
+            jid = json.loads(data)["job"]["job_id"]
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and jid not in yt_called:
+                time.sleep(0.1)
+            self.assertIn(jid, yt_called)
+
 
 if __name__ == "__main__":
     unittest.main()

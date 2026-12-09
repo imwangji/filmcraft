@@ -313,7 +313,7 @@ def get_openlist_status(store: storage_mod.Storage) -> dict[str, Any]:
                                     "state": str(tk.get("state") or sub),
                                     "status": str(tk.get("status") or ""),
                                     "progress": round(float(tk.get("progress") or (100.0 if sub == "done" else 0.0)), 1),
-                                    "error": str(tk.get("error") or "")[:200],
+                                    "error": _parse_openlist_error(str(tk.get("error") or ""))[1],
                                 }
                             )
             except gateway.Failure:
@@ -823,10 +823,65 @@ def _find_main_video_in_openlist_dir(store: storage_mod.Storage, cfg: dict[str, 
     return pool[0]
 
 
-def _check_openlist_task_error(store: storage_mod.Storage, cfg: dict[str, Any], task_id: str) -> tuple[bool, str]:
-    """Return `(is_done, error_message)` for a submitted OpenList offline task."""
+def _parse_openlist_error(raw: str) -> tuple[int, str]:
+    """Extract `(errcode, clean_message)` from OpenList / 115 error strings without leaking base64 `data` blobs."""
+    text = (raw or "").strip()
+    if not text:
+        return 0, ""
+    errcode = 0
+    msg = ""
+    # Locate embedded JSON object (e.g. `failed to add offline download task: {"data":"...","errcode":10008,"error_msg":"..."}`)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            obj = json.loads(text[start : end + 1])
+            if isinstance(obj, dict):
+                errcode = int(obj.get("errcode") or obj.get("errno") or 0)
+                msg = str(obj.get("error_msg") or obj.get("error") or obj.get("message") or "").strip()
+        except Exception:
+            pass
+    if not errcode:
+        m_code = re.search(r'"(?:errcode|errno)"\s*:\s*(\d+)', text)
+        if m_code:
+            errcode = int(m_code.group(1))
+    if not msg:
+        m_msg = re.search(r'"error_msg"\s*:\s*"([^"]+)"', text)
+        if m_msg:
+            msg = m_msg.group(1).strip()
+
+    if errcode == 99 or "请重新登录" in msg or "user not login" in text.lower():
+        return 99, "115 网盘登录状态已失效（errno 99），请在 OpenList 后台重新扫码登录 /115 后重试。"
+    if errcode == 10008 or "任务已存在" in msg:
+        return 10008, "该磁力已在 115 离线队列中（任务已存在，可能为冷门无源种子）。"
+    if msg:
+        return errcode, f"{msg} (errcode {errcode})" if errcode else msg
+    # Strip huge `"data":"..."` blobs if JSON parsing failed
+    scrubbed = re.sub(r'"data"\s*:\s*"[^"]{40,}"', '"data":"<omitted>"', text)
+    return errcode, scrubbed[:180]
+
+
+def _active_openlist_offline_hashes(store: storage_mod.Storage, cfg: dict[str, Any]) -> set[str]:
+    """Return lowercase BTIH hashes currently sitting in OpenList's `undone` offline queue."""
+    hashes: set[str] = set()
+    try:
+        tr = _openlist_authed(store, cfg, "/api/admin/task/offline_download/undone", method="GET", timeout=6.0)
+        if int(tr.get("code") or 0) == 200 and isinstance(tr.get("data"), list):
+            for tk in tr["data"]:
+                if not isinstance(tk, dict):
+                    continue
+                m = BTIH_RE.search(str(tk.get("name") or ""))
+                if m:
+                    hashes.add(m.group(1).lower())
+    except gateway.Failure:
+        pass
+    return hashes
+
+
+def _check_openlist_task_status(store: storage_mod.Storage, cfg: dict[str, Any], task_id: str) -> tuple[bool, int, str, float]:
+    """Return `(is_done, errcode, clean_error, progress)` for a submitted OpenList offline task."""
     if not task_id:
-        return False, ""
+        return False, 0, "", 0.0
     for sub in ("done", "undone"):
         try:
             tr = _openlist_authed(store, cfg, f"/api/admin/task/offline_download/{sub}", method="GET", timeout=6.0)
@@ -834,15 +889,69 @@ def _check_openlist_task_error(store: storage_mod.Storage, cfg: dict[str, Any], 
                 continue
             for tk in tr["data"]:
                 if isinstance(tk, dict) and str(tk.get("id") or "") == task_id:
-                    err = str(tk.get("error") or "").strip()
-                    if err:
-                        return True, err
+                    raw_err = str(tk.get("error") or "").strip()
+                    prog = float(tk.get("progress") or 0.0)
+                    if raw_err:
+                        code, clean = _parse_openlist_error(raw_err)
+                        return True, code, clean, prog
                     if sub == "done":
-                        return True, ""
-                    return False, ""
+                        return True, 0, "", 100.0
+                    return False, 0, "", prog
         except gateway.Failure:
             pass
-    return False, ""
+    return False, 0, "", 0.0
+
+
+def _try_fallback_yt_or_ia(
+    store: storage_mod.Storage,
+    job_id: str,
+    stage_dir: Path,
+    *,
+    query: str,
+    title: str,
+    category: str,
+    reason_prefix: str = "未命中磁力",
+) -> bool:
+    """Cascade to Tier 2 (YouTube 1080p) and Tier 3 (Internet Archive). Returns True if handed off."""
+    yt_query = f"{query or title} full documentary" if category == "documentaries" and "documentary" not in (query or title).lower() else (query or title)
+    project_media_ingest._update_job(job_id, status="downloading", stage_label=f"{reason_prefix}，自动检索 YouTube 1080p 片源…", percent=12.0)
+    yt_cands: list[dict[str, Any]] = []
+    try:
+        yt_res = project_media_ingest.search_candidates(store, yt_query, limit=3)
+        yt_cands = yt_res.get("results") or []
+    except Exception:
+        yt_cands = []
+    if yt_cands:
+        yt_cands.sort(key=lambda c: int(c.get("duration_sec") or 0), reverse=True)
+        best_yt = yt_cands[0]
+        with project_media_ingest._JOBS_LOCK:
+            if job_id in project_media_ingest._JOBS:
+                project_media_ingest._JOBS[job_id]["url"] = best_yt["url"]
+                project_media_ingest._JOBS[job_id]["video_key"] = best_yt["id"]
+                project_media_ingest._JOBS[job_id]["title"] = best_yt.get("title") or title
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        project_media_ingest._run_project_ingest_job(store, job_id)
+        return True
+
+    ia_q = _torrent_query_variants(query or title, title)[-1] if (query or title) else title
+    project_media_ingest._update_job(job_id, status="downloading", stage_label="自动检索 Internet Archive 公开档案…", percent=14.0)
+    ia_cands: list[dict[str, Any]] = []
+    try:
+        ia_res = media_integrations.search_ia_videos(store, ia_q, limit=2)
+        ia_cands = ia_res.get("results") or []
+    except Exception:
+        ia_cands = []
+    if ia_cands:
+        best_ia = ia_cands[0]
+        with project_media_ingest._JOBS_LOCK:
+            if job_id in project_media_ingest._JOBS:
+                project_media_ingest._JOBS[job_id]["url"] = best_ia["url"]
+                project_media_ingest._JOBS[job_id]["video_key"] = f"ia:{best_ia['id']}"
+                project_media_ingest._JOBS[job_id]["title"] = best_ia.get("title") or title
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        media_integrations._run_ia_ingest_job(store, job_id)
+        return True
+    return False
 
 
 def _run_openlist_auto_ingest_job(store: storage_mod.Storage, job_id: str) -> None:
@@ -861,12 +970,14 @@ def _run_openlist_auto_ingest_job(store: storage_mod.Storage, job_id: str) -> No
     stage_dir = Path(tempfile.mkdtemp(prefix=f"majitv-olauto-{job_id}-"))
     try:
         cfg = _load_raw_config(store)
-        magnet = raw_magnet.strip()
-        picked_name = title
-        if not magnet and torrent_id:
+        explicit_source = bool(raw_magnet.strip() or torrent_id.strip())
+        candidate_magnets: list[tuple[str, str]] = []
+        if raw_magnet.strip():
+            candidate_magnets.append((raw_magnet.strip(), title))
+        elif torrent_id.strip():
             project_media_ingest._update_job(job_id, status="downloading", stage_label="正在提取磁力链接…", percent=8.0)
-            magnet = resolve_magnet_from_torrent_id(torrent_id)
-        elif not magnet:
+            candidate_magnets.append((resolve_magnet_from_torrent_id(torrent_id.strip()), title))
+        else:
             project_media_ingest._update_job(job_id, status="downloading", stage_label="正在搜索最佳 1080p 片源…", percent=6.0)
             results: list[dict[str, Any]] = []
             try:
@@ -875,62 +986,43 @@ def _run_openlist_auto_ingest_job(store: storage_mod.Storage, job_id: str) -> No
             except Exception:
                 results = []
             if results:
-                best = results[0]
-                picked_name = best.get("filename") or title
-                project_media_ingest._update_job(job_id, status="downloading", stage_label="已选定 1080p 片源，正在提取磁力…", percent=12.0)
-                magnet = resolve_magnet_from_torrent_id(best["id"])
-            else:
-                # Tier 2 fallback: YouTube 1080p (great for PBS NOVA / BBC Horizon / YouTube Originals documentaries)
-                yt_query = f"{query or title} full documentary" if category == "documentaries" and "documentary" not in (query or title).lower() else (query or title)
-                project_media_ingest._update_job(job_id, status="downloading", stage_label="未命中磁力，自动检索 YouTube 1080p 完整片源…", percent=10.0)
-                yt_cands: list[dict[str, Any]] = []
-                try:
-                    yt_res = project_media_ingest.search_candidates(store, yt_query, limit=3)
-                    yt_cands = yt_res.get("results") or []
-                except Exception:
-                    yt_cands = []
-                if yt_cands:
-                    # Prefer longest video (full documentary/episode rather than 1-min clip)
-                    yt_cands.sort(key=lambda c: int(c.get("duration_sec") or 0), reverse=True)
-                    best_yt = yt_cands[0]
-                    with project_media_ingest._JOBS_LOCK:
-                        if job_id in project_media_ingest._JOBS:
-                            project_media_ingest._JOBS[job_id]["url"] = best_yt["url"]
-                            project_media_ingest._JOBS[job_id]["video_key"] = best_yt["id"]
-                            project_media_ingest._JOBS[job_id]["title"] = best_yt.get("title") or title
-                    shutil.rmtree(stage_dir, ignore_errors=True)
-                    project_media_ingest._run_project_ingest_job(store, job_id)
+                project_media_ingest._update_job(job_id, status="downloading", stage_label="已找到候选磁力，正在提取链接…", percent=12.0)
+                seen_keys: set[str] = set()
+                for cand in results[:4]:
+                    try:
+                        mag = resolve_magnet_from_torrent_id(cand["id"])
+                    except Exception:
+                        continue
+                    key = _extract_magnet_key(mag)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    candidate_magnets.append((mag, cand.get("filename") or title))
+                    if len(candidate_magnets) >= 3:
+                        break
+            if not candidate_magnets:
+                if _try_fallback_yt_or_ia(store, job_id, stage_dir, query=query, title=title, category=category):
                     return
-
-                # Tier 3 fallback: Internet Archive public domain / open-access MP4
-                ia_q = _torrent_query_variants(query or title, title)[-1] if (query or title) else title
-                project_media_ingest._update_job(job_id, status="downloading", stage_label="自动检索 Internet Archive 公开档案…", percent=12.0)
-                ia_cands: list[dict[str, Any]] = []
-                try:
-                    ia_res = media_integrations.search_ia_videos(store, ia_q, limit=2)
-                    ia_cands = ia_res.get("results") or []
-                except Exception:
-                    ia_cands = []
-                if ia_cands:
-                    best_ia = ia_cands[0]
-                    with project_media_ingest._JOBS_LOCK:
-                        if job_id in project_media_ingest._JOBS:
-                            project_media_ingest._JOBS[job_id]["url"] = best_ia["url"]
-                            project_media_ingest._JOBS[job_id]["video_key"] = f"ia:{best_ia['id']}"
-                            project_media_ingest._JOBS[job_id]["title"] = best_ia.get("title") or title
-                    shutil.rmtree(stage_dir, ignore_errors=True)
-                    media_integrations._run_ia_ingest_job(store, job_id)
-                    return
-
                 raise RuntimeError("磁力 / YouTube / 档案馆均未搜到该片源，可点「选片源」手动粘贴磁力或链接。")
 
         _ensure_token(store, cfg, force_refresh=False)
+        active_hashes = _active_openlist_offline_hashes(store, cfg) if not explicit_source else set()
 
-        video_key = _extract_magnet_key(magnet)
-        cached = project_media_ingest.lookup_cached_video(store, video_key)
+        # Prefer candidates not already stuck in OpenList undone queue, and check local cache first
+        magnet = ""
+        picked_name = title
+        cached = None
+        for cand_mag, cand_name in candidate_magnets:
+            ck = _extract_magnet_key(cand_mag)
+            hit = project_media_ingest.lookup_cached_video(store, ck)
+            if hit:
+                magnet, picked_name, cached = cand_mag, cand_name, hit
+                break
+
         reused = False
         if cached:
             reused = True
+            video_key = _extract_magnet_key(magnet)
             project_media_ingest._update_job(job_id, status="proxying", stage_label="命中本地缓存，直接导入工程…", percent=82.0, reused_cache=True)
             file_id = cached["file_id"]
             clean_name = cached["name"]
@@ -939,41 +1031,87 @@ def _run_openlist_auto_ingest_job(store: storage_mod.Storage, job_id: str) -> No
             file_bytes = cached["bytes"]
             proxy_status = store.ensure_proxy(file_id)
         else:
-            # Isolated per-job subfolder under the configured mount (e.g. /115/FilmCraft/<job_id>)
             base_target = (cfg["target_path"] or "/").strip().rstrip("/")
             if not base_target or base_target == "/":
                 status_snap = get_openlist_status(store)
                 mounts = status_snap.get("mounts") or []
                 base_target = mounts[0].rstrip("/") if mounts else "/115"
-            cloud_dir = f"{base_target}/FilmCraft/{job_id}" if "/FilmCraft" not in base_target else f"{base_target}/{job_id}"
 
-            project_media_ingest._update_job(job_id, status="downloading", stage_label="已推 115 云端离线，等待秒存…", percent=18.0)
-            push_res = push_torrent_to_openlist(store, magnet=magnet, target_path=cloud_dir)
-            tasks = push_res.get("tasks") or []
-            ol_task_id = str(tasks[0].get("id") or "") if tasks and isinstance(tasks[0], dict) else ""
+            # Filter out hashes already stuck at 0% in 115 undone queue (avoid 10008 duplicate error)
+            fresh_cands = []
+            for cand_mag, cand_name in candidate_magnets:
+                m_hash = BTIH_RE.search(cand_mag)
+                if m_hash and m_hash.group(1).lower() in active_hashes:
+                    continue
+                fresh_cands.append((cand_mag, cand_name))
 
-            # Poll until main video appears in cloud_dir (115 秒存 usually succeeds in 2–4 seconds!)
             video_entry: dict[str, Any] | None = None
-            offline_deadline = time.monotonic() + 480.0
-            poll_idx = 0
-            while time.monotonic() < offline_deadline:
-                time.sleep(2.0 if poll_idx < 10 else 4.0)
-                poll_idx += 1
-                video_entry = _find_main_video_in_openlist_dir(store, cfg, cloud_dir)
+            last_err = "115 云端离线未命中秒存（种子可能已冷门断种）。"
+            for idx, (cand_mag, cand_name) in enumerate(fresh_cands):
+                suffix = job_id if idx == 0 else f"{job_id}_{idx}"
+                cloud_dir = f"{base_target}/FilmCraft/{suffix}" if "/FilmCraft" not in base_target else f"{base_target}/{suffix}"
+                lbl_prefix = f"候选 {idx + 1}/{len(fresh_cands)}：" if len(fresh_cands) > 1 else ""
+                project_media_ingest._update_job(job_id, status="downloading", stage_label=f"{lbl_prefix}已推 115 云端离线，等待秒存…", percent=18.0)
+                try:
+                    push_res = push_torrent_to_openlist(store, magnet=cand_mag, target_path=cloud_dir)
+                except gateway.Failure as ferr:
+                    code, clean = _parse_openlist_error(str(ferr))
+                    if code == 99:
+                        raise RuntimeError(clean) from None
+                    last_err = clean or str(ferr)
+                    continue
+                tasks = push_res.get("tasks") or []
+                ol_task_id = str(tasks[0].get("id") or "") if tasks and isinstance(tasks[0], dict) else ""
+
+                # Poll for 115 instant-save (2–6s) or active progress; bail out after 26s if stuck at 0% (cold torrent)
+                cold_deadline = time.monotonic() + (26.0 if not explicit_source else 90.0)
+                offline_deadline = time.monotonic() + 480.0
+                poll_idx = 0
+                cand_err = ""
+                while time.monotonic() < offline_deadline:
+                    time.sleep(2.0 if poll_idx < 10 else 4.0)
+                    poll_idx += 1
+                    video_entry = _find_main_video_in_openlist_dir(store, cfg, cloud_dir)
+                    if video_entry is not None:
+                        magnet, picked_name = cand_mag, cand_name
+                        break
+                    done, errcode, clean_err, prog = _check_openlist_task_status(store, cfg, ol_task_id)
+                    if clean_err:
+                        if errcode == 99:
+                            raise RuntimeError(clean_err)
+                        cand_err = clean_err
+                        break
+                    if done:
+                        video_entry = _find_main_video_in_openlist_dir(store, cfg, cloud_dir)
+                        if video_entry is not None:
+                            magnet, picked_name = cand_mag, cand_name
+                        break
+                    if prog <= 0.0 and time.monotonic() >= cold_deadline:
+                        cand_err = "115 云端 0% 进度（该磁力无秒存缓存，自动切换下一备选源）"
+                        break
+                    pct = min(28.0, 18.0 + poll_idx * 0.5)
+                    project_media_ingest._update_job(job_id, status="downloading", stage_label=f"{lbl_prefix}115 云端离线下载中…", percent=round(pct, 1))
+
                 if video_entry is not None:
                     break
-                done, terr = _check_openlist_task_error(store, cfg, ol_task_id)
-                if terr:
-                    raise RuntimeError(f"115 云端离线失败：{terr[:180]}")
-                if done:
-                    # Task marked done: re-scan once more with refresh
-                    video_entry = _find_main_video_in_openlist_dir(store, cfg, cloud_dir)
-                    break
-                pct = min(28.0, 18.0 + poll_idx * 0.5)
-                project_media_ingest._update_job(job_id, status="downloading", stage_label="115 云端离线下载中…", percent=round(pct, 1))
+                if cand_err:
+                    last_err = cand_err
 
             if video_entry is None:
-                raise RuntimeError("115 离线超时或目录内未发现视频文件，可在 OpenList 后台查看任务进度。")
+                # Automatic Tier 2 (YouTube 1080p) -> Tier 3 (Internet Archive) fallback when 115 magnets fail or stall!
+                if not explicit_source and _try_fallback_yt_or_ia(
+                    store,
+                    job_id,
+                    stage_dir,
+                    query=query,
+                    title=title,
+                    category=category,
+                    reason_prefix="115 磁力冷门/重复，改试备选源",
+                ):
+                    return
+                raise RuntimeError(f"115 云端离线失败：{last_err}")
+
+            video_key = _extract_magnet_key(magnet)
 
             project_media_ingest._update_job(job_id, status="downloading", stage_label="115 秒存完成，正在高速拉回工程…", percent=30.0)
             meta = _openlist_authed(store, cfg, "/api/fs/get", method="POST", body={"path": video_entry["path"]}, timeout=15.0)
