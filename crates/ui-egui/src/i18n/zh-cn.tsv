@@ -4264,3 +4264,13 @@
 	+ Append More {category}	+ 追加更多{category}
 	Go Search	去搜
 	Open	打开
+	Locate Clippable Scenes	定位可剪片段
+	Locating Clips…	正在定位片段…
+	Clippable Highlight Scenes	可剪高光片段（点击预览 / 一键上轨）
+	Locating…	定位中…
+	Re-locate	重新定位
+	Place {tc} (V2)	贴到 {tc} (V2)
+	Place V2	贴到 V2
+	Place this exact clip slice on V2 (video-only, Ctrl+Z to undo)	把该精准片段贴到 V2 轨（仅画面不覆盖人声，可 Ctrl+Z 撤销）
+	Placed clip slice on V2 track (video-only, Ctrl+Z to undo).	已将精选片段贴到 V2 轨（仅画面，可 Ctrl+Z 撤销）。
+	Located {count} clippable scenes.	已定位 {count} 个可剪片段。

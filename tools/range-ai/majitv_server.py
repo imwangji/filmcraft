@@ -19,6 +19,7 @@ import clip_asset_search
 import gateway
 import media_downloader
 import media_integrations
+import clip_locator
 import openlist_bridge
 import project_media_ingest
 import range_transcribe
@@ -633,6 +634,26 @@ class Handler(SimpleHTTPRequestHandler):
                 file_id=file_id,
                 category=parsed.get("category") if isinstance(parsed.get("category"), str) else "youtube_videos",
             )
+            return self.json(result)
+
+        if sub == "/source-locate-clips" and self.command == "POST":
+            parsed = self._read_json_dict(64 * 1024)
+            file_id = parsed.get("file_id") if isinstance(parsed.get("file_id"), str) else ""
+            if not file_id:
+                raise gateway.Failure("缺少已导入素材的文件标识。", 400)
+            try:
+                result = clip_locator.locate_highlight_cues(
+                    self.server.storage,
+                    project_id=parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else "",
+                    card_key=parsed.get("card_key") if isinstance(parsed.get("card_key"), str) else "",
+                    file_id=file_id,
+                    title=parsed.get("title") if isinstance(parsed.get("title"), str) else "",
+                    scenes_to_clip=parsed.get("scenes_to_clip") if isinstance(parsed.get("scenes_to_clip"), str) else "",
+                    why=parsed.get("why") if isinstance(parsed.get("why"), str) else "",
+                    max_cues=int(parsed.get("max_cues") or 5),
+                )
+            except ValueError as err:
+                raise gateway.Failure(str(err), 400) from None
             return self.json(result)
 
         if sub == "/ia-search" and self.command == "POST":

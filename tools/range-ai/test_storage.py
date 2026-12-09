@@ -1729,6 +1729,71 @@ class ServerApiTests(unittest.TestCase):
             ol_srv.shutdown()
             ol_srv.server_close()
 
+    def test_source_locate_clips_from_subtitle_and_scene_fallback(self) -> None:
+        import clip_locator
+        import source_planner
+        from unittest import mock as umock
+
+        st_c, _, cdata = self.request(
+            "POST",
+            "/api/v1/storage/projects",
+            body=json.dumps({"name": "LocateClipsTest"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_c, 201)
+        pid = (json.loads(cdata).get("project") or json.loads(cdata))["id"]
+        source_planner.save_project_source_plan(
+            self.server.storage.projects_root,
+            pid,
+            {"movies": [{"title": "Her (2013)", "scenes_to_clip": "AI emotional voice conversation"}]},
+        )
+
+        # Ingest a fake MP4 file into Storage
+        tmp_mp4 = Path(self.tmp.name) / "Her.2013.mp4"
+        tmp_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 512)
+        rec = self.server.storage.ingest_local_file(tmp_mp4, "Her.2013.mp4")
+        fid = rec["id"]
+
+        # 1. Raw video with no subtitles -> scene_sample fallback + persistence to source_plan.json
+        with umock.patch.object(clip_locator, "_cues_from_film_library", return_value=[]), umock.patch.object(
+            clip_locator, "_probe_video_metadata", return_value=(7200.0, [])
+        ):
+            st, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/source-locate-clips",
+                body=json.dumps({"project_id": pid, "card_key": "movies:0", "file_id": fid, "title": "Her", "scenes_to_clip": "AI emotional voice", "max_cues": 4}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 200)
+            res = json.loads(data)
+            self.assertEqual(res["source"], "scene_sample")
+            self.assertEqual(len(res["highlight_cues"]), 4)
+            self.assertGreater(res["highlight_cues"][0]["start_sec"], 100.0)
+            saved = source_planner.load_project_source_plan(self.server.storage.projects_root, pid)
+            self.assertEqual(len(saved["movies"][0]["highlight_cues"]), 4)
+
+        # 2. Sidecar SRT next to video -> subtitle tier wins
+        video_path, _, _ = self.server.storage.resolve_file(fid)
+        (video_path.parent / "Her.2013.en.srt").write_text(
+            "1\n00:12:05,000 --> 00:12:12,000\nI feel like this AI voice understands human emotion deeply.\n\n"
+            "2\n00:35:20,000 --> 00:35:28,000\nWalking through the future city talking to Samantha.\n",
+            encoding="utf-8",
+        )
+        with umock.patch.object(clip_locator, "_cues_from_film_library", return_value=[]), umock.patch.object(
+            clip_locator, "_probe_video_metadata", return_value=(7200.0, [])
+        ):
+            st, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/source-locate-clips",
+                body=json.dumps({"project_id": pid, "card_key": "movies:0", "file_id": fid, "title": "Her", "scenes_to_clip": "AI voice emotion"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 200)
+            res = json.loads(data)
+            self.assertEqual(res["source"], "subtitle")
+            self.assertGreaterEqual(len(res["highlight_cues"]), 1)
+            self.assertAlmostEqual(res["highlight_cues"][0]["start_sec"], 725.0, delta=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

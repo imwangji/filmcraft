@@ -183,6 +183,7 @@ pub struct State {
     pending_project_imports: VecDeque<PendingProjectImport>,
     project_import_pending: Option<(String, PostImportAction, Receiver<Result<u64, String>>)>,
     promote_pending: Option<(String, Receiver<Result<String, String>>)>,
+    locate_pending: Option<(String, Receiver<Result<Vec<HighlightCue>, String>>)>,
     cookie_drawer_card: Option<String>,
     cookie_input: String,
     cookie_save_pending: Option<(String, String, Receiver<Result<usize, String>>)>,
@@ -307,6 +308,7 @@ enum PostImportAction {
     None,
     OpenInSource(Option<f64>),
     PlaceOnV2(Option<Tick>),
+    PlaceRangeOnV2 { source_in: Option<Tick>, duration: Option<Tick>, target_tick: Option<Tick> },
 }
 
 struct PendingProjectImport {
@@ -3088,6 +3090,22 @@ fn draw_source_card_expanded_body(
 
     if m.is_imported && !item.highlight_cues.is_empty() {
         draw_card_highlight_cues(app, ctx, ui, t, m.card_key, item);
+    } else if m.is_imported && !item.imported_file_id.is_empty() {
+        let locating = app.ai_advice.locate_pending.as_ref().is_some_and(|(ck, _)| ck == m.card_key);
+        let btn_lbl = if locating { tl!("Locating Clips…") } else { tl!("Locate Clippable Scenes") };
+        let btn = ui.add_enabled(
+            !locating,
+            egui::Button::new(RichText::new(btn_lbl).font(Tokens::semibold(10.5)).color(Color32::from_rgb(34, 197, 94)))
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .min_size(egui::vec2(0.0, 22.0))
+                .fill(Color32::from_rgba_unmultiplied(34, 197, 94, 18))
+                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(34, 197, 94, 110)))
+                .corner_radius(4.0),
+        );
+        app.auto.add_response(&format!("aiAdvice.src.{}.{}.locateClips", m.cat_id, m.idx), &btn, btn_lbl);
+        if btn.clicked() {
+            request_locate_clips(app, ctx, m.card_key, item);
+        }
     }
 
     if !item.covered_timecodes.is_empty() {
@@ -3291,6 +3309,9 @@ fn draw_source_card_secondary_actions(
 }
 
 fn draw_card_highlight_cues(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, card_key: &str, item: &SourceRecommendation) {
+    let target_tc_label = item.covered_timecodes.first().map(|tc| short_tc(tc));
+    let target_tick = item.covered_timecodes.first().and_then(|tc| parse_tc_start_ms(tc)).map(ms_to_tick);
+    let locating = app.ai_advice.locate_pending.as_ref().is_some_and(|(ck, _)| ck == card_key);
     egui::Frame::NONE
         .fill(Color32::from_rgba_unmultiplied(34, 197, 94, 18))
         .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(34, 197, 94, 85)))
@@ -3299,18 +3320,62 @@ fn draw_card_highlight_cues(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mu
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-            ui.label(
-                RichText::new(tl!("Subtitle Highlight Cues (click to jump in Source)")).font(Tokens::semibold(10.0)).color(Color32::from_rgb(34, 197, 94)),
-            );
-            for (ci, cue) in item.highlight_cues.iter().enumerate() {
-                let caption = format!("▶ {}  {}", cue.timecode, cue.label);
-                let btn = ui.add(
-                    egui::Button::new(RichText::new(&caption).size(10.5).color(t.text)).fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0),
-                );
-                app.auto.add_response(&format!("aiAdvice.src.{card_key}.cue.{ci}"), &btn, &caption);
-                if btn.on_hover_text(tl!("Open clip in Source Monitor and jump to this timestamp")).clicked() {
-                    open_imported_item_in_source(app, ctx, card_key, item, Some(cue.start_sec));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tl!("Clippable Highlight Scenes")).font(Tokens::semibold(10.0)).color(Color32::from_rgb(34, 197, 94)));
+                if !item.imported_file_id.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let reloc_lbl = if locating { tl!("Locating…") } else { tl!("Re-locate") };
+                        let reloc = ui.add_enabled(
+                            !locating,
+                            egui::Button::new(RichText::new(reloc_lbl).size(9.5).color(t.text_dim))
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .fill(t.app_bg)
+                                .stroke(Stroke::new(1.0, t.separator))
+                                .corner_radius(3.0),
+                        );
+                        if reloc.clicked() {
+                            request_locate_clips(app, ctx, card_key, item);
+                        }
+                    });
                 }
+            });
+            for (ci, cue) in item.highlight_cues.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let v2_label = match target_tc_label {
+                        Some(tc) => tlf!("Place {tc} (V2)", tc = tc),
+                        None => tl!("Place V2").to_owned(),
+                    };
+                    let place_btn = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let b = ui.add(
+                            egui::Button::new(RichText::new(&v2_label).font(Tokens::semibold(9.5)).color(Color32::WHITE))
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .min_size(egui::vec2(0.0, 20.0))
+                                .fill(t.accent)
+                                .corner_radius(4.0),
+                        );
+                        app.auto.add_response(&format!("aiAdvice.src.{card_key}.cue.{ci}.v2"), &b, &v2_label);
+                        let clicked = b.on_hover_text(tl!("Place this exact clip slice on V2 (video-only, Ctrl+Z to undo)")).clicked();
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let caption = format!("▶ {} {}", cue.timecode, cue.label);
+                            let btn = ui.add(
+                                egui::Button::new(RichText::new(&caption).size(10.0).color(t.text))
+                                    .truncate()
+                                    .fill(t.app_bg)
+                                    .stroke(Stroke::new(1.0, t.separator))
+                                    .corner_radius(4.0),
+                            );
+                            app.auto.add_response(&format!("aiAdvice.src.{card_key}.cue.{ci}"), &btn, &caption);
+                            if btn.on_hover_text(tl!("Open clip in Source Monitor and jump to this timestamp")).clicked() {
+                                open_imported_item_in_source(app, ctx, card_key, item, Some(cue.start_sec));
+                            }
+                        });
+                        clicked
+                    });
+                    if place_btn.inner {
+                        place_imported_cue_on_v2(app, ctx, card_key, item, cue, target_tick);
+                    }
+                });
             }
         });
 }
@@ -3604,6 +3669,7 @@ fn sync_project_source_plan_cache(app: &mut FilmcraftApp, ctx: &egui::Context) {
     app.ai_advice.pending_project_imports.clear();
     app.ai_advice.project_import_pending = None;
     app.ai_advice.promote_pending = None;
+    app.ai_advice.locate_pending = None;
     app.ai_advice.cookie_drawer_card = None;
     app.ai_advice.ia_open_card = None;
     app.ai_advice.ia_by_card.clear();
@@ -3900,6 +3966,26 @@ fn apply_promote_to_plan(plan: &mut SourcePlanDoc, card_key: &str, matched_local
     }
 }
 
+fn apply_located_cues_to_plan(plan: &mut SourcePlanDoc, card_key: &str, cues: Vec<HighlightCue>) {
+    let Some((cat_id, idx_str)) = card_key.split_once(':') else {
+        return;
+    };
+    let Ok(idx) = idx_str.parse::<usize>() else {
+        return;
+    };
+    let list = match cat_id {
+        "youtube_videos" => &mut plan.youtube_videos,
+        "documentaries" => &mut plan.documentaries,
+        "movies" => &mut plan.movies,
+        "public_materials" => &mut plan.public_materials,
+        "broll_videos" => &mut plan.broll_videos,
+        _ => return,
+    };
+    if let Some(item) = list.get_mut(idx) {
+        item.highlight_cues = cues;
+    }
+}
+
 fn find_project_item_by_path(session: &filmcraft_engine::Session, virtual_path: &str) -> Option<ItemId> {
     if virtual_path.is_empty() {
         return None;
@@ -3978,6 +4064,77 @@ fn open_imported_item_in_source(app: &mut FilmcraftApp, ctx: &egui::Context, car
             bin_path: bin_path_for_category(cat_id),
         };
         trigger_project_media_import(app, ctx, card_key, req, PostImportAction::OpenInSource(Some(seek_sec.unwrap_or(0.0))));
+    }
+}
+
+fn request_locate_clips(app: &mut FilmcraftApp, ctx: &egui::Context, card_key: &str, item: &SourceRecommendation) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        return;
+    };
+    if item.imported_file_id.is_empty() {
+        return;
+    }
+    let project_id = active_server_project_id(&app.session).unwrap_or_default();
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.locate_pending = Some((card_key.to_owned(), rx));
+    hook(
+        "source-locate-clips".to_owned(),
+        json!({
+            "project_id": project_id,
+            "card_key": card_key,
+            "file_id": item.imported_file_id,
+            "title": item.title,
+            "scenes_to_clip": item.scenes_to_clip,
+            "why": item.why,
+            "max_cues": 5,
+        }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|value| {
+                let arr = value.get("highlight_cues").cloned().unwrap_or_else(|| json!([]));
+                serde_json::from_value::<Vec<HighlightCue>>(arr).map_err(|e| e.to_string())
+            });
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn place_imported_cue_on_v2(
+    app: &mut FilmcraftApp,
+    ctx: &egui::Context,
+    card_key: &str,
+    item: &SourceRecommendation,
+    cue: &HighlightCue,
+    target_tick: Option<Tick>,
+) {
+    let source_in = Some(Tick::from_seconds_f64(cue.start_sec.max(0.0)));
+    let raw_dur = cue.end_sec - cue.start_sec;
+    let duration = Some(Tick::from_seconds_f64(if raw_dur >= 1.0 { raw_dur.min(30.0) } else { 8.0 }));
+    if let Some(id) = find_project_item_by_path(&app.session, &item.imported_virtual_path) {
+        match place_item_range_on_v2(&mut app.session, id, source_in, duration, target_tick) {
+            Ok(at) => {
+                app.session.set_playhead(at);
+                app.ui.status = tl!("Placed clip slice on V2 track (video-only, Ctrl+Z to undo).").to_owned();
+            }
+            Err(e) => {
+                app.ui.status = e;
+            }
+        }
+        return;
+    }
+    if !item.imported_virtual_path.is_empty() && !item.imported_file_url.is_empty() && item.imported_bytes > 0 {
+        let cat_id = card_key.split(':').next().unwrap_or("youtube_videos");
+        let req = crate::hooks::ServerMediaImport {
+            virtual_path: item.imported_virtual_path.clone(),
+            file_url: item.imported_file_url.clone(),
+            bytes: item.imported_bytes,
+            proxy_path: (!item.imported_proxy_path.is_empty()).then(|| item.imported_proxy_path.clone()),
+            proxy_url: (!item.imported_proxy_url.is_empty()).then(|| item.imported_proxy_url.clone()),
+            proxy_bytes: item.imported_proxy_bytes,
+            bin_path: bin_path_for_category(cat_id),
+        };
+        trigger_project_media_import(app, ctx, card_key, req, PostImportAction::PlaceRangeOnV2 { source_in, duration, target_tick });
     }
 }
 
@@ -4160,6 +4317,10 @@ fn poll_source_ingest_tasks(app: &mut FilmcraftApp, ctx: &egui::Context) {
         }
     }
 
+    poll_project_import_and_locate(app, ctx);
+}
+
+fn poll_project_import_and_locate(app: &mut FilmcraftApp, ctx: &egui::Context) {
     if let Some((card_key, post_action, rx)) = app.ai_advice.project_import_pending.take() {
         match rx.try_recv() {
             Ok(Ok(item_id)) => {
@@ -4180,6 +4341,17 @@ fn poll_source_ingest_tasks(app: &mut FilmcraftApp, ctx: &egui::Context) {
                             app.ui.status = e;
                         }
                     },
+                    PostImportAction::PlaceRangeOnV2 { source_in, duration, target_tick } => {
+                        match place_item_range_on_v2(&mut app.session, ItemId(item_id), source_in, duration, target_tick) {
+                            Ok(at) => {
+                                app.session.set_playhead(at);
+                                app.ui.status = tl!("Placed clip slice on V2 track (video-only, Ctrl+Z to undo).").to_owned();
+                            }
+                            Err(e) => {
+                                app.ui.status = e;
+                            }
+                        }
+                    }
                 }
                 ctx.request_repaint();
             }
@@ -4216,6 +4388,30 @@ fn poll_source_ingest_tasks(app: &mut FilmcraftApp, ctx: &egui::Context) {
             }
             Err(TryRecvError::Empty) => {
                 app.ai_advice.promote_pending = Some((card_key, rx));
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    if let Some((card_key, rx)) = app.ai_advice.locate_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(cues)) => {
+                let count = cues.len();
+                if let Some(plan) = app.ai_advice.source_plan.as_mut() {
+                    apply_located_cues_to_plan(plan, &card_key, cues);
+                }
+                app.ui.status = tlf!("Located {count} clippable scenes.", count = count);
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                app.ui.status = error;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.locate_pending = Some((card_key, rx));
                 ctx.request_repaint_after(std::time::Duration::from_millis(120));
             }
         }
@@ -4278,28 +4474,44 @@ fn storyblocks_search_url(query: &str) -> String {
     }
 }
 
-/// Place an imported project item onto track `V2` (creating a new video track if the active sequence
-/// has fewer than 2 video tracks) with video-only (`audio: false`) so it never overwrites host audio.
-pub fn place_item_on_v2(session: &mut filmcraft_engine::Session, item_id: ItemId, target_tick: Option<Tick>) -> Result<Tick, String> {
+/// Place an imported project item (or a specific `[source_in, source_in + duration)` slice of it)
+/// onto track `V2` (creating a new video track if the active sequence has fewer than 2 video tracks)
+/// with video-only (`audio: false`) so it never overwrites host audio.
+pub fn place_item_range_on_v2(
+    session: &mut filmcraft_engine::Session,
+    item_id: ItemId,
+    source_in: Option<Tick>,
+    duration: Option<Tick>,
+    target_tick: Option<Tick>,
+) -> Result<Tick, String> {
     let (track_arg, at) = {
         let seq = session.active_sequence().ok_or_else(|| tl!("No active sequence.").to_owned())?;
         let track = if seq.video_tracks.len() >= 2 { json!(seq.video_tracks[1].id.0) } else { json!("new") };
         let tick = target_tick.unwrap_or_else(|| session.playhead());
         (track, tick.max(Tick::ZERO))
     };
-    session
-        .execute(
-            "timeline.place",
-            json!({
-                "item": item_id.0,
-                "track": track_arg,
-                "time": at.0,
-                "video": true,
-                "audio": false,
-            }),
-        )
-        .map_err(|e| e.to_string())?;
+    let mut params = json!({
+        "item": item_id.0,
+        "track": track_arg,
+        "time": at.0,
+        "video": true,
+        "audio": false,
+    });
+    if let Some(obj) = params.as_object_mut() {
+        if let Some(sin) = source_in {
+            obj.insert("sourceIn".into(), json!(sin.max(Tick::ZERO).0));
+        }
+        if let Some(dur) = duration.filter(|d| *d > Tick::ZERO) {
+            obj.insert("duration".into(), json!(dur.0));
+        }
+    }
+    session.execute("timeline.place", params).map_err(|e| e.to_string())?;
     Ok(at)
+}
+
+/// Place an imported project item onto track `V2` with video-only (`audio: false`).
+pub fn place_item_on_v2(session: &mut filmcraft_engine::Session, item_id: ItemId, target_tick: Option<Tick>) -> Result<Tick, String> {
+    place_item_range_on_v2(session, item_id, None, None, target_tick)
 }
 
 fn toggle_ia_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, card_key: &str, query: &str) {
@@ -7374,6 +7586,29 @@ mod tests {
         assert!(session.undo().is_some());
         let after_undo = session.active_sequence().unwrap();
         assert!(after_undo.video_tracks.get(1).is_none_or(|tr| tr.items.is_empty()));
+    }
+
+    #[test]
+    fn place_item_range_on_v2_slices_exact_range_onto_v2_and_undoes_cleanly() {
+        let mut session = test_session();
+        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
+        let movie_id =
+            session.execute("file.newColorMatte", json!({"name": "Her_2013.mp4", "color": "#553322", "seconds": 30.0})).unwrap()["item"].as_u64().unwrap();
+        let sin = Tick::from_seconds_f64(2.0);
+        let dur = Tick::from_seconds_f64(6.0);
+        let target = Tick::from_seconds_f64(12.0);
+        let placed_at = place_item_range_on_v2(&mut session, ItemId(movie_id), Some(sin), Some(dur), Some(target)).unwrap();
+        assert_eq!(placed_at, target);
+
+        let seq = session.active_sequence().unwrap();
+        let v2 = &seq.video_tracks[1];
+        assert_eq!(v2.items.len(), 1);
+        assert!((v2.items[0].start.seconds() - 12.0).abs() < 0.05);
+        assert!((v2.items[0].duration.seconds() - 6.0).abs() < 0.1);
+        assert!(seq.audio_tracks.iter().all(|tr| tr.items.is_empty()));
+
+        assert!(session.undo().is_some());
+        assert!(session.active_sequence().unwrap().video_tracks.get(1).is_none_or(|tr| tr.items.is_empty()));
     }
 
     #[test]
