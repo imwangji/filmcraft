@@ -1878,6 +1878,50 @@ class ServerApiTests(unittest.TestCase):
         self.assertTrue(s2["cached"])
         self.assertEqual(s1["file_id"], s2["file_id"])
 
+    def test_storage_overview_and_safe_orphan_cleanup(self) -> None:
+        # 1. Create a project and two files: one referenced by the project, one unreferenced orphan
+        st_p, _, pdata = self.request(
+            "POST",
+            "/api/v1/storage/projects",
+            body=json.dumps({"name": "StorageGovTest"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_p, 201)
+        pid = (json.loads(pdata).get("project") or json.loads(pdata))["id"]
+
+        used_src = Path(self.tmp.name) / "used_clip.mp4"
+        used_src.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"A" * 4096)
+        used_rec = self.server.storage.ingest_local_file(used_src, "used_clip.mp4")
+
+        orphan_src = Path(self.tmp.name) / "orphan_clip.mp4"
+        orphan_src.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"B" * 8192)
+        orphan_rec = self.server.storage.ingest_local_file(orphan_src, "orphan_clip.mp4")
+
+        # Save minimal valid .fcproj referencing only used_rec["path"]
+        fcproj = json.dumps({"version": 1, "name": "StorageGovTest", "items": {"1": {"path": used_rec["path"]}}}).encode("utf-8")
+        st_s, _, _ = self.request("PUT", f"/api/v1/storage/projects/{pid}", body=fcproj, headers={"Content-Type": "application/json"})
+        self.assertEqual(st_s, 200)
+
+        # 2. Check storage-overview accurately marks referenced vs orphan
+        st_ov, _, ov_data = self.request("POST", "/api/v1/packaging-analyzer/storage-overview", body=b"{}", headers={"Content-Type": "application/json"})
+        self.assertEqual(st_ov, 200)
+        ov = json.loads(ov_data)
+        by_id = {f["id"]: f for f in ov["files"]}
+        self.assertTrue(by_id[used_rec["id"]]["referenced"])
+        self.assertFalse(by_id[orphan_rec["id"]]["referenced"])
+        self.assertGreaterEqual(ov["orphan_file_count"], 1)
+
+        # 3. Run storage-cleanup -> orphan removed, referenced file completely untouched!
+        st_cl, _, cl_data = self.request("POST", "/api/v1/packaging-analyzer/storage-cleanup", body=b"{}", headers={"Content-Type": "application/json"})
+        self.assertEqual(st_cl, 200)
+        cl = json.loads(cl_data)
+        self.assertGreaterEqual(cl["removed_files"], 1)
+        self.assertGreater(cl["freed_bytes"], 8000)
+        # Referenced file still resolves cleanly; orphan is gone (404)
+        self.server.storage.resolve_file(used_rec["id"])
+        with self.assertRaises(Exception):
+            self.server.storage.resolve_file(orphan_rec["id"])
+
 
 if __name__ == "__main__":
     unittest.main()

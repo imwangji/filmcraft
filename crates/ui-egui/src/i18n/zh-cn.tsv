@@ -4294,3 +4294,18 @@
 	Click Scan Pauses to detect long breath gaps and filler words.	点击「扫描气口」自动识别长静音停顿与口癖废话。
 	Apply Rough-Cut ({count} · -{secs}s)	一键应用粗剪 (删 {count} 处 · 省 {secs}s)
 	Removed {count} pause/filler regions (Ctrl+Z to undo).	已一键波纹删减 {count} 处气口/口癖（可 Ctrl+Z 撤销）。
+	AI Gen B-Roll	AI 生成空镜
+	Open AI Video generator pre-filled with this shot description	打开 AI 视频生成窗口并自动填入该画面描述
+	{arrow} Reuse Uploaded Media & Storage Space	{arrow} 已有素材复用与空间管理
+	Refreshing…	刷新中…
+	Media: {files} ({media_sz}) · Smooth Cache: {proxy_sz} · Unused: {orphans} ({orphan_sz})	已有素材：{files} 个（{media_sz}）· 流畅缓存：{proxy_sz} · 未用素材：{orphans} 个（{orphan_sz}）
+	Clean Unused Media	清理未用素材
+	Confirm Cleanup	确认清理
+	Cleaning…	清理中…
+	Cleaned {count} unused media files ({size} freed).	已清理 {count} 个未用素材（释放 {size}）。
+	Filter existing media by filename…	按文件名筛选已有素材…
+	Unused	未引用
+	In Project	已在工程中
+	Import to Project	导入当前工程
+	Imported existing media “{name}” into project.	已将已有素材「{name}」导入当前工程。
+	This build does not support instant media reuse.	当前版本暂不支持快捷复用已有素材。

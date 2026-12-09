@@ -96,6 +96,35 @@ pub struct OriginalCacheState {
     pub error: Option<String>,
 }
 
+/// One already-uploaded media file stored on the server for instant cross-project reuse.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ServerLibraryFile {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub url: String,
+    pub bytes: u64,
+    pub updated_at: String,
+    pub referenced: bool,
+    pub proxy_path: String,
+    pub proxy_url: String,
+    pub proxy_bytes: u64,
+}
+
+/// Summary of server disk usage and reusable media files.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ServerStorageOverview {
+    pub files_count: usize,
+    pub files_bytes: u64,
+    pub proxies_bytes: u64,
+    pub total_bytes: u64,
+    pub orphan_file_count: usize,
+    pub orphan_bytes: u64,
+    pub files: Vec<ServerLibraryFile>,
+}
+
 /// Asynchronous results delivered from the web storage hooks back to the UI thread.
 pub enum Event {
     Listed(Result<Vec<ServerProject>, String>),
@@ -103,6 +132,9 @@ pub enum Event {
     Opened(Result<String, String>),
     Uploaded(Result<Option<String>, String>),
     Deleted { id: String, result: Result<(), String> },
+    StorageOverview(Result<ServerStorageOverview, String>),
+    StorageCleaned(Result<(usize, u64, ServerStorageOverview), String>),
+    MediaReused { name: String, result: Result<u64, String> },
 }
 
 /// State of the project page and media upload tracker.
@@ -119,6 +151,14 @@ pub struct State {
     pub initialized: bool,
     pub uploads: Vec<UploadTask>,
     pub original_cache: OriginalCacheState,
+    pub library_open: bool,
+    pub library_search: String,
+    pub library_overview: Option<ServerStorageOverview>,
+    pub library_loading: bool,
+    pub library_cleanup_confirm: bool,
+    pub library_cleaning: bool,
+    pub library_importing_id: Option<String>,
+    pub library_error: Option<String>,
     /// Project epoch `uploads` belong to; switching/opening another project clears stale rows.
     uploads_project_epoch: u64,
     /// Keeps the blocking overlay visible after a batch finishes with at least one error until dismissed.
@@ -142,6 +182,14 @@ impl Default for State {
             initialized: false,
             uploads: Vec::new(),
             original_cache: OriginalCacheState::default(),
+            library_open: false,
+            library_search: String::new(),
+            library_overview: None,
+            library_loading: false,
+            library_cleanup_confirm: false,
+            library_cleaning: false,
+            library_importing_id: None,
+            library_error: None,
             uploads_project_epoch: 0,
             upload_modal_error: false,
             next_upload_id: 1,
@@ -801,11 +849,121 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 app.server_projects.confirm_delete = None;
                 app.server_projects.error = Some(error);
             }
+            Event::StorageOverview(Ok(overview)) => {
+                app.server_projects.library_loading = false;
+                app.server_projects.library_error = None;
+                app.server_projects.library_overview = Some(overview);
+            }
+            Event::StorageOverview(Err(error)) => {
+                app.server_projects.library_loading = false;
+                app.server_projects.library_error = Some(error);
+            }
+            Event::StorageCleaned(Ok((removed, freed, overview))) => {
+                app.server_projects.library_cleaning = false;
+                app.server_projects.library_cleanup_confirm = false;
+                app.server_projects.library_error = None;
+                app.server_projects.library_overview = Some(overview);
+                app.status(tlf!("Cleaned {count} unused media files ({size} freed).", count = removed, size = format_bytes(freed)));
+            }
+            Event::StorageCleaned(Err(error)) => {
+                app.server_projects.library_cleaning = false;
+                app.server_projects.library_cleanup_confirm = false;
+                app.server_projects.library_error = Some(error);
+            }
+            Event::MediaReused { name, result: Ok(_) } => {
+                app.server_projects.library_importing_id = None;
+                app.status(tlf!("Imported existing media “{name}” into project.", name = name));
+            }
+            Event::MediaReused { result: Err(error), .. } => {
+                app.server_projects.library_importing_id = None;
+                app.server_projects.library_error = Some(error);
+            }
         }
     }
     if should_refresh && app.server_projects.open {
         refresh(app, ctx);
     }
+}
+
+/// Request fresh disk usage and reusable media file list from the MAJI TV host.
+pub fn refresh_library_overview(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        return;
+    };
+    app.server_projects.library_loading = true;
+    app.server_projects.library_error = None;
+    let events = app.server_projects.events.clone();
+    let ctx_clone = ctx.clone();
+    hook(
+        "storage-overview".to_owned(),
+        serde_json::json!({}),
+        Box::new(move |result| {
+            let parsed = result.and_then(|v| serde_json::from_value::<ServerStorageOverview>(v).map_err(|e| e.to_string()));
+            if let Ok(mut q) = events.lock() {
+                q.push(Event::StorageOverview(parsed));
+            }
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+/// Clean up unreferenced orphan media files on the server.
+pub fn cleanup_unused_media(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        return;
+    };
+    app.server_projects.library_cleaning = true;
+    app.server_projects.library_error = None;
+    let events = app.server_projects.events.clone();
+    let ctx_clone = ctx.clone();
+    hook(
+        "storage-cleanup".to_owned(),
+        serde_json::json!({"include_proxies": false}),
+        Box::new(move |result| {
+            let parsed = result.and_then(|v| {
+                let removed = v.get("removed_files").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+                let freed = v.get("freed_bytes").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let stats_val = v.get("stats").cloned().unwrap_or_else(|| serde_json::json!({}));
+                let overview = serde_json::from_value::<ServerStorageOverview>(stats_val).map_err(|e| e.to_string())?;
+                Ok((removed, freed, overview))
+            });
+            if let Ok(mut q) = events.lock() {
+                q.push(Event::StorageCleaned(parsed));
+            }
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+/// Reuse an already-uploaded server file in the active project with zero re-upload time.
+pub fn reuse_server_file(app: &mut FilmcraftApp, ctx: &egui::Context, file: &ServerLibraryFile) {
+    let Some(hook) = &app.hooks.import_server_media else {
+        app.server_projects.library_error = Some(tl!("This build does not support instant media reuse.").to_owned());
+        return;
+    };
+    app.server_projects.library_importing_id = Some(file.id.clone());
+    app.server_projects.library_error = None;
+    let events = app.server_projects.events.clone();
+    let ctx_clone = ctx.clone();
+    let name = file.name.clone();
+    let req = crate::hooks::ServerMediaImport {
+        virtual_path: file.path.clone(),
+        file_url: file.url.clone(),
+        bytes: file.bytes,
+        proxy_path: (!file.proxy_path.is_empty()).then(|| file.proxy_path.clone()),
+        proxy_url: (!file.proxy_url.is_empty()).then(|| file.proxy_url.clone()),
+        proxy_bytes: file.proxy_bytes,
+        bin_path: Vec::new(),
+    };
+    hook(
+        req,
+        Box::new(move |result| {
+            if let Ok(mut q) = events.lock() {
+                q.push(Event::MediaReused { name, result });
+            }
+            ctx_clone.request_repaint();
+        }),
+    );
 }
 
 /// Push an event directly (used by external hooks or tests).

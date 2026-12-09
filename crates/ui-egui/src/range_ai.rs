@@ -222,6 +222,30 @@ pub(crate) fn open(app: &mut FilmcraftApp, tool: Tool) -> Result<(), String> {
     Ok(())
 }
 
+/// Open the Generate AI Video dialog directly with a pre-filled visual prompt at `target_tick`
+/// (or the current playhead), without requiring the user to set manual In/Out marks first.
+pub(crate) fn open_video_with_prompt(app: &mut FilmcraftApp, prompt: &str, target_tick: Option<Tick>, duration_secs: f64) -> Result<(), String> {
+    let sequence = app.session.state.active_sequence.ok_or_else(|| tl!("No active sequence.").to_owned())?;
+    let q = app.session.active_sequence().ok_or_else(|| tl!("No active sequence.").to_owned())?;
+    let start = target_tick.unwrap_or_else(|| app.session.playhead()).max(Tick::ZERO);
+    let end = start + Tick::from_seconds_f64(duration_secs.clamp(3.0, 10.0));
+    let range = Range { document: app.session.document_epoch, sequence, start, end, width: q.settings.width, height: q.settings.height };
+    let index = Tool::Video as usize;
+    app.range_ai.drafts[index] = Some(Draft {
+        range,
+        query: prompt.trim().to_owned(),
+        action: Tool::Video.default_action(),
+        response: None,
+        pending: None,
+        error: None,
+        focus_query: true,
+        applied: false,
+    });
+    app.range_ai.visible = Some(Tool::Video);
+    app.session.set_playhead(start);
+    Ok(())
+}
+
 pub(crate) fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     let Some(tool) = app.range_ai.visible else { return };
     let Some(mut draft) = app.range_ai.drafts[tool as usize].take() else { return };

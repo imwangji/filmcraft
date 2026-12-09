@@ -525,3 +525,133 @@ class Storage:
             if child.is_file() and not child.name.startswith("."):
                 return child, child.name, child.stat().st_size
         raise gateway.Failure("服务器上找不到该媒体文件。", 404)
+
+    def _referenced_file_ids(self) -> set[str]:
+        """Collect all file IDs referenced by any saved project `.fcproj`, `source_plan.json`, or SFX cache."""
+        refs: set[str] = set()
+        ref_re = re.compile(r"/server-files/([A-Za-z0-9_-]+)/")
+        if self.projects_root.is_dir():
+            for child in self.projects_root.iterdir():
+                if not child.is_dir():
+                    continue
+                for fname in ("project.fcproj", "source_plan.json"):
+                    fpath = child / fname
+                    if not fpath.is_file():
+                        continue
+                    try:
+                        raw = fpath.read_text(encoding="utf-8", errors="ignore")
+                    except OSError:
+                        continue
+                    for m in ref_re.finditer(raw):
+                        refs.add(m.group(1))
+                    if fname == "source_plan.json":
+                        for m in re.finditer(r'"imported_file_id"\s*:\s*"([A-Za-z0-9_-]+)"', raw):
+                            refs.add(m.group(1))
+            sfx_cache = self.projects_root / "_sfx_cache.json"
+            if sfx_cache.is_file():
+                try:
+                    raw = sfx_cache.read_text(encoding="utf-8", errors="ignore")
+                    for m in re.finditer(r'"file_id"\s*:\s*"([A-Za-z0-9_-]+)"', raw):
+                        refs.add(m.group(1))
+                except OSError:
+                    pass
+        return refs
+
+    @staticmethod
+    def _dir_bytes(path: Path) -> int:
+        total = 0
+        if not path.is_dir():
+            return 0
+        for p in path.rglob("*"):
+            if p.is_file():
+                try:
+                    total += p.stat().st_size
+                except OSError:
+                    pass
+        return total
+
+    def storage_stats(self) -> dict:
+        """Return storage breakdown across `files/` and `proxies/` plus reusable file entries."""
+        refs = self._referenced_file_ids()
+        proxy_map = {p["file_id"]: p for p in self.list_proxies() if isinstance(p, dict) and p.get("file_id")}
+        files_list = self.list_files()
+        files_bytes = 0
+        orphan_count = 0
+        orphan_bytes = 0
+        enriched: list[dict] = []
+        for f in files_list:
+            fid = str(f.get("id") or "")
+            fbytes = int(f.get("bytes") or 0)
+            files_bytes += fbytes
+            referenced = fid in refs
+            if not referenced:
+                orphan_count += 1
+                orphan_bytes += fbytes
+            pinfo = proxy_map.get(fid)
+            enriched.append(
+                {
+                    "id": fid,
+                    "name": f.get("name", ""),
+                    "path": f.get("path", ""),
+                    "url": f.get("url", ""),
+                    "bytes": fbytes,
+                    "updated_at": f.get("updated_at", ""),
+                    "content_type": f.get("content_type") or guess_content_type(str(f.get("name") or "")),
+                    "referenced": referenced,
+                    "proxy_path": pinfo.get("path", "") if pinfo else "",
+                    "proxy_url": pinfo.get("url", "") if pinfo else "",
+                    "proxy_bytes": int(pinfo.get("bytes") or 0) if pinfo else 0,
+                }
+            )
+        proxies_bytes = self._dir_bytes(self.proxies_root)
+        return {
+            "ok": True,
+            "files_count": len(enriched),
+            "files_bytes": files_bytes,
+            "proxies_bytes": proxies_bytes,
+            "total_bytes": files_bytes + proxies_bytes,
+            "orphan_file_count": orphan_count,
+            "orphan_bytes": orphan_bytes,
+            "files": enriched[:200],
+        }
+
+    def cleanup_unused(self, *, include_proxies: bool = False) -> dict:
+        """Safely remove ONLY unreferenced orphan media files (and their proxies)."""
+        refs = self._referenced_file_ids()
+        removed_files = 0
+        freed_bytes = 0
+        if self.files_root.is_dir():
+            for child in list(self.files_root.iterdir()):
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                fid = child.name
+                if fid in refs:
+                    continue
+                sz = self._dir_bytes(child)
+                pdir = self.proxies_root / fid
+                psz = self._dir_bytes(pdir) if pdir.is_dir() else 0
+                shutil.rmtree(child, ignore_errors=True)
+                if pdir.is_dir():
+                    shutil.rmtree(pdir, ignore_errors=True)
+                removed_files += 1
+                freed_bytes += sz + psz
+        if include_proxies and self.proxies_root.is_dir():
+            for child in list(self.proxies_root.iterdir()):
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                status_file = child / "status.json"
+                if status_file.is_file():
+                    try:
+                        st = json.loads(status_file.read_text(encoding="utf-8")).get("status")
+                        if st in {"queued", "transcoding"}:
+                            continue
+                    except Exception:
+                        pass
+                freed_bytes += self._dir_bytes(child)
+                shutil.rmtree(child, ignore_errors=True)
+        return {
+            "ok": True,
+            "removed_files": removed_files,
+            "freed_bytes": freed_bytes,
+            "stats": self.storage_stats(),
+        }

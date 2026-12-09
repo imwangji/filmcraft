@@ -3269,8 +3269,24 @@ fn draw_source_card_secondary_actions(
             draw_card_ia_drawer(app, ctx, ui, t, m.card_key, item);
         }
     } else if m.cat_id == "broll_videos" {
-        if !m.query.is_empty() {
-            ui.horizontal_wrapped(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+            let ai_btn = ui.add(
+                egui::Button::new(RichText::new(tl!("AI Gen B-Roll")).font(Tokens::semibold(10.5)).color(Color32::WHITE))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .min_size(egui::vec2(0.0, 22.0))
+                    .fill(Color32::from_rgb(124, 58, 237))
+                    .corner_radius(4.0),
+            );
+            app.auto.add_response(&format!("aiAdvice.src.{}.{}.aiGenBroll", m.cat_id, m.idx), &ai_btn, tl!("AI Gen B-Roll"));
+            if ai_btn.on_hover_text(tl!("Open AI Video generator pre-filled with this shot description")).clicked() {
+                let prompt = if !item.scenes_to_clip.trim().is_empty() { format!("{} — {}", item.title, item.scenes_to_clip) } else { item.title.clone() };
+                let target_tick = item.covered_timecodes.first().and_then(|tc| parse_tc_start_ms(tc)).map(ms_to_tick);
+                if let Err(e) = crate::range_ai::open_video_with_prompt(app, &prompt, target_tick, 5.0) {
+                    app.ui.status = e;
+                }
+            }
+            if !m.query.is_empty() {
                 let copy_btn = ui.add(
                     egui::Button::new(RichText::new(tl!("Copy Query")).size(10.5).color(t.text_dim))
                         .wrap_mode(egui::TextWrapMode::Extend)
@@ -3284,8 +3300,8 @@ fn draw_source_card_secondary_actions(
                     app.ui.status = tlf!("Copied search term: {term}", term = m.query);
                 }
                 ui.label(RichText::new(m.query).font(Tokens::mono(10.0)).color(t.text_faint));
-            });
-        }
+            }
+        });
     } else if matches!(m.cat_id, "movies" | "documentaries") {
         let lib_open = app.ai_advice.lib_open_card.as_deref() == Some(m.card_key);
         let tor_open = app.ai_advice.torrent_open_card.as_deref() == Some(m.card_key);

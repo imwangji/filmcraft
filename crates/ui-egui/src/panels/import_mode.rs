@@ -265,6 +265,7 @@ fn show_majitv_upload(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if trigger_clear {
         app.server_projects.clear_finished_uploads();
     }
+    draw_majitv_reusable_media_section(app, &mut child, &ctx, t);
     if trigger_pick {
         let _ = crate::menus::invoke(app, &ctx, "file.import", json!({}));
     }
@@ -273,5 +274,150 @@ fn show_majitv_upload(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     if trigger_back {
         app.ui.mode = crate::state::Mode::Edit;
+    }
+}
+
+fn draw_majitv_reusable_media_section(app: &mut FilmcraftApp, ui: &mut egui::Ui, ctx: &egui::Context, t: Tokens) {
+    use crate::server_projects::{cleanup_unused_media, format_bytes, refresh_library_overview, reuse_server_file};
+
+    ui.add_space(16.0);
+    let open = app.server_projects.library_open;
+    let loading = app.server_projects.library_loading;
+    let cleaning = app.server_projects.library_cleaning;
+    let mut want_refresh = false;
+    let mut want_cleanup = false;
+    let mut want_reuse: Option<crate::server_projects::ServerLibraryFile> = None;
+
+    egui::Frame::new()
+        .fill(t.control_surface)
+        .stroke(egui::Stroke::new(1.0, t.separator))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let arrow = if open { "▾" } else { "▸" };
+                let heading = tlf!("{arrow} Reuse Uploaded Media & Storage Space", arrow = arrow);
+                let toggle = ui.add(egui::Button::new(egui::RichText::new(&heading).font(Tokens::semibold(14.0)).color(t.text)).frame(false));
+                app.auto.add_response("import.reuseLibrary.toggle", &toggle, &heading);
+                if toggle.clicked() {
+                    app.server_projects.library_open = !app.server_projects.library_open;
+                    if app.server_projects.library_open && app.server_projects.library_overview.is_none() && !loading {
+                        want_refresh = true;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ref_lbl = if loading { tl!("Refreshing…") } else { tl!("Refresh") };
+                    let ref_btn = ui.add_enabled(!loading, egui::Button::new(egui::RichText::new(ref_lbl).font(Tokens::ui(12.0))));
+                    app.auto.add_response("import.reuseLibrary.refresh", &ref_btn, ref_lbl);
+                    if ref_btn.clicked() {
+                        app.server_projects.library_open = true;
+                        want_refresh = true;
+                    }
+                });
+            });
+
+            if !app.server_projects.library_open {
+                return;
+            }
+            if let Some(err) = app.server_projects.library_error.clone() {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(err).font(Tokens::ui(12.0)).color(Color32::from_rgb(239, 68, 68)));
+            }
+            if let Some(overview) = app.server_projects.library_overview.clone() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let summary = tlf!(
+                        "Media: {files} ({media_sz}) · Smooth Cache: {proxy_sz} · Unused: {orphans} ({orphan_sz})",
+                        files = overview.files_count,
+                        media_sz = format_bytes(overview.files_bytes),
+                        proxy_sz = format_bytes(overview.proxies_bytes),
+                        orphans = overview.orphan_file_count,
+                        orphan_sz = format_bytes(overview.orphan_bytes)
+                    );
+                    ui.label(egui::RichText::new(summary).font(Tokens::ui(12.0)).color(t.text_dim));
+                    if overview.orphan_file_count > 0 {
+                        if app.server_projects.library_cleanup_confirm {
+                            let confirm_lbl = if cleaning { tl!("Cleaning…") } else { tl!("Confirm Cleanup") };
+                            let confirm = ui.add_enabled(
+                                !cleaning,
+                                egui::Button::new(egui::RichText::new(confirm_lbl).font(Tokens::semibold(11.5)).color(Color32::WHITE))
+                                    .fill(Color32::from_rgb(220, 38, 38)),
+                            );
+                            if confirm.clicked() {
+                                want_cleanup = true;
+                            }
+                            if ui.button(egui::RichText::new(tl!("Cancel")).font(Tokens::ui(11.5))).clicked() {
+                                app.server_projects.library_cleanup_confirm = false;
+                            }
+                        } else {
+                            let clean_btn = ui.button(egui::RichText::new(tl!("Clean Unused Media")).font(Tokens::ui(11.5)));
+                            app.auto.add_response("import.reuseLibrary.cleanup", &clean_btn, tl!("Clean Unused Media"));
+                            if clean_btn.clicked() {
+                                app.server_projects.library_cleanup_confirm = true;
+                            }
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.server_projects.library_search)
+                        .id(egui::Id::unique("majitv-reuse-media-search"))
+                        .desired_width(ui.available_width())
+                        .hint_text(tl!("Filter existing media by filename…")),
+                );
+                ui.add_space(6.0);
+                let q = app.server_projects.library_search.trim().to_lowercase();
+                let importing_id = app.server_projects.library_importing_id.clone();
+                egui::ScrollArea::vertical().id_salt("majitv-reuse-media-list").max_height(210.0).show(ui, |ui| {
+                    for file in &overview.files {
+                        if !q.is_empty() && !file.name.to_lowercase().contains(&q) {
+                            continue;
+                        }
+                        let already_in_proj = app.session.project.items.values().any(|it| {
+                            matches!(
+                                &it.kind,
+                                filmcraft_project::ItemKind::Media(clip)
+                                    if matches!(&clip.media, filmcraft_project::MediaRef::File { path } if path == &file.path)
+                            )
+                        });
+                        let busy_this = importing_id.as_deref() == Some(file.id.as_str());
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(&file.name).font(Tokens::ui(12.5)).color(t.text));
+                            ui.label(egui::RichText::new(format_bytes(file.bytes)).font(Tokens::ui(11.0)).color(t.text_dim));
+                            if !file.referenced {
+                                ui.label(egui::RichText::new(tl!("Unused")).font(Tokens::ui(10.5)).color(Color32::from_rgb(245, 158, 11)));
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let lbl = if already_in_proj {
+                                    tl!("In Project")
+                                } else if busy_this {
+                                    tl!("Importing…")
+                                } else {
+                                    tl!("Import to Project")
+                                };
+                                let btn = ui.add_enabled(
+                                    !already_in_proj && importing_id.is_none(),
+                                    egui::Button::new(egui::RichText::new(lbl).font(Tokens::ui(11.5))),
+                                );
+                                if btn.clicked() {
+                                    want_reuse = Some(file.clone());
+                                }
+                            });
+                        });
+                    }
+                });
+            }
+        });
+
+    if want_refresh {
+        refresh_library_overview(app, ctx);
+    }
+    if want_cleanup {
+        cleanup_unused_media(app, ctx);
+    }
+    if let Some(file) = want_reuse {
+        reuse_server_file(app, ctx, &file);
     }
 }

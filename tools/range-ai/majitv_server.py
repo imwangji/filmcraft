@@ -682,6 +682,14 @@ class Handler(SimpleHTTPRequestHandler):
                 raise gateway.Failure(str(err), 500) from None
             return self.json(result)
 
+        if sub == "/storage-overview" and self.command == "POST":
+            return self.json(self.server.storage.storage_stats())
+
+        if sub == "/storage-cleanup" and self.command == "POST":
+            parsed = self._read_json_dict(16 * 1024)
+            include_proxies = bool(parsed.get("include_proxies", False))
+            return self.json(self.server.storage.cleanup_unused(include_proxies=include_proxies))
+
         if sub == "/ia-search" and self.command == "POST":
             parsed = self._read_json_dict(64 * 1024)
             query = parsed.get("query") if isinstance(parsed.get("query"), str) else ""
