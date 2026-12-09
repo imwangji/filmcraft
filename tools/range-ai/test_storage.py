@@ -2244,6 +2244,75 @@ class ServerApiTests(unittest.TestCase):
             )
             self.assertGreaterEqual(rc["silence_count"], 1, "Adaptive threshold must detect low-energy pause over soft BGM floor")
 
+    def test_maji54_xiaolin_packaging_blueprint_renderer_and_api(self) -> None:
+        import packaging_blueprint
+        import packaging_renderer
+        import proxies as proxies_mod
+
+        ffmpeg = proxies_mod.find_ffmpeg()
+        if not ffmpeg:
+            self.skipTest("ffmpeg required for MAJI-54 motion-graphics packaging test")
+
+        # 1. Blueprint extracts structured data across diverse Xiaolin templates & avoids occupied_v3
+        sample_srt = (
+            "1\n00:00:02,000 --> 00:00:07,000\n人类生物寿命的天然天花板大约只有120岁，细胞分裂端粒会逐渐耗尽。\n\n"
+            "2\n00:00:14,000 --> 00:00:20,000\n传统医疗只是修补老化的碳基身体，但是AI数字永生想把意识直接上传到云端。\n\n"
+            "3\n00:00:28,000 --> 00:00:34,000\n未来学家库兹韦尔教授预测，人类即将迎来长寿逃逸速度的关键拐点。\n\n"
+            "4\n00:00:42,000 --> 00:00:48,000\n从2012年CRISPR诞生，到2020年AlphaFold突破，再到2030年个性化抗衰普及。\n\n"
+            "5\n00:00:56,000 --> 00:01:02,000\n如果意识真的上传到AI模型里，为什么很多人依然觉得那只是一个拷贝？\n"
+        )
+        bp = packaging_blueprint.build_packaging_blueprint(
+            self.server.storage,
+            project_id="",
+            title="AI永生",
+            start_ms=0,
+            end_ms=65000,
+            style_id="xiaolin_dark",
+            srt=sample_srt,
+            occupied_v3=[(26.0, 36.0)],
+            max_cues=6,
+        )
+        self.assertTrue(bp["ok"])
+        self.assertGreaterEqual(bp["cue_count"], 3)
+        tpls = {c["template"] for c in bp["cues"]}
+        self.assertIn("data_metric", tpls, "Numeric sentence must trigger data_metric")
+        # Must strictly avoid occupied_v3 [26, 36]
+        for c in bp["cues"]:
+            cs, ce = c["timeline_start_sec"], c["timeline_end_sec"]
+            self.assertFalse(cs < 36.3 and ce > 25.7, f"Cue {cs}-{ce} overlapped occupied V3 [26,36]")
+
+        # 2. End-to-end API POST /api/v1/packaging-analyzer/auto-package-io renders real H.264 MP4s + A2 SFX WAVs
+        st, _, data = self.request(
+            "POST",
+            "/api/v1/packaging-analyzer/auto-package-io",
+            body=json.dumps(
+                {
+                    "project_id": "",
+                    "title": "AI永生",
+                    "start_ms": 0,
+                    "end_ms": 40000,
+                    "style_id": "xiaolin_dark",
+                    "srt": sample_srt,
+                    "occupied_v2": [[13.0, 21.0]],
+                    "max_cues": 2,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st, 200)
+        res = json.loads(data)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["placements"]), 2)
+        for p in res["placements"]:
+            self.assertTrue(p["virtual_path"].startswith("/server-files/"))
+            self.assertTrue(p["sfx_virtual_path"].startswith("/server-files/"))
+            mp4_path, _, _ = self.server.storage.resolve_file(p["file_id"])
+            self.assertTrue(mp4_path.is_file())
+            self.assertGreater(mp4_path.stat().st_size, 4000)
+            probe = proxies_mod.probe_media(mp4_path)
+            self.assertTrue(probe["has_video"])
+            self.assertGreaterEqual(probe["duration"], 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

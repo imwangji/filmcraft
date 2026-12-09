@@ -93,7 +93,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $filmFontRoot 'NotoSansSC-Medium.otf') -Destination $filmWeb
     Copy-Item -LiteralPath (Join-Path $filmFontRoot 'NotoSansSC-Bold.otf') -Destination $filmWeb
     Copy-Item -LiteralPath (Join-Path $filmFontRoot 'OFL.txt') -Destination (Join-Path $filmStage 'OFL-NotoSansSC.txt')
-    foreach ($filmFile in @('majitv_server.py', 'storage.py', 'proxies.py', 'range_transcribe.py', 'source_planner.py', 'media_downloader.py', 'project_media_ingest.py', 'media_integrations.py', 'agent_mcp_bridge.py', 'openlist_bridge.py', 'clip_asset_search.py', 'clip_locator.py', 'rough_cut.py', 'auto_broll.py', 'gateway.py', 'mcp_tools.py')) {
+    foreach ($filmFile in @('majitv_server.py', 'storage.py', 'proxies.py', 'range_transcribe.py', 'source_planner.py', 'media_downloader.py', 'project_media_ingest.py', 'media_integrations.py', 'agent_mcp_bridge.py', 'openlist_bridge.py', 'clip_asset_search.py', 'clip_locator.py', 'rough_cut.py', 'auto_broll.py', 'packaging_blueprint.py', 'packaging_renderer.py', 'gateway.py', 'mcp_tools.py')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $filmFile) -Destination $filmStage
     }
     foreach ($filmFile in @('NOTICE', 'ATTRIBUTION.md', 'LICENSE-APACHE', 'LICENSE-MIT')) {

@@ -197,6 +197,14 @@ pub struct State {
     auto_broll_results: Vec<AutoBrollPlacement>,
     auto_broll_results_open: bool,
     auto_broll_error: Option<String>,
+    pkg_style: PackagingStylePreset,
+    auto_pkg_pending: Option<Receiver<Result<AutoPackageResponse, String>>>,
+    auto_pkg_queue: Vec<AutoPackagePlacement>,
+    auto_pkg_import_pending: Option<(String, Receiver<Result<u64, String>>)>,
+    auto_pkg_failed_paths: HashSet<String>,
+    auto_pkg_results: Vec<AutoPackagePlacement>,
+    auto_pkg_results_open: bool,
+    auto_pkg_error: Option<String>,
     cookie_drawer_card: Option<String>,
     cookie_input: String,
     cookie_save_pending: Option<(String, String, Receiver<Result<usize, String>>)>,
@@ -371,6 +379,105 @@ pub struct AutoBrollPlacementSpec {
     pub source_in: Tick,
     pub duration: Tick,
     pub timeline_start: Tick,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum PackagingStylePreset {
+    #[default]
+    XiaolinDark,
+    EditorialPaper,
+    TechSlate,
+}
+
+impl PackagingStylePreset {
+    const fn id(self) -> &'static str {
+        match self {
+            Self::XiaolinDark => "xiaolin_dark",
+            Self::EditorialPaper => "editorial_paper",
+            Self::TechSlate => "tech_slate",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::XiaolinDark => tl!("Style: Xiaolin Dark"),
+            Self::EditorialPaper => tl!("Style: Paper Contrast"),
+            Self::TechSlate => tl!("Style: Tech Slate"),
+        }
+    }
+
+    const fn next(self) -> Self {
+        match self {
+            Self::XiaolinDark => Self::EditorialPaper,
+            Self::EditorialPaper => Self::TechSlate,
+            Self::TechSlate => Self::XiaolinDark,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AutoPackagePlacement {
+    #[serde(default)]
+    pub index: usize,
+    #[serde(default)]
+    pub template: String,
+    #[serde(default)]
+    pub template_label: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub timeline_start_sec: f64,
+    #[serde(default)]
+    pub duration_sec: f64,
+    #[serde(default)]
+    pub layout_mode: String,
+    #[serde(default)]
+    pub pos_x: f64,
+    #[serde(default)]
+    pub pos_y: f64,
+    #[serde(default)]
+    pub enter_x: f64,
+    #[serde(default)]
+    pub enter_y: f64,
+    #[serde(default)]
+    pub virtual_path: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub sfx_preset: String,
+    #[serde(default)]
+    pub sfx_virtual_path: String,
+    #[serde(default)]
+    pub sfx_url: String,
+    #[serde(default)]
+    pub reference_shot_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AutoPackageResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub placements: Vec<AutoPackagePlacement>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AutoPackagePlacementSpec {
+    pub item_id: ItemId,
+    pub timeline_start: Tick,
+    pub duration: Tick,
+    pub floating: bool,
+    pub pos_x: f64,
+    pub pos_y: f64,
+    pub enter_x: f64,
+    pub enter_y: f64,
+    pub sfx_item_id: Option<ItemId>,
 }
 
 fn default_true() -> bool {
@@ -1300,6 +1407,7 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
     poll_integrations_and_agents(app, ctx);
     poll_rough_cut_and_sfx(app, ctx);
     poll_auto_broll(app, ctx);
+    poll_auto_package(app, ctx);
 }
 
 /// Draw the AI Editing Advice panel body.
@@ -1330,6 +1438,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
     draw_toolbar(app, &ctx, &mut child, &t);
     draw_auto_broll_status(app, &mut child, &t);
+    draw_auto_package_status(app, &mut child, &t);
     draw_rough_cut_drawer(app, &ctx, &mut child, &t);
     draw_input_drawer(app, &ctx, &mut child, &t);
     draw_tabs_bar(app, &mut child, &t);
@@ -1512,6 +1621,39 @@ fn draw_toolbar(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, 
         app.auto.add_response("aiAdvice.autoPopulateV2", &broll_btn, broll_label);
         if broll_btn.clicked() {
             request_auto_broll_for_io(app, ctx);
+        }
+
+        let pkg_busy = app.ai_advice.auto_pkg_pending.is_some() || !app.ai_advice.auto_pkg_queue.is_empty();
+        let can_pkg = (has_io || has_clip) && !pkg_busy;
+        let pkg_label = if pkg_busy { tl!("Packaging V3…") } else { tl!("Auto-Package V3") };
+        let pkg_btn = ui
+            .add_enabled(
+                can_pkg,
+                egui::Button::new(RichText::new(pkg_label).font(Tokens::semibold(11.5)).color(if can_pkg { Color32::WHITE } else { t.text_dim }))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .fill(if can_pkg { Color32::from_rgb(139, 92, 246) } else { t.field_bg })
+                    .corner_radius(4.0),
+            )
+            .on_hover_text(tl!("Analyze Xiaolin-style packaging, render motion graphics onto V3 with Motion keyframes + A2 SFX (Ctrl+Z to undo)"))
+            .on_disabled_hover_text(tl!("Mark In/Out (I / O) or select a clip on the timeline first."));
+        app.auto.add_response("aiAdvice.autoPackageV3", &pkg_btn, pkg_label);
+        if pkg_btn.clicked() {
+            request_auto_package_for_io(app, ctx);
+        }
+
+        let style_lbl = app.ai_advice.pkg_style.label();
+        let style_btn = ui
+            .add(
+                egui::Button::new(RichText::new(style_lbl).size(10.5).color(t.text_dim))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .fill(t.field_bg)
+                    .stroke(Stroke::new(1.0, t.separator))
+                    .corner_radius(4.0),
+            )
+            .on_hover_text(tl!("Switch unified Xiaolin packaging visual style"));
+        app.auto.add_response("aiAdvice.pkgStyle", &style_btn, style_lbl);
+        if style_btn.clicked() {
+            app.ai_advice.pkg_style = app.ai_advice.pkg_style.next();
         }
 
         if let Some(doc) = app.ai_advice.doc.clone() {
@@ -3819,6 +3961,12 @@ fn sync_project_source_plan_cache(app: &mut FilmcraftApp, ctx: &egui::Context) {
     app.ai_advice.auto_broll_failed_paths.clear();
     app.ai_advice.auto_broll_results.clear();
     app.ai_advice.auto_broll_error = None;
+    app.ai_advice.auto_pkg_pending = None;
+    app.ai_advice.auto_pkg_queue.clear();
+    app.ai_advice.auto_pkg_import_pending = None;
+    app.ai_advice.auto_pkg_failed_paths.clear();
+    app.ai_advice.auto_pkg_results.clear();
+    app.ai_advice.auto_pkg_error = None;
     app.ai_advice.cookie_drawer_card = None;
     app.ai_advice.ia_open_card = None;
     app.ai_advice.ia_by_card.clear();
@@ -8088,6 +8236,403 @@ fn draw_auto_broll_status(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens)
         });
 }
 
+// ---------------------------------------------------------------------------
+// MAJI-54: Xiaolin-Style Motion-Graphics Auto-Packaging (V3 + A2)
+// ---------------------------------------------------------------------------
+
+fn ensure_video_track_at(session: &mut filmcraft_engine::Session, index: usize) -> Result<u64, filmcraft_engine::EngineError> {
+    loop {
+        let len = session.active_sequence().ok_or_else(|| filmcraft_engine::EngineError::Other("no active sequence".into()))?.video_tracks.len();
+        if len > index {
+            let seq = session.active_sequence().ok_or_else(|| filmcraft_engine::EngineError::Other("no active sequence".into()))?;
+            return Ok(seq.video_tracks[index].id.0);
+        }
+        session.execute("timeline.addTracks", json!({"video": 1, "audio": 0}))?;
+    }
+}
+
+fn ensure_audio_track_at(session: &mut filmcraft_engine::Session, index: usize) -> Result<u64, filmcraft_engine::EngineError> {
+    loop {
+        let len = session.active_sequence().ok_or_else(|| filmcraft_engine::EngineError::Other("no active sequence".into()))?.audio_tracks.len();
+        if len > index {
+            let seq = session.active_sequence().ok_or_else(|| filmcraft_engine::EngineError::Other("no active sequence".into()))?;
+            return Ok(seq.audio_tracks[index].id.0);
+        }
+        session.execute("timeline.addTracks", json!({"video": 0, "audio": 1}))?;
+    }
+}
+
+fn apply_floating_packaging_keyframes(
+    session: &mut filmcraft_engine::Session,
+    clip_id: u64,
+    spec: &AutoPackagePlacementSpec,
+) -> Result<(), filmcraft_engine::EngineError> {
+    let t0 = spec.timeline_start.max(Tick::ZERO);
+    let dur = spec.duration.max(Tick::from_seconds_f64(1.2));
+    let t_end = t0 + dur;
+    let in_dur = Tick::from_seconds_f64(0.28).min(Tick(dur.0 / 4));
+    let out_dur = Tick::from_seconds_f64(0.24).min(Tick(dur.0 / 4));
+    let t_in = t0 + in_dur;
+    let t_out = (t_end - out_dur).max(t_in);
+
+    for (tk, x, y) in [(t0, spec.enter_x, spec.enter_y), (t_in, spec.pos_x, spec.pos_y), (t_out, spec.pos_x, spec.pos_y), (t_end, spec.enter_x, spec.enter_y)] {
+        session
+            .execute("effects.setParam", json!({"clip": clip_id, "effect": "motion", "param": "position", "value": [x, y], "time": tk.0, "keyframe": true}))?;
+    }
+    for (tk, op) in [(t0, 0.0_f64), (t_in, 100.0_f64), (t_out, 100.0_f64), (t_end, 0.0_f64)] {
+        session.execute("effects.setParam", json!({"clip": clip_id, "effect": "opacity", "param": "opacity", "value": op, "time": tk.0, "keyframe": true}))?;
+    }
+    Ok(())
+}
+
+/// Atomically place a batch of rendered Xiaolin packaging motion-graphics clips onto V3
+/// (with Motion slide-in/out + Opacity keyframes for floating overlays) and entry-aligned SFX
+/// onto A2 inside a single `Ctrl+Z` undoable edit group.
+pub fn apply_auto_packaging_batch(session: &mut filmcraft_engine::Session, specs: &[AutoPackagePlacementSpec]) -> Result<(usize, usize), String> {
+    if specs.is_empty() {
+        return Err(tl!("No rendered packaging clips available to place on V3.").to_owned());
+    }
+    session.active_sequence().ok_or_else(|| tl!("No active sequence.").to_owned())?;
+    let mut v3_placed = 0usize;
+    let mut a2_placed = 0usize;
+    session
+        .edit_group("Auto-Package Motion Graphics on V3+A2", |s| {
+            let v3_id = ensure_video_track_at(s, 2)?;
+            let needs_sfx = specs.iter().any(|sp| sp.sfx_item_id.is_some());
+            let a2_id = if needs_sfx { Some(ensure_audio_track_at(s, 1)?) } else { None };
+            for spec in specs {
+                let mut params = json!({
+                    "item": spec.item_id.0,
+                    "track": v3_id,
+                    "time": spec.timeline_start.max(Tick::ZERO).0,
+                    "video": true,
+                    "audio": false,
+                });
+                if let Some(obj) = params.as_object_mut()
+                    && spec.duration > Tick::ZERO
+                {
+                    obj.insert("duration".into(), json!(spec.duration.0));
+                }
+                let res = s.execute("timeline.place", params)?;
+                v3_placed += 1;
+                if spec.floating
+                    && let Some(clip_id) = res.get("clips").and_then(|c| c.as_array()).and_then(|arr| arr.first()).and_then(|v| v.as_u64())
+                {
+                    apply_floating_packaging_keyframes(s, clip_id, spec)?;
+                }
+                if let (Some(sfx_id), Some(audio_track)) = (spec.sfx_item_id, a2_id) {
+                    s.execute(
+                        "timeline.place",
+                        json!({
+                            "item": sfx_id.0,
+                            "audioTrack": audio_track,
+                            "time": spec.timeline_start.max(Tick::ZERO).0,
+                            "video": false,
+                            "audio": true,
+                        }),
+                    )?;
+                    a2_placed += 1;
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    Ok((v3_placed, a2_placed))
+}
+
+fn collect_occupied_track_intervals(session: &filmcraft_engine::Session, track_idx: usize, start: Tick, end: Tick) -> Vec<serde_json::Value> {
+    session
+        .active_sequence()
+        .and_then(|seq| seq.video_tracks.get(track_idx))
+        .map(|tr| tr.items.iter().filter(|it| it.end() > start && it.start < end).map(|it| json!([it.start.seconds(), it.end().seconds()])).collect())
+        .unwrap_or_default()
+}
+
+fn request_auto_package_for_io(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        app.ai_advice.auto_pkg_error = Some(tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned());
+        return;
+    };
+    let (start, end) = if let Some(r) = RangeAnchor::current(app) {
+        (r.start, r.end)
+    } else if let Some((s, e, _)) = selected_clips_range(&app.session) {
+        (s, e)
+    } else {
+        app.ai_advice.auto_pkg_error = Some(tl!("Mark In/Out (I / O) or select a clip on the timeline first.").to_owned());
+        return;
+    };
+    if end <= start {
+        app.ai_advice.auto_pkg_error = Some(tl!("Invalid I/O range for Auto-Package V3.").to_owned());
+        return;
+    }
+    let project_id = active_server_project_id(&app.session).unwrap_or_default();
+    let title = app.session.project.name.clone();
+    let start_ms = tick_to_ms(start);
+    let end_ms = tick_to_ms(end);
+    let srt = extract_range_srt(&app.session, start, end).map(|(s, _)| s).unwrap_or_default();
+    let seg_json: Vec<serde_json::Value> = collect_range_segments(&app.session, start, end)
+        .into_iter()
+        .map(|s| json!({"file_id": s.file_id, "source_in_sec": s.source_in_sec, "duration_sec": s.duration_sec, "timeline_offset_sec": s.timeline_offset_sec, "speed": s.speed}))
+        .collect();
+    let advice_json: Vec<serde_json::Value> = app
+        .ai_advice
+        .doc
+        .as_ref()
+        .map(|d| d.sentences.iter().map(|s| json!({"start_ms": s.start_ms, "end_ms": s.end_ms, "text": s.text, "technique": s.primary_technique})).collect())
+        .unwrap_or_default();
+    let occupied_v2 = collect_occupied_track_intervals(&app.session, 1, start, end);
+    let occupied_v3 = collect_occupied_track_intervals(&app.session, 2, start, end);
+    let style_id = app.ai_advice.pkg_style.id().to_owned();
+
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.auto_pkg_error = None;
+    app.ai_advice.auto_pkg_queue.clear();
+    app.ai_advice.auto_pkg_failed_paths.clear();
+    app.ai_advice.auto_pkg_pending = Some(rx);
+    app.ui.status = tl!("Analyzing Xiaolin packaging blueprint & rendering motion graphics…").to_owned();
+    hook(
+        "auto-package-io".to_owned(),
+        json!({
+            "project_id": project_id,
+            "title": title,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "style_id": style_id,
+            "srt": srt,
+            "segments": seg_json,
+            "advice_sentences": advice_json,
+            "occupied_v2": occupied_v2,
+            "occupied_v3": occupied_v3,
+        }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|val| serde_json::from_value::<AutoPackageResponse>(val).map_err(|e| e.to_string()));
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn poll_auto_package(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if let Some(rx) = app.ai_advice.auto_pkg_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(resp)) => {
+                if !resp.ok && !resp.error.is_empty() {
+                    app.ai_advice.auto_pkg_error = Some(resp.error.clone());
+                    app.ui.status = resp.error;
+                } else if resp.placements.is_empty() {
+                    let msg = if resp.message.is_empty() { tl!("No new V3 packaging cues needed in this I/O range.").to_owned() } else { resp.message };
+                    app.ai_advice.auto_pkg_error = Some(msg.clone());
+                    app.ui.status = msg;
+                } else {
+                    app.ai_advice.auto_pkg_error = None;
+                    app.ai_advice.auto_pkg_failed_paths.clear();
+                    app.ai_advice.auto_pkg_queue = resp.placements.clone();
+                    app.ai_advice.auto_pkg_results = resp.placements;
+                    app.ai_advice.auto_pkg_results_open = true;
+                }
+                ctx.request_repaint();
+            }
+            Ok(Err(err)) => {
+                app.ai_advice.auto_pkg_error = Some(err.clone());
+                app.ui.status = err;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.auto_pkg_pending = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    if let Some((vpath, rx)) = app.ai_advice.auto_pkg_import_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(_)) => {
+                ctx.request_repaint();
+            }
+            Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                app.ai_advice.auto_pkg_failed_paths.insert(vpath);
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.auto_pkg_import_pending = Some((vpath, rx));
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+        }
+    }
+
+    if !app.ai_advice.auto_pkg_queue.is_empty() {
+        advance_auto_package_imports_and_commit(app, ctx);
+    }
+}
+
+fn next_missing_package_media(app: &FilmcraftApp) -> Option<(String, String, u64, Vec<String>)> {
+    for p in &app.ai_advice.auto_pkg_queue {
+        if !p.virtual_path.is_empty()
+            && !app.ai_advice.auto_pkg_failed_paths.contains(&p.virtual_path)
+            && find_project_item_by_path(&app.session, &p.virtual_path).is_none()
+        {
+            return Some((p.virtual_path.clone(), p.url.clone(), p.size, vec![tl!("AI Assets").to_owned(), tl!("AI Packaging").to_owned()]));
+        }
+        if !p.sfx_virtual_path.is_empty()
+            && !app.ai_advice.auto_pkg_failed_paths.contains(&p.sfx_virtual_path)
+            && find_project_item_by_path(&app.session, &p.sfx_virtual_path).is_none()
+        {
+            return Some((p.sfx_virtual_path.clone(), p.sfx_url.clone(), 0, vec![tl!("AI Assets").to_owned(), tl!("AI SFX").to_owned()]));
+        }
+    }
+    None
+}
+
+fn advance_auto_package_imports_and_commit(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if let Some((vpath, url, bytes, bin)) = next_missing_package_media(app) {
+        if let Some(hook) = &app.hooks.import_server_media {
+            let req = crate::hooks::ServerMediaImport {
+                virtual_path: vpath.clone(),
+                file_url: url,
+                bytes,
+                proxy_path: None,
+                proxy_url: None,
+                proxy_bytes: 0,
+                bin_path: bin,
+            };
+            let (tx, rx) = mpsc::channel();
+            let ctx_clone = ctx.clone();
+            app.ai_advice.auto_pkg_import_pending = Some((vpath, rx));
+            hook(
+                req,
+                Box::new(move |res| {
+                    let _ = tx.send(res);
+                    ctx_clone.request_repaint();
+                }),
+            );
+            return;
+        }
+        app.ai_advice.auto_pkg_failed_paths.insert(vpath);
+    }
+
+    let queue = std::mem::take(&mut app.ai_advice.auto_pkg_queue);
+    let mut specs = Vec::new();
+    for p in &queue {
+        if let Some(id) = find_project_item_by_path(&app.session, &p.virtual_path) {
+            let sfx_id = (!p.sfx_virtual_path.is_empty()).then(|| find_project_item_by_path(&app.session, &p.sfx_virtual_path)).flatten();
+            specs.push(AutoPackagePlacementSpec {
+                item_id: id,
+                timeline_start: Tick::from_seconds_f64(p.timeline_start_sec.max(0.0)),
+                duration: Tick::from_seconds_f64(p.duration_sec.max(1.5)),
+                floating: p.layout_mode != "fullscreen",
+                pos_x: p.pos_x,
+                pos_y: p.pos_y,
+                enter_x: p.enter_x,
+                enter_y: p.enter_y,
+                sfx_item_id: sfx_id,
+            });
+        }
+    }
+    match apply_auto_packaging_batch(&mut app.session, &specs) {
+        Ok((v3_cnt, a2_cnt)) => {
+            if let Some(first) = specs.first() {
+                app.session.set_playhead(first.timeline_start);
+            }
+            app.ui.status = tlf!("Placed {v3} motion-graphics packaging clips on V3 + {a2} synced SFX on A2 (Ctrl+Z to undo).", v3 = v3_cnt, a2 = a2_cnt);
+        }
+        Err(err) => {
+            app.ai_advice.auto_pkg_error = Some(err.clone());
+            app.ui.status = err;
+        }
+    }
+    ctx.request_repaint();
+}
+
+fn format_short_tc(sec: f64) -> String {
+    let total = sec.max(0.0).round() as u64;
+    format!("{:02}:{:02}", total / 60, total % 60)
+}
+
+fn draw_auto_package_status(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    let busy = app.ai_advice.auto_pkg_pending.is_some() || !app.ai_advice.auto_pkg_queue.is_empty();
+    let has_err = app.ai_advice.auto_pkg_error.is_some();
+    let has_res = !app.ai_advice.auto_pkg_results.is_empty();
+    if !busy && !has_err && !has_res {
+        return;
+    }
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(139, 92, 246, 18))
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(139, 92, 246, 95)))
+        .corner_radius(5.0)
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let msg = if app.ai_advice.auto_pkg_pending.is_some() {
+                        tl!("Rendering Xiaolin motion-graphics packaging clips…")
+                    } else {
+                        tl!("Importing & placing packaging clips onto V3 + A2…")
+                    };
+                    ui.label(RichText::new(msg).font(Tokens::semibold(10.5)).color(t.text));
+                });
+                return;
+            }
+            if let Some(err) = app.ai_advice.auto_pkg_error.clone() {
+                ui.label(RichText::new(err).size(10.5).color(Color32::from_rgb(239, 68, 68)));
+                return;
+            }
+            let open = app.ai_advice.auto_pkg_results_open;
+            let count = app.ai_advice.auto_pkg_results.len();
+            ui.horizontal(|ui| {
+                let arrow = if open { "-" } else { "+" };
+                let lbl = tlf!("{arrow} Auto-Packaged V3+A2 ({count} motion graphics · Ctrl+Z undo)", arrow = arrow, count = count);
+                if ui.add(egui::Button::new(RichText::new(&lbl).font(Tokens::semibold(10.5)).color(Color32::from_rgb(167, 139, 250))).frame(false)).clicked() {
+                    app.ai_advice.auto_pkg_results_open = !app.ai_advice.auto_pkg_results_open;
+                }
+            });
+            if !app.ai_advice.auto_pkg_results_open {
+                return;
+            }
+            let mut seek_to: Option<Tick> = None;
+            egui::ScrollArea::vertical().id_salt("ai-advice-auto-pkg-list").max_height(150.0).show(ui, |ui| {
+                for p in &app.ai_advice.auto_pkg_results {
+                    ui.horizontal(|ui| {
+                        let tc_str = format_short_tc(p.timeline_start_sec);
+                        let tc = ui.add(
+                            egui::Button::new(RichText::new(&tc_str).font(Tokens::mono(10.0)).color(t.accent))
+                                .fill(t.panel_bg)
+                                .stroke(Stroke::new(1.0, t.separator))
+                                .corner_radius(3.0),
+                        );
+                        if tc.clicked() {
+                            seek_to = Some(Tick::from_seconds_f64(p.timeline_start_sec));
+                        }
+                        let badge_col = match p.template.as_str() {
+                            "side_card" => Color32::from_rgb(56, 189, 248),
+                            "kinetic_callout" => Color32::from_rgb(245, 158, 11),
+                            "data_metric" => Color32::from_rgb(239, 68, 68),
+                            "dual_compare" => Color32::from_rgb(168, 85, 247),
+                            "quote_card" => Color32::from_rgb(16, 185, 129),
+                            _ => Color32::from_rgb(99, 102, 241),
+                        };
+                        paint_subtle_tag(ui, &p.template_label, badge_col);
+                        let desc = if p.reference_shot_name.is_empty() {
+                            format!("{} · {:.1}s", p.summary, p.duration_sec)
+                        } else {
+                            format!("{} · {:.1}s · {}", p.summary, p.duration_sec, p.reference_shot_name)
+                        };
+                        ui.add(egui::Label::new(RichText::new(desc).size(10.5).color(t.text_dim)).truncate());
+                    });
+                }
+            });
+            if let Some(tk) = seek_to {
+                app.session.set_playhead(tk);
+            }
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8662,6 +9207,59 @@ mod tests {
         // Single Ctrl+Z removes all 3 clips together
         assert!(session.undo().is_some());
         assert!(session.active_sequence().unwrap().video_tracks.get(1).is_none_or(|tr| tr.items.is_empty()));
+    }
+
+    #[test]
+    fn apply_auto_packaging_batch_places_v3_with_motion_keyframes_and_a2_sfx_in_one_undo_group() {
+        let mut session = test_session();
+        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
+        let side_card =
+            session.execute("file.newColorMatte", json!({"name": "pkg_side_card.mp4", "color": "#152038", "seconds": 4.5})).unwrap()["item"].as_u64().unwrap();
+        let data_card = session.execute("file.newColorMatte", json!({"name": "pkg_data_metric.mp4", "color": "#0b1120", "seconds": 4.0})).unwrap()["item"]
+            .as_u64()
+            .unwrap();
+        let specs = vec![
+            AutoPackagePlacementSpec {
+                item_id: ItemId(side_card),
+                timeline_start: Tick::from_seconds_f64(4.0),
+                duration: Tick::from_seconds_f64(4.2),
+                floating: true,
+                pos_x: 1560.0,
+                pos_y: 520.0,
+                enter_x: 2260.0,
+                enter_y: 520.0,
+                sfx_item_id: None,
+            },
+            AutoPackagePlacementSpec {
+                item_id: ItemId(data_card),
+                timeline_start: Tick::from_seconds_f64(14.0),
+                duration: Tick::from_seconds_f64(4.0),
+                floating: false,
+                pos_x: 960.0,
+                pos_y: 540.0,
+                enter_x: 960.0,
+                enter_y: 540.0,
+                sfx_item_id: None,
+            },
+        ];
+        let (v3_cnt, a2_cnt) = apply_auto_packaging_batch(&mut session, &specs).unwrap();
+        assert_eq!(v3_cnt, 2);
+        assert_eq!(a2_cnt, 0);
+        let seq = session.active_sequence().unwrap();
+        assert!(seq.video_tracks.len() >= 3, "V3 track must exist");
+        assert_eq!(seq.video_tracks[2].items.len(), 2, "both packaging clips must land on V3");
+        let floating_clip = &seq.video_tracks[2].items[0];
+        let pos_kfs = floating_clip.effect("motion").and_then(|e| e.param("position")).map(|p| p.keyframes.len()).unwrap_or(0);
+        assert_eq!(pos_kfs, 4, "floating side card must have 4 slide-in/slide-out Motion position keyframes");
+        let op_kfs = floating_clip.effect("opacity").and_then(|e| e.param("opacity")).map(|p| p.keyframes.len()).unwrap_or(0);
+        assert_eq!(op_kfs, 4, "floating side card must have 4 fade-in/fade-out Opacity keyframes");
+        let fullscreen_clip = &seq.video_tracks[2].items[1];
+        let full_pos_kfs = fullscreen_clip.effect("motion").and_then(|e| e.param("position")).map(|p| p.keyframes.len()).unwrap_or(0);
+        assert_eq!(full_pos_kfs, 0, "fullscreen MG clip should stay centered without position slide keyframes");
+
+        // Single Ctrl+Z removes both V3 clips cleanly
+        assert!(session.undo().is_some());
+        assert!(session.active_sequence().unwrap().video_tracks.get(2).is_none_or(|tr| tr.items.is_empty()));
     }
 
     #[test]

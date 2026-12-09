@@ -4307,3 +4307,20 @@
 	{arrow} Auto-Populated V2 ({count} shots · Ctrl+Z undo)	{arrow} 本次已铺画面 ({count} 个镜头 · Ctrl+Z 撤销)
 	Library	镜头库
 	FilmLibrary Shots	镜头库精选
+	Auto-Package V3	一键铺包装 (V3)
+	Packaging V3…	正在渲染包装…
+	Analyze Xiaolin-style packaging, render motion graphics onto V3 with Motion keyframes + A2 SFX (Ctrl+Z to undo)	按小林说包装语法分析口播结构，自动渲染 6 类动效包装上 V3 轨并同步 A2 卡点音效（可 Ctrl+Z 撤销）
+	Style: Xiaolin Dark	画风：小林深色
+	Style: Paper Contrast	画风：白底对比
+	Style: Tech Slate	画风：科技冷蓝
+	Switch unified Xiaolin packaging visual style	切换全片统一的包装视觉规范（小林深色杂志 / 白底极简对比 / 科技冷蓝档案）
+	No rendered packaging clips available to place on V3.	没有可铺上 V3 轨的已渲染包装动效。
+	Invalid I/O range for Auto-Package V3.	当前 I/O 区间无效，无法生成包装。
+	Analyzing Xiaolin packaging blueprint & rendering motion graphics…	正在按小林说包装语法拆解并渲染动效包装…
+	No new V3 packaging cues needed in this I/O range.	当前 I/O 区间暂无需要新增的 V3 包装卡点。
+	AI Packaging	AI 包装
+	AI SFX	AI 音效
+	Placed {v3} motion-graphics packaging clips on V3 + {a2} synced SFX on A2 (Ctrl+Z to undo).	已一键铺入 {v3} 条动效包装到 V3 轨 + {a2} 条同步音效到 A2 轨（Ctrl+Z 全部撤销）。
+	Rendering Xiaolin motion-graphics packaging clips…	正在渲染小林说风格动效包装素材…
+	Importing & placing packaging clips onto V3 + A2…	正在将动效包装与同步音效铺上 V3 + A2 轨…
+	{arrow} Auto-Packaged V3+A2 ({count} motion graphics · Ctrl+Z undo)	{arrow} 本次已铺包装 ({count} 条动效 + 同步音效 · Ctrl+Z 撤销)

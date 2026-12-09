@@ -51,6 +51,7 @@ async fn request_packaging_analyzer(endpoint: &str, body: Value, language: Langu
         "source-locate-clips" => "/api/v1/packaging-analyzer/source-locate-clips",
         "rough-cut-plan" => "/api/v1/packaging-analyzer/rough-cut-plan",
         "auto-broll-io" => "/api/v1/packaging-analyzer/auto-broll-io",
+        "auto-package-io" => "/api/v1/packaging-analyzer/auto-package-io",
         "sfx-generate" => "/api/v1/packaging-analyzer/sfx-generate",
         "storage-overview" => "/api/v1/packaging-analyzer/storage-overview",
         "storage-cleanup" => "/api/v1/packaging-analyzer/storage-cleanup",

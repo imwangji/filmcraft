@@ -22,6 +22,7 @@ import media_integrations
 import auto_broll
 import clip_locator
 import openlist_bridge
+import packaging_renderer
 import rough_cut
 import project_media_ingest
 import range_transcribe
@@ -728,6 +729,29 @@ class Handler(SimpleHTTPRequestHandler):
                 occupied_v2=parsed.get("occupied_v2") if isinstance(parsed.get("occupied_v2"), list) else [],
                 max_beats=int(parsed.get("max_beats") or 0),
             )
+            return self.json(result)
+
+        if sub == "/auto-package-io" and self.command == "POST":
+            parsed = self._read_json_dict(1024 * 1024)
+            raw_max = parsed.get("max_cues")
+            max_cues = int(raw_max) if isinstance(raw_max, (int, float)) and int(raw_max) > 0 else None
+            try:
+                result = packaging_renderer.plan_and_render_auto_packaging(
+                    self.server.storage,
+                    project_id=parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else "",
+                    title=parsed.get("title") if isinstance(parsed.get("title"), str) else "",
+                    start_ms=int(parsed.get("start_ms") or 0),
+                    end_ms=int(parsed.get("end_ms") or 0),
+                    style_id=parsed.get("style_id") if isinstance(parsed.get("style_id"), str) else "xiaolin_dark",
+                    srt=parsed.get("srt") if isinstance(parsed.get("srt"), str) else "",
+                    segments=parsed.get("segments") if isinstance(parsed.get("segments"), list) else [],
+                    advice_sentences=parsed.get("advice_sentences") if isinstance(parsed.get("advice_sentences"), list) else [],
+                    occupied_v2=parsed.get("occupied_v2") if isinstance(parsed.get("occupied_v2"), list) else [],
+                    occupied_v3=parsed.get("occupied_v3") if isinstance(parsed.get("occupied_v3"), list) else [],
+                    max_cues=max_cues,
+                )
+            except RuntimeError as err:
+                raise gateway.Failure(str(err), 500) from None
             return self.json(result)
 
         if sub == "/sfx-generate" and self.command == "POST":
