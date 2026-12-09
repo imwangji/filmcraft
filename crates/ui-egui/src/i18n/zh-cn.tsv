@@ -3891,10 +3891,10 @@
 	Drop media files or folders here, or choose below	将素材文件或文件夹拖到这里，或点击下方按钮上传
 	No importable media files were found in the selected folder.	所选文件夹中没有可导入的素材文件。
 	Completed {done} / {total}	已完成 {done} / {total}
-	AI Editing Advice	AI 剪辑建议
+	AI Editing Advice	分析包装方案
 	Mark In and Out points on the timeline first (I / O).	请先在时间线上标记入点和出点（按 I / O）。
-	No captions or transcript in the In/Out range yet. Paste script or SRT in the AI Editing Advice panel.	当前 I/O 区间暂无字幕或转写文本，请在「AI 剪辑建议」面板粘贴口播稿或 SRT 后开始分析。
-	AI editing advice ready: {count} sentences ({action} need packaging).	AI 剪辑建议已就绪：共 {count} 句，其中 {action} 句需包装。
+	No captions or transcript in the In/Out range yet. Paste script or SRT in the AI Editing Advice panel.	当前 I/O 区间暂无字幕或转写文本，请在「分析包装方案」面板粘贴口播稿或 SRT 后开始分析。
+	AI editing advice ready: {count} sentences ({action} need packaging).	2 号 AI 包装方案已就绪：共 {count} 句，其中 {action} 句需包装。
 	AI packaging analyzer request stopped unexpectedly.	AI 包装分析请求意外中断。
 	Analyzing editing & packaging suggestions…	正在分析剪辑与包装建议…
 	Calling local AI packaging analyzer (127.0.0.1:8766).	正在调用本机 AI 剪辑与包装分析服务（127.0.0.1:8766）。
@@ -3912,7 +3912,7 @@
 	Detected format: SRT	已识别格式：SRT 字幕
 	Detected format: Plain text	已识别格式：纯文本口播稿
 	Retry	重试
-	Mark In (I) and Out (O) on the timeline, then right-click the timeline and choose AI Editing Advice. You can also paste spoken script or SRT captions directly.	在时间线上按 I / O 标记区间，然后右键时间线选择「AI 剪辑建议」；也可以直接粘贴口播稿或 SRT 字幕进行分析。
+	Mark In (I) and Out (O) on the timeline, then right-click the timeline and choose AI Editing Advice. You can also paste spoken script or SRT captions directly.	在时间线上按 I / O 标记区间，然后右键选择「分析包装方案」对接 2 号 AI 包装系统；也可以直接粘贴口播稿或 SRT 字幕。
 	Paste Script / SRT…	粘贴口播稿 / SRT…
 	Total {total} · Packaging {action} · Breathers {breather}	共 {total} 句 · 需包装 {action} 句 · 留白 {breather} 句
 	Sentence Advice ({count})	逐句建议（{count}）
@@ -3960,7 +3960,7 @@
 	Extracting range audio on server and transcribing speech…	正在按时间戳从服务端原片提取音频、识别口播并生成剪辑建议…
 	No clips or captions found in the selected In/Out range. Place media on the timeline or paste script / SRT below.	当前 I/O 区间内没有可分析的素材或字幕，请先将素材放到时间线上，或在下方粘贴口播稿 / SRT。
 	Server-side range audio transcription is available in the MAJI TV web server edition. Please paste script or SRT below.	按时间戳自动识别原片口播需连接 MAJI TV 服务端；桌面离线模式请先转写或直接粘贴口播稿 / SRT。
-	Analyze I/O	分析 I/O
+	Analyze I/O	分析包装方案
 	Sync Markers	同步标记
 	Export .md	导出 .md
 	Script	口播稿
@@ -4013,14 +4013,14 @@
 	No captions or server media found in this sequence. Paste script / SRT first.	当前序列没有字幕或已上传的音视频素材，请先在「口播稿」中粘贴内容。
 	Invalid source list response: {error}	推荐片单返回格式无效：{error}
 	Whole-film source recommendations require the MAJI TV web server.	整片推荐片单功能需连接 MAJI TV 服务端。
-	AI Editing Advice (Selected Clip)	AI 剪辑建议（选中片段）
-	AI Editing Advice (This Clip)	AI 剪辑建议（当前片段）
-	AI Editing Advice (I/O Range)	AI 剪辑建议（I/O 区间）
+	AI Editing Advice (Selected Clip)	分析包装方案（选中片段）
+	AI Editing Advice (This Clip)	分析包装方案（当前片段）
+	AI Editing Advice (I/O Range)	分析包装方案（I/O 区间）
 	Select a clip on the timeline first.	请先在时间线上选中一个视频或音频片段。
 	No captions or server media found in the selected clip. Paste script or SRT below.	当前选中片段没有可分析的字幕或服务端原片，请在下方粘贴口播稿 / SRT。
-	Analyze Clip	分析当前片段
+	Analyze Clip	分析包装方案（片段）
 	Mark In/Out (I / O) or select a clip on the timeline first.	请先按 I / O 标记入出点，或在时间线上选中任意片段。
-	Right-click any clip on the timeline (or mark In / Out with I / O) and choose AI Editing Advice. You can also paste spoken script or SRT captions directly.	右键点击时间线上的任意片段（或按 I / O 标记入出点后右键时间线），选择「AI 剪辑建议」即可分析；也可以直接粘贴口播稿或 SRT 字幕。
+	Right-click any clip on the timeline (or mark In / Out with I / O) and choose AI Editing Advice. You can also paste spoken script or SRT captions directly.	右键点击时间线上的任意片段（或按 I / O 标记入出点后右键），选择「分析包装方案」即可对接 2 号 AI 包装系统；也可以直接粘贴口播稿或 SRT 字幕。
 	Fragment	片段
 	Found {count} downloadable public videos.	已找到 {count} 条可下载的公开视频候选。
 	Video search request stopped unexpectedly.	视频搜索请求意外中断。
@@ -4324,3 +4324,5 @@
 	Rendering Xiaolin motion-graphics packaging clips…	正在渲染小林说风格动效包装素材…
 	Importing & placing packaging clips onto V3 + A2…	正在将动效包装与同步音效铺上 V3 + A2 轨…
 	{arrow} Auto-Packaged V3+A2 ({count} motion graphics · Ctrl+Z undo)	{arrow} 本次已铺包装 ({count} 条动效 + 同步音效 · Ctrl+Z 撤销)
+	Open System v2	打开 2 号系统
+	Open 2号 AI Packaging System web workspace (http://127.0.0.1:8770)	打开 2 号 AI 包装系统网页端 (http://127.0.0.1:8770)

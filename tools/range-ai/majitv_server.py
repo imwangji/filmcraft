@@ -32,8 +32,9 @@ import storage
 API = "/api/v1/range-ai"
 STORAGE_API = "/api/v1/storage"
 ANALYZER_API = "/api/v1/packaging-analyzer"
-DEFAULT_ANALYZER_URL = "http://127.0.0.1:8766"
-DEFAULT_ANALYZER_START_SCRIPT = r"Z:\AI包装库\packaging-analyzer\start-server.ps1"
+DEFAULT_ANALYZER_URL = "http://127.0.0.1:8770"
+DEFAULT_ANALYZER_START_SCRIPT = r"Z:\2号AI包装系统\start.ps1"
+ANALYZER_TIMEOUT_SEC = 240
 ANALYZER_BODY_LIMIT = 2 * 1024 * 1024
 ANALYZER_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 REFERENCE = re.compile(r"/v1/shots/[A-Za-z0-9_-]{1,128}/reference\.mp4")
@@ -195,7 +196,7 @@ class Handler(SimpleHTTPRequestHandler):
 
         openlist_cfg = openlist_bridge._load_raw_config(self.server.storage)
         openlist_base = (openlist_cfg.get("url") or "http://127.0.0.1:5244").rstrip("/")
-        analyzer_base = (getattr(self.server, "analyzer_url", "") or os.environ.get("FILMCRAFT_PACKAGING_ANALYZER_URL") or "http://127.0.0.1:8766").rstrip("/")
+        analyzer_base = (getattr(self.server, "analyzer_url", "") or os.environ.get("FILMCRAFT_PACKAGING_ANALYZER_URL") or DEFAULT_ANALYZER_URL).rstrip("/")
         targets = [
             ("packaging_analyzer", f"{analyzer_base}/health"),
             ("film_library", "http://127.0.0.1:8765/"),
@@ -1062,7 +1063,7 @@ class Handler(SimpleHTTPRequestHandler):
             headers={"Content-Type": "application/json; charset=utf-8"},
         )
         try:
-            with _direct_opener().open(req, timeout=60) as resp:
+            with _direct_opener().open(req, timeout=ANALYZER_TIMEOUT_SEC) as resp:
                 return resp.status, resp.read()
         except HTTPError as exc:
             err_bytes = exc.read()

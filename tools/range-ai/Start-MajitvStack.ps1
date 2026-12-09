@@ -5,7 +5,7 @@
     Starts, stops, restarts, or checks health of all 4 local services in one command:
       1. OpenList          (127.0.0.1:5244) - clears proxy env vars automatically so 115 Cloud works
       2. FilmLibrary       (127.0.0.1:8765) - Z:\FilmLibrary local shot & subtitle search
-      3. PackagingAnalyzer (127.0.0.1:8766) - Z:\AI包装库\packaging-analyzer AI editing brain
+      3. PackagingAnalyzer (127.0.0.1:8770) - Z:\2号AI包装系统 (2号 AI 包装系统)
       4. FilmCraft MAJI TV (127.0.0.1:8788) - E:\majitv\filmcraft\app web editor + storage API
 
 .EXAMPLE
@@ -145,20 +145,20 @@ $Services = @(
     },
     @{
         Name       = 'PackagingAnalyzer'
-        Port       = 8766
-        HealthUrl  = 'http://127.0.0.1:8766/health'
+        Port       = 8770
+        HealthUrl  = 'http://127.0.0.1:8770/health'
         Optional   = $true
         StartFn    = {
-            $dir = 'Z:\AI包装库\packaging-analyzer'
-            $srv = Join-Path $dir 'server.py'
-            if (-not (Test-Path -LiteralPath $srv)) {
-                Write-Warning '[SKIP]  Z:\AI包装库\packaging-analyzer not present on this machine.'
+            $backend = 'Z:\2号AI包装系统\backend'
+            $py = Join-Path $backend '.venv\Scripts\python.exe'
+            if (-not (Test-Path -LiteralPath $py)) {
+                Write-Warning '[SKIP]  Z:\2号AI包装系统 backend venv not present on this machine.'
                 return $false
             }
-            Start-Process -FilePath 'py' -ArgumentList @('-3', '-B', '-u', '-X', 'utf8', $srv, '--port', '8766') `
-                -WorkingDirectory $dir -WindowStyle Hidden `
-                -RedirectStandardOutput (Join-Path $LogDir 'packaging-analyzer.out.log') `
-                -RedirectStandardError (Join-Path $LogDir 'packaging-analyzer.err.log') | Out-Null
+            Start-Process -FilePath $py -ArgumentList @('-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', '8770') `
+                -WorkingDirectory $backend -WindowStyle Hidden `
+                -RedirectStandardOutput (Join-Path $LogDir 'packaging-analyzer-v2.out.log') `
+                -RedirectStandardError (Join-Path $LogDir 'packaging-analyzer-v2.err.log') | Out-Null
             return $true
         }
     },

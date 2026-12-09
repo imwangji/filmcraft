@@ -2315,6 +2315,11 @@ class ServerApiTests(unittest.TestCase):
             self.assertTrue(probe["has_video"])
             self.assertGreaterEqual(probe["duration"], 2.0)
 
+    def test_maji57_default_analyzer_v2_port_8770_and_240s_timeout(self) -> None:
+        self.assertEqual(majitv_server.DEFAULT_ANALYZER_URL, "http://127.0.0.1:8770")
+        self.assertIn("2号AI包装系统", majitv_server.DEFAULT_ANALYZER_START_SCRIPT)
+        self.assertGreaterEqual(majitv_server.ANALYZER_TIMEOUT_SEC, 240)
+
 
 if __name__ == "__main__":
     unittest.main()

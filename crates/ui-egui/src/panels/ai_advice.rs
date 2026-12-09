@@ -1037,33 +1037,48 @@ pub fn clip_enabled(session: &filmcraft_engine::Session) -> bool {
     selected_clips_range(session).is_some()
 }
 
-/// Draw the `AI Editing Advice` (`AI 剪辑建议`) button inside a timeline context menu
-/// (ruler or gap) for the active In/Out range.
+/// Draw the `AI Editing Advice` (`分析包装方案`) button inside a timeline context menu
+/// (ruler or gap) for the active In/Out range or selected clip(s).
 pub fn menu_item(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, auto_id: &str) {
+    let has_io = enabled(&app.session);
+    let has_clip = clip_enabled(&app.session);
     let label = tl!("AI Editing Advice");
-    let ok = enabled(&app.session);
+    let ok = has_io || has_clip;
     let mut r = ui.add_enabled(ok, egui::Button::new(label));
     if !ok {
-        r = r.on_disabled_hover_text(tl!("Mark In and Out points on the timeline first (I / O)."));
+        r = r.on_disabled_hover_text(tl!("Mark In/Out (I / O) or select a clip on the timeline first."));
     }
     app.auto.add(auto_id, r.rect, label);
     if r.clicked() {
-        if let Err(error) = open_for_current_range(app, ctx) {
+        let res = if has_io { open_for_current_range(app, ctx) } else { open_for_selected_clips(app, ctx) };
+        if let Err(error) = res {
             app.ui.status = error;
         }
         ui.close();
     }
 }
 
-/// Draw `AI Editing Advice` menu entries inside a timeline clip right-click menu.
+/// Draw `AI Editing Advice` (`分析包装方案`) menu entries inside a timeline clip right-click menu.
 ///
-/// - When no In/Out range is marked, shows a single `AI Editing Advice` button that
-///   analyzes the clicked/selected clip fragment directly without requiring I/O marks.
-/// - When an In/Out range IS also marked, offers both `AI Editing Advice (This Clip)`
-///   and `AI Editing Advice (I/O Range)` so there is no ambiguity.
+/// - When no In/Out range is marked, shows a single `分析包装方案` button that
+///   analyzes the clicked/selected clip fragment directly with 2号AI包装系统.
+/// - When an In/Out range IS also marked, offers both `分析包装方案（I/O 区间）`
+///   and `分析包装方案（当前片段）` so there is no ambiguity.
 pub fn clip_menu_items(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui) {
     let has_io = enabled(&app.session);
     let has_clip = clip_enabled(&app.session);
+
+    if has_io {
+        let io_label = tl!("AI Editing Advice (I/O Range)");
+        let io_btn = ui.add(egui::Button::new(io_label));
+        app.auto.add("timeline.clipMenu.aiEditingAdvice", io_btn.rect, io_label);
+        if io_btn.clicked() {
+            if let Err(error) = open_for_current_range(app, ctx) {
+                app.ui.status = error;
+            }
+            ui.close();
+        }
+    }
 
     let clip_label = if has_io { tl!("AI Editing Advice (This Clip)") } else { tl!("AI Editing Advice") };
     let mut clip_btn = ui.add_enabled(has_clip, egui::Button::new(clip_label));
@@ -1076,18 +1091,6 @@ pub fn clip_menu_items(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egu
             app.ui.status = error;
         }
         ui.close();
-    }
-
-    if has_io {
-        let io_label = tl!("AI Editing Advice (I/O Range)");
-        let io_btn = ui.add(egui::Button::new(io_label));
-        app.auto.add("timeline.clipMenu.aiEditingAdvice", io_btn.rect, io_label);
-        if io_btn.clicked() {
-            if let Err(error) = open_for_current_range(app, ctx) {
-                app.ui.status = error;
-            }
-            ui.close();
-        }
     }
 
     let unit_count = selected_clip_units(&app.session).len();
@@ -1677,6 +1680,14 @@ fn draw_toolbar(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, 
                     crate::links::open(app, ctx, &url);
                 }
             }
+        }
+
+        let open_v2 = ui
+            .add(egui::Button::new(RichText::new(tl!("Open System v2")).size(11.0)).corner_radius(4.0))
+            .on_hover_text(tl!("Open 2号 AI Packaging System web workspace (http://127.0.0.1:8770)"));
+        app.auto.add_response("aiAdvice.openSystemV2", &open_v2, tl!("Open System v2"));
+        if open_v2.clicked() {
+            crate::links::open(app, ctx, "http://127.0.0.1:8770/");
         }
     });
 
