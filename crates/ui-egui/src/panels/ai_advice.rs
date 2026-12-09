@@ -24,31 +24,12 @@ use crate::theme::Tokens;
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_ANALYZER_URL: &str = "http://127.0.0.1:8770";
 
-/// The 8 packaging techniques defined by `API-CONTRACT.md`, in display order.
-const TECHNIQUES: [(&str, &str, &str); 8] = [
-    ("host_punch_in", "Punch-In", "#f59e0b"),
-    ("ae_kinetic_text", "Key Text", "#ec4899"),
-    ("broll_stock", "B-Roll", "#38bdf8"),
-    ("real_interview_news", "Interview", "#ef4444"),
-    ("documentary_film", "Documentary", "#a855f7"),
-    ("motion_graphics", "MG / Graphic", "#6366f1"),
-    ("pip_overlay_card", "Card", "#10b981"),
-    ("clean_host_aroll", "Breather", "#64748b"),
-];
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum TopTab {
     #[default]
     IoAnalysis,
     RecommendedSources,
     AgentHub,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Tab {
-    #[default]
-    Sentences,
-    Checklists,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -111,14 +92,6 @@ impl SourceCategoryTab {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-enum TechniqueFilter {
-    #[default]
-    All,
-    ActionOnly,
-    Technique(String),
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RangeAnchor {
     document: u64,
@@ -146,9 +119,7 @@ pub struct State {
     last_was_clip: bool,
     analyzing_audio: bool,
     top_tab: TopTab,
-    tab: Tab,
     source_cat_tab: SourceCategoryTab,
-    filter: TechniqueFilter,
     doc: Option<AnalysisDoc>,
     pending: Option<Receiver<Result<AnalysisDoc, String>>>,
     error: Option<String>,
@@ -242,11 +213,8 @@ pub struct State {
     openlist_pull_pending: Option<Receiver<Result<OpenListPullJob, String>>>,
     openlist_imported_pull_ids: HashSet<String>,
     openlist_error: Option<String>,
-    checked_tasks: HashSet<String>,
-    expanded_refs: HashSet<String>,
-    expanded_details: HashSet<String>,
+    expanded_sentences: HashSet<String>,
     expanded_source_cards: HashSet<String>,
-    collapsed_groups: HashSet<String>,
 }
 
 /// Whole-project downloadable source recommendation list (`POST /api/v1/packaging-analyzer/source-plan`).
@@ -855,7 +823,6 @@ pub fn open_for_current_range(app: &mut FilmcraftApp, ctx: &egui::Context) -> Re
     app.ai_advice.target_label = None;
     app.ai_advice.last_was_clip = false;
     app.ai_advice.top_tab = TopTab::IoAnalysis;
-    app.ai_advice.tab = Tab::Sentences;
     app.ai_advice.error = None;
     if let Some((srt, is_srt)) = extract_range_srt(&app.session, range.start, range.end) {
         submit_analysis(app, ctx, srt, is_srt);
@@ -894,7 +861,6 @@ pub fn open_for_selected_clips(app: &mut FilmcraftApp, ctx: &egui::Context) -> R
     app.ai_advice.target_label = Some(label);
     app.ai_advice.last_was_clip = true;
     app.ai_advice.top_tab = TopTab::IoAnalysis;
-    app.ai_advice.tab = Tab::Sentences;
     app.ai_advice.error = None;
     if let Some((srt, is_srt)) = extract_range_srt(&app.session, range.start, range.end) {
         submit_analysis(app, ctx, srt, is_srt);
@@ -927,11 +893,7 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
                 app.ai_advice.pending = None;
                 app.ai_advice.analyzing_audio = false;
                 app.ai_advice.error = None;
-                app.ai_advice.filter = TechniqueFilter::All;
-                app.ai_advice.checked_tasks.clear();
-                app.ai_advice.expanded_refs.clear();
-                app.ai_advice.expanded_details.clear();
-                app.ai_advice.collapsed_groups.clear();
+                app.ai_advice.expanded_sentences.clear();
                 let count = doc.sentences.len();
                 let action = doc.summary.action_sentences;
                 app.ai_advice.doc = Some(doc);
@@ -1064,15 +1026,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         return;
     };
 
-    draw_doc_summary_strip(&mut child, &t, &doc);
-    draw_tabs_bar(app, &mut child, &t);
-
     egui::ScrollArea::vertical().id_salt("ai-advice-body-scroll").auto_shrink([false, false]).show(&mut child, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-        match app.ai_advice.tab {
-            Tab::Sentences => draw_sentences_tab(app, &ctx, ui, &t, &doc),
-            Tab::Checklists => draw_checklists_tab(app, &ctx, ui, &t, &doc),
-        }
+        draw_sentences_list(app, &ctx, ui, &t, &doc);
     });
 }
 
@@ -1237,652 +1193,198 @@ fn draw_empty_state(ui: &mut egui::Ui, t: &Tokens) {
     });
 }
 
-fn draw_tabs_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
-    let sent_count = app.ai_advice.doc.as_ref().map_or(0, |d| d.sentences.len());
-    let task_count = app.ai_advice.doc.as_ref().map_or(0, |d| checklist_total(&d.editor_checklists));
-
-    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-            let tabs = [
-                (
-                    Tab::Sentences,
-                    "aiAdvice.tab.sentences",
-                    if sent_count > 0 { tlf!("Sentences ({count})", count = sent_count) } else { tl!("Sentences").to_owned() },
-                ),
-                (
-                    Tab::Checklists,
-                    "aiAdvice.tab.checklists",
-                    if task_count > 0 { tlf!("Checklists ({count})", count = task_count) } else { tl!("Checklists").to_owned() },
-                ),
-            ];
-            for (kind, auto_id, label) in tabs {
-                let active = app.ai_advice.tab == kind;
-                let btn = ui.add(
-                    egui::Button::new(RichText::new(&label).font(if active { Tokens::semibold(11.5) } else { Tokens::ui(11.5) }).color(if active {
-                        t.text
-                    } else {
-                        t.text_dim
-                    }))
-                    .min_size(egui::vec2(0.0, 26.0))
-                    .fill(if active { t.control_surface } else { Color32::TRANSPARENT })
-                    .stroke(if active { Stroke::new(1.0, t.field_border) } else { Stroke::NONE })
-                    .corner_radius(4.0),
-                );
-                app.auto.add_response(auto_id, &btn, &label);
-                if btn.clicked() {
-                    app.ai_advice.tab = kind;
-                }
-            }
-        });
-    });
-}
-
-fn draw_doc_summary_strip(ui: &mut egui::Ui, t: &Tokens, doc: &AnalysisDoc) {
-    // Proportional 5px technique distribution strip + compact stats
-    let total = doc.summary.total_sentences.max(doc.sentences.len()).max(1);
-    let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.0), egui::Sense::hover());
-    ui.painter().rect_filled(bar_rect, 2.5, t.separator);
-    let mut x = bar_rect.min.x;
-    let bar_w = bar_rect.width();
-    let mut counted = 0usize;
-    for &(key, _, hex) in &TECHNIQUES {
-        let n = doc.summary.technique_counts.get(key).copied().unwrap_or(0);
-        if n == 0 {
-            continue;
-        }
-        counted += n;
-        let seg_w = (bar_w * (n as f32 / total as f32)).max(2.0).min(bar_rect.max.x - x);
-        let seg = Rect::from_min_size(egui::pos2(x, bar_rect.min.y), egui::vec2(seg_w, bar_rect.height()));
-        ui.painter().rect_filled(seg, 1.5, parse_hex_color(hex).unwrap_or(t.accent));
-        x += seg_w;
-    }
-    if counted == 0 && !doc.sentences.is_empty() {
-        let act_w = bar_w * (doc.summary.action_sentences as f32 / total as f32);
-        let seg = Rect::from_min_size(bar_rect.min, egui::vec2(act_w, bar_rect.height()));
-        ui.painter().rect_filled(seg, 2.5, t.accent);
-    }
-
-    ui.horizontal(|ui| {
-        let summary_text = tlf!("Packaging {action} / {total} sentences", action = doc.summary.action_sentences, total = doc.summary.total_sentences);
-        ui.label(RichText::new(summary_text).size(11.0).color(t.text_dim));
-        if !doc.total_duration_tc.is_empty() {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(&doc.total_duration_tc).font(Tokens::mono(10.5)).color(t.text_faint));
-            });
-        }
-    });
-}
-
-fn draw_sentences_tab(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, doc: &AnalysisDoc) {
-    // Compact pill filter bar
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-        if draw_filter_pill(ui, t, tl!("All"), None, app.ai_advice.filter == TechniqueFilter::All, "aiAdvice.filter.all", &mut app.auto) {
-            app.ai_advice.filter = TechniqueFilter::All;
-        }
-        if draw_filter_pill(
-            ui,
-            t,
-            tl!("Packaging Only"),
-            Some(t.accent),
-            app.ai_advice.filter == TechniqueFilter::ActionOnly,
-            "aiAdvice.filter.action",
-            &mut app.auto,
-        ) {
-            app.ai_advice.filter = TechniqueFilter::ActionOnly;
-        }
-
-        let mut shown_keys: HashSet<&str> = HashSet::new();
-        for &(key, fallback_label, hex) in &TECHNIQUES {
-            let count = doc.summary.technique_counts.get(key).copied().unwrap_or(0);
-            if count == 0 {
-                continue;
-            }
-            shown_keys.insert(key);
-            let sample = doc.sentences.iter().find(|s| s.primary_technique == key);
-            let chip_color = sample.and_then(|s| parse_hex_color(&s.primary_color)).or_else(|| parse_hex_color(hex)).unwrap_or(t.accent);
-            let active = matches!(&app.ai_advice.filter, TechniqueFilter::Technique(k) if k == key);
-            let label_text = sample.map(|s| s.primary_short.as_str()).filter(|s| !s.is_empty()).unwrap_or_else(|| crate::i18n::t(fallback_label));
-            let text = format!("{label_text} {count}");
-            if draw_filter_pill(ui, t, &text, Some(chip_color), active, &format!("aiAdvice.filter.{key}"), &mut app.auto) {
-                app.ai_advice.filter = TechniqueFilter::Technique(key.to_owned());
-            }
-        }
-        for (key, &count) in &doc.summary.technique_counts {
-            if count == 0 || shown_keys.contains(key.as_str()) {
-                continue;
-            }
-            let sample = doc.sentences.iter().find(|s| s.primary_technique == *key);
-            let chip_color = sample.and_then(|s| parse_hex_color(&s.primary_color)).unwrap_or(t.accent);
-            let active = matches!(&app.ai_advice.filter, TechniqueFilter::Technique(k) if k == key);
-            let label_text = sample
-                .map(|s| {
-                    if !s.primary_short.is_empty() {
-                        s.primary_short.as_str()
-                    } else if !s.primary_label.is_empty() {
-                        s.primary_label.as_str()
-                    } else {
-                        key.as_str()
-                    }
-                })
-                .unwrap_or(key.as_str());
-            let text = format!("{label_text} {count}");
-            if draw_filter_pill(ui, t, &text, Some(chip_color), active, &format!("aiAdvice.filter.{key}"), &mut app.auto) {
-                app.ai_advice.filter = TechniqueFilter::Technique(key.clone());
-            }
-        }
-    });
-
-    ui.add_space(4.0);
-
+fn draw_sentences_list(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, doc: &AnalysisDoc) {
     let playhead = app.session.playhead();
     let base_offset = timeline_offset_tick(app, doc);
 
-    let mut shown = 0usize;
-    for s in &doc.sentences {
-        if !matches_filter(&app.ai_advice.filter, s) {
-            continue;
-        }
-        shown += 1;
+    for (idx, s) in doc.sentences.iter().enumerate() {
+        let num = idx + 1;
         let start_tick = base_offset + ms_to_tick(s.start_ms);
         let end_tick = base_offset + ms_to_tick(s.end_ms.max(s.start_ms + 200));
         let active_playhead = playhead >= start_tick && playhead < end_tick;
-        if s.needs_action {
-            draw_sentence_card(app, ctx, ui, t, s, start_tick, active_playhead);
-        } else {
-            draw_breather_row(app, ui, t, s, start_tick, active_playhead);
-        }
+        draw_sentence_row(app, ctx, ui, t, num, s, start_tick, active_playhead);
     }
-
-    if shown == 0 {
-        ui.add_space(8.0);
-        ui.label(RichText::new(tl!("No sentences match the selected filter.")).size(12.0).color(t.text_dim));
-    }
-}
-
-fn draw_filter_pill(
-    ui: &mut egui::Ui,
-    t: &Tokens,
-    label: &str,
-    dot_color: Option<Color32>,
-    active: bool,
-    auto_id: &str,
-    auto: &mut crate::automation::Registry,
-) -> bool {
-    let accent = dot_color.unwrap_or(t.accent);
-    let fill = if active { Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 48) } else { t.app_bg };
-    let stroke = if active { Stroke::new(1.0, accent) } else { Stroke::new(1.0, t.separator) };
-    let text_color = if active { t.text } else { t.text_dim };
-    let shown = if dot_color.is_some() { format!("● {label}") } else { label.to_owned() };
-    let btn = ui.add(
-        egui::Button::new(RichText::new(&shown).size(10.5).color(if active { text_color } else { dot_color.unwrap_or(text_color) }))
-            .wrap_mode(egui::TextWrapMode::Extend)
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(10.0),
-    );
-    auto.add_response(auto_id, &btn, label);
-    btn.clicked()
-}
-
-fn draw_breather_row(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, s: &SentenceAdvice, start_tick: Tick, active_playhead: bool) {
-    let accent = parse_hex_color(&s.primary_color).unwrap_or(Color32::from_rgb(100, 116, 139));
-    let fill = if active_playhead { Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 28) } else { t.app_bg };
-    let stroke = if active_playhead { Stroke::new(1.0, accent) } else { Stroke::new(1.0, t.separator) };
-
-    let frame_resp =
-        egui::Frame::NONE.fill(fill).stroke(stroke).corner_radius(4.0).inner_margin(egui::Margin { left: 10, right: 8, top: 4, bottom: 4 }).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let tc_label = if !s.start_tc.is_empty() { s.start_tc.clone() } else { format_ms_tc(s.start_ms) };
-                let seek = ui.add(egui::Button::new(RichText::new(&tc_label).font(Tokens::mono(10.5)).color(t.text_dim)).frame(false));
-                app.auto.add_response(&format!("aiAdvice.sentence.{}.seek", s.index), &seek, &tc_label);
-                if seek.on_hover_text(tl!("Jump playhead to this sentence")).clicked() {
-                    app.session.set_playhead(start_tick);
-                }
-                paint_subtle_tag(ui, tl!("Breather"), accent);
-                if !s.text.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(&s.text).size(11.0).color(t.text_faint)).truncate()).on_hover_text(&s.text);
-                }
-            });
-        });
-
-    let left_bar = Rect::from_min_size(frame_resp.response.rect.min, egui::vec2(3.0, frame_resp.response.rect.height()));
-    ui.painter().rect_filled(left_bar, 2.0, accent);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_sentence_card(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, s: &SentenceAdvice, start_tick: Tick, active_playhead: bool) {
-    let badge_color = parse_hex_color(&s.primary_color).unwrap_or(t.accent);
-    let fill = if active_playhead { Color32::from_rgba_unmultiplied(badge_color.r(), badge_color.g(), badge_color.b(), 22) } else { t.control_surface };
-    let stroke = if active_playhead { Stroke::new(1.5, badge_color) } else { Stroke::new(1.0, t.separator) };
-    let card_key = if s.sentence_id.is_empty() { format!("s-{}", s.index) } else { s.sentence_id.clone() };
+fn draw_sentence_row(
+    app: &mut FilmcraftApp,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    num: usize,
+    s: &SentenceAdvice,
+    start_tick: Tick,
+    active_playhead: bool,
+) {
+    let card_key = if s.sentence_id.is_empty() { format!("s-{num}") } else { s.sentence_id.clone() };
+    let expanded = app.ai_advice.expanded_sentences.contains(&card_key);
+    let accent = parse_hex_color(&s.primary_color).unwrap_or(t.accent);
+    let fill = if expanded { t.control_surface } else { t.app_bg };
+    let stroke = if active_playhead { Stroke::new(1.5, accent) } else { Stroke::new(1.0, t.separator) };
 
-    let frame_resp =
-        egui::Frame::NONE.fill(fill).stroke(stroke).corner_radius(6.0).inner_margin(egui::Margin { left: 12, right: 10, top: 8, bottom: 8 }).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+    egui::Frame::NONE.fill(fill).stroke(stroke).corner_radius(5.0).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
 
-            // Row 1: Technique badge + secondary tags + clickable timecode + quick action buttons
-            ui.horizontal_wrapped(|ui| {
-                let badge_label = if !s.primary_short.is_empty() {
-                    s.primary_short.as_str()
-                } else if !s.primary_label.is_empty() {
-                    s.primary_label.as_str()
-                } else {
-                    s.primary_technique.as_str()
-                };
-                paint_badge(ui, badge_label, badge_color);
+        // Collapsed/expanded header row: arrow + sequence number + sentence text
+        let arrow = if expanded { "▾" } else { "▸" };
+        let preview = if s.text.is_empty() { format!("{arrow} {num}.") } else { format!("{arrow} {num}. {}", s.text) };
+        let toggle = ui.add(
+            egui::Button::new(RichText::new(&preview).font(if expanded { Tokens::semibold(11.5) } else { Tokens::ui(11.5) }).color(t.text))
+                .frame(false)
+                .truncate(),
+        );
+        app.auto.add_response(&format!("aiAdvice.sentence.{num}.toggle"), &toggle, &preview);
+        if toggle.clicked() {
+            toggle_checked(&mut app.ai_advice.expanded_sentences, &card_key, !expanded);
+        }
 
-                for sec in &s.secondary_techniques {
-                    let sc = parse_hex_color(&sec.color).unwrap_or(t.text_dim);
-                    let sl = if !sec.short.is_empty() { sec.short.as_str() } else { sec.label.as_str() };
-                    if !sl.is_empty() {
-                        paint_subtle_tag(ui, sl, sc);
-                    }
+        if !expanded {
+            return;
+        }
+
+        ui.separator();
+
+        // Technique badge + clickable timecode
+        ui.horizontal_wrapped(|ui| {
+            let badge_label = if !s.primary_short.is_empty() {
+                s.primary_short.as_str()
+            } else if !s.primary_label.is_empty() {
+                s.primary_label.as_str()
+            } else {
+                s.primary_technique.as_str()
+            };
+            if !badge_label.is_empty() {
+                paint_badge(ui, badge_label, accent);
+            }
+            for sec in &s.secondary_techniques {
+                let sc = parse_hex_color(&sec.color).unwrap_or(t.text_dim);
+                let sl = if !sec.short.is_empty() { sec.short.as_str() } else { sec.label.as_str() };
+                if !sl.is_empty() {
+                    paint_subtle_tag(ui, sl, sc);
                 }
-
-                let tc_label = if !s.start_tc.is_empty() && !s.end_tc.is_empty() {
-                    format!("{} – {}", short_tc(&s.start_tc), short_tc(&s.end_tc))
-                } else {
-                    format!("{} – {}", format_ms_tc(s.start_ms), format_ms_tc(s.end_ms))
-                };
-                let seek = ui.add(
-                    egui::Button::new(RichText::new(&tc_label).font(Tokens::mono(10.5)).color(t.hot_text))
-                        .fill(t.app_bg)
-                        .stroke(Stroke::new(1.0, t.separator))
-                        .corner_radius(3.0),
-                );
-                app.auto.add_response(&format!("aiAdvice.sentence.{}.seek", s.index), &seek, &tc_label);
-                if seek.on_hover_text(tl!("Jump playhead to this sentence")).clicked() {
-                    app.session.set_playhead(start_tick);
-                }
-
-                if active_playhead {
-                    ui.label(RichText::new(tl!("NOW")).font(Tokens::semibold(10.0)).color(badge_color));
-                }
-            });
-
-            // Row 2: Spoken dialogue (clean softer quote)
-            if !s.text.is_empty() {
-                ui.label(RichText::new(&s.text).font(Tokens::ui(11.5)).color(t.text_dim));
             }
-
-            // Row 3: Prominent Action Callout (primary focal point)
-            if !s.editor_action.is_empty() || !s.highlight_keywords.is_empty() {
-                egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 6)).show(
-                    ui,
-                    |ui| {
-                        ui.set_width(ui.available_width());
-                        if !s.editor_action.is_empty() {
-                            ui.label(RichText::new(&s.editor_action).font(Tokens::semibold(12.0)).color(t.text));
-                        }
-                        if !s.highlight_keywords.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(tl!("Keywords:")).size(10.5).color(t.text_faint));
-                                for kw in &s.highlight_keywords {
-                                    paint_subtle_tag(ui, kw, Color32::from_rgb(6, 182, 212));
-                                }
-                            });
-                        }
-                    },
-                );
-            }
-
-            // Row 4: Copyable asset search terms (compact pills)
-            if !s.asset_search_terms.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                    ui.label(RichText::new(tl!("Search:")).size(10.5).color(t.text_faint));
-                    for (ti, term) in s.asset_search_terms.iter().enumerate() {
-                        let btn = ui.add(
-                            egui::Button::new(RichText::new(term).size(10.5).color(t.text))
-                                .fill(t.panel_bg)
-                                .stroke(Stroke::new(1.0, t.field_border))
-                                .corner_radius(10.0),
-                        );
-                        app.auto.add_response(&format!("aiAdvice.sentence.{}.term.{ti}", s.index), &btn, term);
-                        if btn.on_hover_text(tl!("Click to copy search term")).clicked() {
-                            ctx.copy_text(term.clone());
-                            app.ui.status = tlf!("Copied search term: {term}", term = term);
-                        }
-                    }
-                });
-            }
-
-            // Row 5: Progressive-disclosure footer (Details + References + Role)
-            let has_details = !s.reason.is_empty() || !s.sfx_cue.is_empty() || !s.ae_templates.is_empty();
-            let has_refs = !s.reference_examples.is_empty();
-            if has_details || has_refs || !s.editor_role.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    if has_details {
-                        let expanded = app.ai_advice.expanded_details.contains(&card_key);
-                        let label = if expanded { tl!("Hide Details -") } else { tl!("Details +") };
-                        let btn = ui.add(egui::Button::new(RichText::new(label).size(10.5).color(t.text_dim)).frame(false));
-                        app.auto.add_response(&format!("aiAdvice.sentence.{}.details", s.index), &btn, label);
-                        if btn.clicked() {
-                            toggle_checked(&mut app.ai_advice.expanded_details, &card_key, !expanded);
-                        }
-                    }
-
-                    if has_refs {
-                        let expanded = app.ai_advice.expanded_refs.contains(&card_key);
-                        let label = if expanded {
-                            tlf!("Hide References ({count}) -", count = s.reference_examples.len())
-                        } else {
-                            tlf!("References ({count}) +", count = s.reference_examples.len())
-                        };
-                        let btn = ui.add(egui::Button::new(RichText::new(&label).size(10.5).color(t.hot_text)).frame(false));
-                        app.auto.add_response(&format!("aiAdvice.sentence.{}.refs", s.index), &btn, &label);
-                        if btn.clicked() {
-                            toggle_checked(&mut app.ai_advice.expanded_refs, &card_key, !expanded);
-                        }
-                    }
-
-                    if !s.editor_role.is_empty() {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(&s.editor_role).size(10.5).color(t.text_faint));
-                        });
-                    }
-                });
-            }
-
-            // Collapsible Details Drawer (Reason + SFX + AE Templates)
-            if has_details && app.ai_advice.expanded_details.contains(&card_key) {
-                egui::Frame::NONE.fill(t.panel_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::same(7)).show(
-                    ui,
-                    |ui| {
-                        ui.set_width(ui.available_width());
-                        if !s.reason.is_empty() {
-                            ui.label(RichText::new(tlf!("Why: {reason}", reason = s.reason)).size(11.0).color(t.text_dim));
-                        }
-                        if !s.sfx_cue.is_empty() {
-                            ui.label(RichText::new(tlf!("SFX: {sfx}", sfx = s.sfx_cue)).size(11.0).color(t.text_dim));
-                        }
-                        if !s.ae_templates.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(tl!("Templates:")).size(11.0).color(t.text_faint));
-                                for (ti, tpl) in s.ae_templates.iter().enumerate() {
-                                    let caption = if tpl.source.is_empty() { tpl.name.clone() } else { format!("{} · {}", tpl.name, tpl.source) };
-                                    let btn = ui.add(egui::Button::new(RichText::new(&caption).size(11.0).color(t.hot_text)).frame(false));
-                                    app.auto.add_response(&format!("aiAdvice.sentence.{}.tpl.{ti}", s.index), &btn, &caption);
-                                    if btn.clicked() && !tpl.url.is_empty() {
-                                        crate::links::open(app, ctx, &tpl.url);
-                                    }
-                                }
-                            });
-                        }
-                    },
-                );
-            }
-
-            // Collapsible Reference Examples Drawer
-            if has_refs && app.ai_advice.expanded_refs.contains(&card_key) {
-                for (ri, ex) in s.reference_examples.iter().enumerate() {
-                    egui::Frame::NONE.fill(t.panel_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::same(7)).show(
-                        ui,
-                        |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                let heading = if !ex.title.is_empty() { ex.title.as_str() } else { ex.case_id.as_str() };
-                                ui.label(RichText::new(heading).font(Tokens::semibold(11.5)).color(t.text));
-                                if !ex.time_tc.is_empty() {
-                                    ui.label(RichText::new(&ex.time_tc).font(Tokens::mono(10.5)).color(t.text_faint));
-                                }
-                                if !ex.case_id.is_empty() {
-                                    let open = ui.add(
-                                        egui::Button::new(RichText::new(tl!("Open Reference Clip")).font(Tokens::semibold(10.5)).color(Color32::WHITE))
-                                            .fill(t.accent)
-                                            .corner_radius(4.0),
-                                    );
-                                    app.auto.add_response(&format!("aiAdvice.sentence.{}.ref.{ri}.open", s.index), &open, tl!("Open Reference Clip"));
-                                    if open.clicked() {
-                                        let url = reference_clip_url(&ex.case_id);
-                                        crate::links::open(app, ctx, &url);
-                                    }
-                                }
-                            });
-                            if !ex.visual_chain.is_empty() {
-                                ui.label(RichText::new(ex.visual_chain.join(" → ")).size(11.0).color(t.text_dim));
-                            }
-                            if !ex.reason.is_empty() {
-                                ui.label(RichText::new(&ex.reason).size(11.0).color(t.text_dim));
-                            }
-                        },
-                    );
-                }
+            let tc_label = if !s.start_tc.is_empty() && !s.end_tc.is_empty() {
+                format!("{} – {}", short_tc(&s.start_tc), short_tc(&s.end_tc))
+            } else {
+                format!("{} – {}", format_ms_tc(s.start_ms), format_ms_tc(s.end_ms))
+            };
+            let seek = ui.add(
+                egui::Button::new(RichText::new(&tc_label).font(Tokens::mono(10.5)).color(t.hot_text))
+                    .fill(t.app_bg)
+                    .stroke(Stroke::new(1.0, t.separator))
+                    .corner_radius(3.0),
+            );
+            app.auto.add_response(&format!("aiAdvice.sentence.{num}.seek"), &seek, &tc_label);
+            if seek.on_hover_text(tl!("Jump playhead to this sentence")).clicked() {
+                app.session.set_playhead(start_tick);
             }
         });
 
-    // 3px vertical left color bar for instant technique scanning
-    let left_bar = Rect::from_min_size(frame_resp.response.rect.min, egui::vec2(3.5, frame_resp.response.rect.height()));
-    ui.painter().rect_filled(left_bar, 2.0, badge_color);
+        // Full spoken dialogue
+        if !s.text.is_empty() {
+            ui.label(RichText::new(&s.text).font(Tokens::ui(11.5)).color(t.text_dim));
+        }
+
+        // AI packaging plan
+        if !s.editor_action.is_empty() {
+            egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 6)).show(
+                ui,
+                |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(&s.editor_action).font(Tokens::semibold(11.5)).color(t.text));
+                },
+            );
+        }
+
+        if !s.highlight_keywords.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tl!("Keywords:")).size(10.5).color(t.text_faint));
+                for kw in &s.highlight_keywords {
+                    paint_subtle_tag(ui, kw, Color32::from_rgb(6, 182, 212));
+                }
+            });
+        }
+
+        if !s.asset_search_terms.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                ui.label(RichText::new(tl!("Search:")).size(10.5).color(t.text_faint));
+                for (ti, term) in s.asset_search_terms.iter().enumerate() {
+                    let btn = ui.add(
+                        egui::Button::new(RichText::new(term).size(10.5).color(t.text))
+                            .fill(t.panel_bg)
+                            .stroke(Stroke::new(1.0, t.field_border))
+                            .corner_radius(10.0),
+                    );
+                    app.auto.add_response(&format!("aiAdvice.sentence.{num}.term.{ti}"), &btn, term);
+                    if btn.on_hover_text(tl!("Click to copy search term")).clicked() {
+                        ctx.copy_text(term.clone());
+                        app.ui.status = tlf!("Copied search term: {term}", term = term);
+                    }
+                }
+            });
+        }
+
+        if !s.reason.is_empty() {
+            ui.label(RichText::new(tlf!("Why: {reason}", reason = s.reason)).size(11.0).color(t.text_dim));
+        }
+
+        if !s.sfx_cue.is_empty() {
+            ui.label(RichText::new(tlf!("SFX: {sfx}", sfx = s.sfx_cue)).size(11.0).color(t.text_dim));
+        }
+
+        if !s.ae_templates.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tl!("Templates:")).size(11.0).color(t.text_faint));
+                for (ti, tpl) in s.ae_templates.iter().enumerate() {
+                    let caption = if tpl.source.is_empty() { tpl.name.clone() } else { format!("{} · {}", tpl.name, tpl.source) };
+                    let btn = ui.add(egui::Button::new(RichText::new(&caption).size(11.0).color(t.hot_text)).frame(false));
+                    app.auto.add_response(&format!("aiAdvice.sentence.{num}.tpl.{ti}"), &btn, &caption);
+                    if btn.clicked() && !tpl.url.is_empty() {
+                        crate::links::open(app, ctx, &tpl.url);
+                    }
+                }
+            });
+        }
+
+        for (ri, ex) in s.reference_examples.iter().enumerate() {
+            egui::Frame::NONE.fill(t.panel_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::same(7)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let heading = if !ex.title.is_empty() { ex.title.as_str() } else { ex.case_id.as_str() };
+                    ui.label(RichText::new(heading).font(Tokens::semibold(11.5)).color(t.text));
+                    if !ex.time_tc.is_empty() {
+                        ui.label(RichText::new(&ex.time_tc).font(Tokens::mono(10.5)).color(t.text_faint));
+                    }
+                    if !ex.case_id.is_empty() {
+                        let open = ui.add(
+                            egui::Button::new(RichText::new(tl!("Open Reference Clip")).font(Tokens::semibold(10.5)).color(Color32::WHITE))
+                                .fill(t.accent)
+                                .corner_radius(4.0),
+                        );
+                        app.auto.add_response(&format!("aiAdvice.sentence.{num}.ref.{ri}.open"), &open, tl!("Open Reference Clip"));
+                        if open.clicked() {
+                            let url = reference_clip_url(&ex.case_id);
+                            crate::links::open(app, ctx, &url);
+                        }
+                    }
+                });
+                if !ex.visual_chain.is_empty() {
+                    ui.label(RichText::new(ex.visual_chain.join(" → ")).size(11.0).color(t.text_dim));
+                }
+                if !ex.reason.is_empty() {
+                    ui.label(RichText::new(&ex.reason).size(11.0).color(t.text_dim));
+                }
+            });
+        }
+    });
 }
 
 fn short_tc(tc: &str) -> &str {
     // Trim trailing `.000` milliseconds for cleaner display when exact seconds.
     tc.strip_suffix(".000").or_else(|| tc.strip_suffix(",000")).unwrap_or(tc)
-}
-
-fn draw_checklists_tab(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, doc: &AnalysisDoc) {
-    let base_offset = timeline_offset_tick(app, doc);
-    let cl = &doc.editor_checklists;
-    let total = checklist_total(cl);
-    if total == 0 {
-        ui.add_space(8.0);
-        ui.label(RichText::new(tl!("No packaging tasks required for this segment.")).size(12.0).color(t.text_dim));
-        return;
-    }
-
-    let done = app.ai_advice.checked_tasks.len().min(total);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(tlf!("Completed {done} / {total}", done = done, total = total)).font(Tokens::semibold(11.5)).color(t.text));
-    });
-    let (pbar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
-    ui.painter().rect_filled(pbar, 2.0, t.separator);
-    let frac = done as f32 / total as f32;
-    if frac > 0.0 {
-        ui.painter().rect_filled(Rect::from_min_size(pbar.min, egui::vec2(pbar.width() * frac, pbar.height())), 2.0, t.accent);
-    }
-    ui.add_space(4.0);
-
-    draw_media_checklist_group(app, ctx, ui, t, "broll", tl!("B-Roll & Stock Footage"), "#38bdf8", &cl.broll_to_find, base_offset);
-    draw_media_checklist_group(app, ctx, ui, t, "news", tl!("Interviews & News Clips"), "#ef4444", &cl.interviews_news_to_find, base_offset);
-    draw_media_checklist_group(app, ctx, ui, t, "doc", tl!("Documentary & Film Clips"), "#a855f7", &cl.documentary_film_to_find, base_offset);
-    draw_ae_checklist_group(app, ctx, ui, t, &cl.ae_mg_tasks, base_offset);
-    draw_punch_checklist_group(app, ui, t, &cl.punch_in_cues, base_offset);
-}
-
-fn draw_checklist_group_header(
-    app: &mut FilmcraftApp,
-    ui: &mut egui::Ui,
-    t: &Tokens,
-    group_key: &str,
-    heading: &str,
-    color: Color32,
-    (done, total): (usize, usize),
-) -> bool {
-    let collapsed = app.ai_advice.collapsed_groups.contains(group_key);
-    let chevron = if collapsed { "+" } else { "-" };
-    let resp =
-        egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let toggle = ui.add(egui::Button::new(RichText::new(format!("{chevron} ● {heading}")).font(Tokens::semibold(11.5)).color(color)).frame(false));
-                app.auto.add_response(&format!("aiAdvice.checkGroup.{group_key}"), &toggle, heading);
-                if toggle.clicked() {
-                    toggle_checked(&mut app.ai_advice.collapsed_groups, group_key, !collapsed);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(format!("{done} / {total}")).font(Tokens::mono(10.5)).color(if done == total { color } else { t.text_dim }));
-                });
-            });
-        });
-    let _ = resp;
-    !app.ai_advice.collapsed_groups.contains(group_key)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_media_checklist_group(
-    app: &mut FilmcraftApp,
-    ctx: &egui::Context,
-    ui: &mut egui::Ui,
-    t: &Tokens,
-    group_key: &str,
-    heading: &str,
-    hex: &str,
-    items: &[ChecklistMediaItem],
-    base_offset: Tick,
-) {
-    if items.is_empty() {
-        return;
-    }
-    let color = parse_hex_color(hex).unwrap_or(t.accent);
-    let done = (0..items.len()).filter(|i| app.ai_advice.checked_tasks.contains(&format!("{group_key}-{i}"))).count();
-    if !draw_checklist_group_header(app, ui, t, group_key, heading, color, (done, items.len())) {
-        return;
-    }
-    for (idx, item) in items.iter().enumerate() {
-        let task_id = format!("{group_key}-{idx}");
-        let mut checked = app.ai_advice.checked_tasks.contains(&task_id);
-        let fill = if checked { t.app_bg } else { t.control_surface };
-        egui::Frame::NONE.fill(fill).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::same(7)).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui.checkbox(&mut checked, "").changed() {
-                    toggle_checked(&mut app.ai_advice.checked_tasks, &task_id, checked);
-                }
-                draw_timecode_seek(app, ui, t, short_tc(&item.timecode), base_offset, &format!("aiAdvice.check.{task_id}.seek"));
-                if !item.action.is_empty() {
-                    let mut rt = RichText::new(&item.action).font(Tokens::semibold(11.5)).color(if checked { t.text_faint } else { t.text });
-                    if checked {
-                        rt = rt.strikethrough();
-                    }
-                    ui.label(rt);
-                }
-            });
-            if !item.sentence.is_empty() {
-                let mut rt = RichText::new(&item.sentence).size(11.0).color(if checked { t.text_faint } else { t.text_dim });
-                if checked {
-                    rt = rt.strikethrough();
-                }
-                ui.label(rt);
-            }
-            if !item.search_terms.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                    for (ti, term) in item.search_terms.iter().enumerate() {
-                        let b = ui.add(
-                            egui::Button::new(RichText::new(term).size(10.5)).fill(t.panel_bg).stroke(Stroke::new(1.0, t.field_border)).corner_radius(10.0),
-                        );
-                        app.auto.add_response(&format!("aiAdvice.check.{task_id}.term.{ti}"), &b, term);
-                        if b.on_hover_text(tl!("Click to copy search term")).clicked() {
-                            ctx.copy_text(term.clone());
-                            app.ui.status = tlf!("Copied search term: {term}", term = term);
-                        }
-                    }
-                });
-            }
-        });
-    }
-}
-
-fn draw_ae_checklist_group(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, items: &[ChecklistAeMgItem], base_offset: Tick) {
-    if items.is_empty() {
-        return;
-    }
-    let color = parse_hex_color("#ec4899").unwrap_or(t.accent);
-    let done = (0..items.len()).filter(|i| app.ai_advice.checked_tasks.contains(&format!("ae-{i}"))).count();
-    if !draw_checklist_group_header(app, ui, t, "ae", tl!("AE / Motion Graphics Tasks"), color, (done, items.len())) {
-        return;
-    }
-    for (idx, item) in items.iter().enumerate() {
-        let task_id = format!("ae-{idx}");
-        let mut checked = app.ai_advice.checked_tasks.contains(&task_id);
-        let fill = if checked { t.app_bg } else { t.control_surface };
-        egui::Frame::NONE.fill(fill).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::same(7)).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui.checkbox(&mut checked, "").changed() {
-                    toggle_checked(&mut app.ai_advice.checked_tasks, &task_id, checked);
-                }
-                draw_timecode_seek(app, ui, t, short_tc(&item.timecode), base_offset, &format!("aiAdvice.check.{task_id}.seek"));
-                if !item.technique.is_empty() {
-                    paint_subtle_tag(ui, &item.technique, color);
-                }
-            });
-            if !item.action.is_empty() {
-                let mut rt = RichText::new(&item.action).font(Tokens::semibold(11.5)).color(if checked { t.text_faint } else { t.text });
-                if checked {
-                    rt = rt.strikethrough();
-                }
-                ui.label(rt);
-            }
-            if !item.sentence.is_empty() {
-                let mut rt = RichText::new(&item.sentence).size(11.0).color(if checked { t.text_faint } else { t.text_dim });
-                if checked {
-                    rt = rt.strikethrough();
-                }
-                ui.label(rt);
-            }
-            if !item.keywords.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    for kw in &item.keywords {
-                        paint_subtle_tag(ui, kw, Color32::from_rgb(6, 182, 212));
-                    }
-                });
-            }
-            if !item.templates.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    for (ti, tpl) in item.templates.iter().enumerate() {
-                        let btn = ui.add(egui::Button::new(RichText::new(&tpl.name).size(11.0).color(t.hot_text)).frame(false));
-                        app.auto.add_response(&format!("aiAdvice.check.{task_id}.tpl.{ti}"), &btn, &tpl.name);
-                        if btn.clicked() && !tpl.url.is_empty() {
-                            crate::links::open(app, ctx, &tpl.url);
-                        }
-                    }
-                });
-            }
-        });
-    }
-}
-
-fn draw_punch_checklist_group(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, items: &[ChecklistPunchInItem], base_offset: Tick) {
-    if items.is_empty() {
-        return;
-    }
-    let color = parse_hex_color("#f59e0b").unwrap_or(t.accent);
-    let done = (0..items.len()).filter(|i| app.ai_advice.checked_tasks.contains(&format!("punch-{i}"))).count();
-    if !draw_checklist_group_header(app, ui, t, "punch", tl!("Host Punch-In Cues"), color, (done, items.len())) {
-        return;
-    }
-    for (idx, item) in items.iter().enumerate() {
-        let task_id = format!("punch-{idx}");
-        let mut checked = app.ai_advice.checked_tasks.contains(&task_id);
-        let fill = if checked { t.app_bg } else { t.control_surface };
-        egui::Frame::NONE.fill(fill).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::same(7)).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui.checkbox(&mut checked, "").changed() {
-                    toggle_checked(&mut app.ai_advice.checked_tasks, &task_id, checked);
-                }
-                draw_timecode_seek(app, ui, t, short_tc(&item.timecode), base_offset, &format!("aiAdvice.check.{task_id}.seek"));
-                if !item.action.is_empty() {
-                    let mut rt = RichText::new(&item.action).font(Tokens::semibold(11.5)).color(if checked { t.text_faint } else { t.text });
-                    if checked {
-                        rt = rt.strikethrough();
-                    }
-                    ui.label(rt);
-                }
-            });
-            if !item.sentence.is_empty() {
-                let mut rt = RichText::new(&item.sentence).size(11.0).color(if checked { t.text_faint } else { t.text_dim });
-                if checked {
-                    rt = rt.strikethrough();
-                }
-                ui.label(rt);
-            }
-            if !item.sfx_cue.is_empty() {
-                ui.label(RichText::new(tlf!("SFX: {sfx}", sfx = item.sfx_cue)).size(10.5).color(t.text_faint));
-            }
-        });
-    }
 }
 
 fn draw_timecode_seek(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, timecode: &str, base_offset: Tick, auto_id: &str) {
@@ -1944,18 +1446,6 @@ fn paint_subtle_tag(ui: &mut egui::Ui, text: &str, color: Color32) {
     let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 32);
     let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 110));
     paint_pill(ui, text, PillStyle { font: Tokens::ui(10.5), fg: color, fill, stroke, pad: egui::vec2(6.0, 2.0), radius: 4.0 });
-}
-
-fn checklist_total(cl: &EditorChecklists) -> usize {
-    cl.broll_to_find.len() + cl.interviews_news_to_find.len() + cl.documentary_film_to_find.len() + cl.ae_mg_tasks.len() + cl.punch_in_cues.len()
-}
-
-fn matches_filter(filter: &TechniqueFilter, s: &SentenceAdvice) -> bool {
-    match filter {
-        TechniqueFilter::All => true,
-        TechniqueFilter::ActionOnly => s.needs_action,
-        TechniqueFilter::Technique(t) => s.primary_technique == *t,
-    }
 }
 
 fn timeline_offset_tick(app: &FilmcraftApp, doc: &AnalysisDoc) -> Tick {
