@@ -483,6 +483,15 @@ class Storage:
         except OSError:
             shutil.rmtree(folder, ignore_errors=True)
             raise gateway.Failure("导入本地媒体文件到服务器存储失败。", 500) from None
+        # Also copy matching sibling .srt/.vtt subtitle sidecar if present (preserves dialogue cues for clip_locator)
+        for sub_ext in (".srt", ".vtt"):
+            sib = src.with_suffix(sub_ext)
+            if sib.is_file() and sib.stat().st_size > 0:
+                try:
+                    shutil.copy2(sib, folder / f"{target.stem}{sub_ext}")
+                except OSError:
+                    pass
+                break
         proxy_status = self.proxies.ensure(file_id, target, clean_name)
         return {
             "id": file_id,

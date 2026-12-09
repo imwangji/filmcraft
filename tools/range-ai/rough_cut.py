@@ -18,6 +18,7 @@ import storage as storage_mod
 
 _SILENCE_START_RE = re.compile(r"silence_start:\s*([0-9.]+)")
 _SILENCE_END_RE = re.compile(r"silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)")
+_MEAN_VOL_RE = re.compile(r"mean_volume:\s*([-0-9.]+)\s*dB")
 _FILLER_EXACT_RE = re.compile(
     r"^(?:嗯+|啊+|呃+|额+|哦+|那个+|就是说?|然后呢?|对吧|这个+|um+|uh+|erm+|hmm+|like|you know)[，。,.!！?？\s]*$",
     re.IGNORECASE,
@@ -50,6 +51,30 @@ SFX_PRESETS: dict[str, tuple[str, str]] = {
         "afade=t=out:st=0.74:d=0.11",
     ),
 }
+
+
+def _probe_mean_volume_db(ffmpeg: str, file_path: Path, source_in_sec: float, duration_sec: float) -> float | None:
+    sample_dur = min(max(5.0, duration_sec), 90.0)
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-nostats",
+        "-ss",
+        f"{max(0.0, source_in_sec):.3f}",
+        "-t",
+        f"{sample_dur:.3f}",
+        "-i",
+        str(file_path),
+        "-vn",
+        "-af",
+        "volumedetect",
+        "-f",
+        "null",
+        "-",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False)
+    m = _MEAN_VOL_RE.search(proc.stderr or "")
+    return float(m.group(1)) if m else None
 
 
 def _detect_silences_in_segment(
@@ -202,18 +227,32 @@ def plan_rough_cut(
             tl_start = float(seg.get("timeline_start_sec") or 0.0)
             if dur <= 0.2:
                 continue
-            raw_regions.extend(
-                _detect_silences_in_segment(
-                    ffmpeg,
-                    fpath,
-                    source_in_sec=src_in,
-                    duration_sec=dur,
-                    timeline_start_sec=tl_start,
-                    min_silence_sec=min_silence_sec,
-                    pad_sec=pad_sec,
-                    noise_db=noise_db,
-                )
+            seg_regions = _detect_silences_in_segment(
+                ffmpeg,
+                fpath,
+                source_in_sec=src_in,
+                duration_sec=dur,
+                timeline_start_sec=tl_start,
+                min_silence_sec=min_silence_sec,
+                pad_sec=pad_sec,
+                noise_db=noise_db,
             )
+            # Adaptive retry for talking-head recordings with room tone or soft BGM (where -32 dB finds 0 pauses)
+            if not seg_regions and noise_db <= -30.0:
+                mean_db = _probe_mean_volume_db(ffmpeg, fpath, src_in, dur)
+                if mean_db is not None and mean_db > -28.0:
+                    adaptive_db = max(-29.0, min(-18.0, mean_db - 3.0))
+                    seg_regions = _detect_silences_in_segment(
+                        ffmpeg,
+                        fpath,
+                        source_in_sec=src_in,
+                        duration_sec=dur,
+                        timeline_start_sec=tl_start,
+                        min_silence_sec=min_silence_sec,
+                        pad_sec=pad_sec,
+                        noise_db=adaptive_db,
+                    )
+            raw_regions.extend(seg_regions)
 
     raw_regions.extend(_detect_filler_blocks(srt))
     merged = _merge_regions(raw_regions)

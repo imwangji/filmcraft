@@ -2162,6 +2162,88 @@ class ServerApiTests(unittest.TestCase):
             self.assertEqual(p1["source_kind"], "film_library")
             self.assertGreater(p1["timeline_start_sec"], p0["timeline_start_sec"] + p0["duration_sec"])
 
+    def test_maji53_regression_occupied_v2_asr_cache_and_adaptive_rough_cut(self) -> None:
+        import auto_broll
+        import clip_asset_search
+        import media_integrations
+        import proxies as proxies_mod
+        import range_transcribe
+        import rough_cut
+        from unittest import mock as umock
+
+        # 1. Auto-B-Roll skips occupied_v2 intervals, scales long ranges beyond 10 beats, and penalizes <3.2s micro-shots
+        long_srt = "\n\n".join(
+            f"{i + 1}\n00:{(i * 10) // 60:02d}:{(i * 10) % 60:02d},000 --> 00:{(i * 10 + 5) // 60:02d}:{(i * 10 + 5) % 60:02d},000\n第{i + 1}段人工智能科技讨论\n"
+            for i in range(30)
+        )
+        beats = auto_broll._build_visual_beats(
+            start_sec=0.0,
+            end_sec=300.0,
+            srt_text=long_srt,
+            advice_sentences=[],
+            max_beats=0,
+            occupied_v2=[(18.0, 26.0), (98.0, 108.0)],
+        )
+        self.assertGreater(len(beats), 10, "5-minute I/O must dynamically scale beyond hardcoded 10 beats")
+        for b in beats:
+            bs, be = b["timeline_start_sec"], b["timeline_start_sec"] + b["duration_sec"]
+            self.assertFalse(bs < 27.0 and be > 17.0, f"Beat {bs}-{be} overlapped occupied V2 [18,26]")
+            self.assertFalse(bs < 109.0 and be > 97.0, f"Beat {bs}-{be} overlapped occupied V2 [98,108]")
+
+        # 2. range_transcribe disk cache avoids calling Whisper twice for the exact same segment
+        ffmpeg = proxies_mod.find_ffmpeg()
+        if ffmpeg:
+            wav_p = Path(self.tmp.name) / "asr_cache_src.wav"
+            subprocess.run(
+                [ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=2.0", str(wav_p)],
+                check=True,
+            )
+            rec = self.server.storage.ingest_local_file(wav_p, "asr_cache_src.wav")
+            segs = [{"file_id": rec["id"], "source_in_sec": 0.0, "duration_sec": 2.0, "timeline_offset_sec": 0.0, "speed": 1.0}]
+            with umock.patch.object(range_transcribe, "transcribe_wav_to_srt", return_value="1\n00:00:00,000 --> 00:00:01,500\n测试缓存\n") as mocked_asr:
+                s1 = range_transcribe.transcribe_range(self.server.storage, segs, 0, 2000)
+                s2 = range_transcribe.transcribe_range(self.server.storage, segs, 0, 2000)
+                self.assertEqual(s1, s2)
+                self.assertEqual(mocked_asr.call_count, 1, "Second identical ASR call must hit _asr_cache")
+
+            # 3. Adaptive rough-cut detects pauses on audio with soft BGM floor (-24 dB) where -32 dB finds 0 pauses
+            bgm_wav = Path(self.tmp.name) / "speech_over_soft_bgm.wav"
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=1.5,volume=-12dB",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anoisesrc=d=2.2:c=pink:r=48000:a=0.025",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=520:duration=1.5,volume=-12dB",
+                    "-filter_complex",
+                    "[0:a][1:a][2:a]concat=n=3:v=0:a=1[out]",
+                    "-map",
+                    "[out]",
+                    str(bgm_wav),
+                ],
+                check=True,
+            )
+            bgm_rec = self.server.storage.ingest_local_file(bgm_wav, "speech_over_soft_bgm.wav")
+            rc = rough_cut.plan_rough_cut(
+                self.server.storage,
+                segments=[{"file_id": bgm_rec["id"], "source_in_sec": 0.0, "duration_sec": 5.2, "timeline_start_sec": 0.0}],
+                min_silence_sec=0.75,
+                pad_sec=0.12,
+                noise_db=-32.0,
+            )
+            self.assertGreaterEqual(rc["silence_count"], 1, "Adaptive threshold must detect low-energy pause over soft BGM floor")
+
 
 if __name__ == "__main__":
     unittest.main()

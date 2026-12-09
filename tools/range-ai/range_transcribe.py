@@ -10,6 +10,8 @@ to produce millisecond-accurate SRT aligned to the original sequence timeline.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -331,6 +333,39 @@ def transcribe_range(
     if not resolved:
         raise gateway.Failure("所选时间区间内没有有效的音视频片段。", 400)
 
+    # Deterministic disk cache keyed on exact file identity + timestamps so repeated runs are instant (<5ms)
+    cache_dir = store.projects_root / "_asr_cache"
+    cache_key_parts = []
+    for seg in resolved:
+        p = Path(seg["path"])
+        try:
+            st = p.stat()
+            sig = (str(p.name), st.st_size, int(st.st_mtime))
+        except OSError:
+            sig = (str(p.name), 0, 0)
+        cache_key_parts.append(
+            [
+                sig[0],
+                sig[1],
+                sig[2],
+                round(float(seg["source_in_sec"]), 3),
+                round(float(seg["duration_sec"]), 3),
+                round(float(seg["timeline_offset_sec"]), 3),
+                round(float(seg["speed"]), 3),
+            ]
+        )
+    digest = hashlib.sha256(
+        json.dumps([range_start_ms, range_end_ms, cache_key_parts], separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:24]
+    cache_file = cache_dir / f"{digest}.srt"
+    if cache_file.is_file():
+        try:
+            cached_srt = cache_file.read_text(encoding="utf-8")
+            if cached_srt.strip():
+                return cached_srt
+        except OSError:
+            pass
+
     with tempfile.TemporaryDirectory(prefix="filmcraft-range-asr-") as tmp:
         wav_path = Path(tmp) / "range.wav"
         cmd = build_ffmpeg_extract_cmd(ffmpeg_bin, resolved, range_duration_sec, wav_path)
@@ -340,4 +375,10 @@ def transcribe_range(
             if "does not contain any stream" in detail or "matches no streams" in detail:
                 raise gateway.Failure("所选区间内的视频素材没有音轨，无法自动识别口播，请在面板中手动粘贴口播稿或 SRT。", 400)
             raise gateway.Failure(f"切取区间音频失败：{detail[:240] or 'ffmpeg 返回异常'}", 500)
-        return transcribe_wav_to_srt(wav_path, range_start_ms)
+        srt_out = transcribe_wav_to_srt(wav_path, range_start_ms)
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(srt_out, encoding="utf-8")
+        except OSError:
+            pass
+        return srt_out

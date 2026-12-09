@@ -28,7 +28,7 @@ import source_planner
 import storage as storage_mod
 
 
-MAX_BEATS_PER_IO = 14
+MAX_BEATS_PER_IO = 48
 VISUAL_TECHNIQUES = frozenset(
     {"b_roll", "movie_clip", "visual_card", "archive_footage", "documentary_clip", "montage", "overlay", "cutaway"}
 )
@@ -61,6 +61,13 @@ def _extract_tokens(text: str) -> set[str]:
     return ascii_toks | zh_toks
 
 
+def _overlaps_occupied(start: float, end: float, occupied: list[tuple[float, float]], margin: float = 1.2) -> bool:
+    for os_s, oe_s in occupied:
+        if start < (oe_s + margin) and end > (os_s - margin):
+            return True
+    return False
+
+
 def _build_visual_beats(
     *,
     start_sec: float,
@@ -68,12 +75,15 @@ def _build_visual_beats(
     srt_text: str,
     advice_sentences: list[dict[str, Any]],
     max_beats: int,
+    occupied_v2: list[tuple[float, float]] | None = None,
 ) -> list[dict[str, Any]]:
     """Select well-paced, non-overlapping visual cutaway beats inside `[start_sec, end_sec]`."""
     span = max(0.0, end_sec - start_sec)
     if span < 2.0:
         return []
-    max_beats = max(1, min(int(max_beats or 10), MAX_BEATS_PER_IO))
+    occupied = occupied_v2 or []
+    auto_target = max(2, min(MAX_BEATS_PER_IO, int(round(span / 11.0))))
+    max_beats = max(1, min(int(max_beats or auto_target), MAX_BEATS_PER_IO))
 
     candidates: list[dict[str, Any]] = []
 
@@ -117,8 +127,8 @@ def _build_visual_beats(
             for b in blocks
             if float(b.get("end_sec") or 0.0) > start_sec and float(b.get("start_sec") or 0.0) < end_sec
         ]
-        # Group into ~5-8s spoken clusters spaced across the I/O range
-        stride = max(6.5, span / max(1, min(max_beats, max(2, int(span // 8.0)))))
+        # Group into ~4-6s spoken clusters spaced across the I/O range
+        stride = max(6.0, max(0.0, span - 4.0) / max(1, min(max_beats, max(2, int(span // 8.0)))))
         next_allowed = start_sec + min(1.5, span * 0.1)
         idx = 0
         while idx < len(in_range) and len(candidates) < max_beats:
@@ -174,15 +184,19 @@ def _build_visual_beats(
                     }
                 )
 
-    # Enforce strict non-overlap with >= 1.5s natural breathing gap between V2 shots
+    # Enforce strict non-overlap with >= 1.5s natural breathing gap AND skip existing V2 clips
     candidates.sort(key=lambda c: c["timeline_start_sec"])
     paced: list[dict[str, Any]] = []
     last_end = -1e9
     for c in candidates:
-        if c["timeline_start_sec"] < last_end + 1.5:
+        c_start = c["timeline_start_sec"]
+        c_end = c_start + c["duration_sec"]
+        if c_start < last_end + 1.5:
+            continue
+        if _overlaps_occupied(c_start, c_end, occupied):
             continue
         paced.append(c)
-        last_end = c["timeline_start_sec"] + c["duration_sec"]
+        last_end = c_end
         if len(paced) >= max_beats:
             break
     return paced
@@ -293,7 +307,8 @@ def plan_auto_broll_for_io(
     srt: str = "",
     segments: list[dict[str, Any]] | None = None,
     advice_sentences: list[dict[str, Any]] | None = None,
-    max_beats: int = 8,
+    occupied_v2: list[Any] | None = None,
+    max_beats: int = 0,
 ) -> dict[str, Any]:
     """Plan and stage ready-to-place V2 visual cutaways for `[start_ms, end_ms]`."""
     start_ms = max(0, int(start_ms or 0))
@@ -303,6 +318,15 @@ def plan_auto_broll_for_io(
 
     start_sec = start_ms / 1000.0
     end_sec = end_ms / 1000.0
+    parsed_occupied: list[tuple[float, float]] = []
+    for pair in occupied_v2 or []:
+        if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+            try:
+                s_val, e_val = float(pair[0]), float(pair[1])
+                if e_val > s_val:
+                    parsed_occupied.append((s_val, e_val))
+            except (TypeError, ValueError):
+                continue
 
     # 1. Obtain timed SRT for the I/O range (transcribe on GPU if no captions exist)
     srt_text = (srt or "").strip()
@@ -312,16 +336,17 @@ def plan_auto_broll_for_io(
         except Exception:
             srt_text = ""
 
-    # 2. Build paced visual beats across `[start_sec, end_sec]`
+    # 2. Build paced visual beats across `[start_sec, end_sec]` avoiding already-occupied V2 clips
     beats = _build_visual_beats(
         start_sec=start_sec,
         end_sec=end_sec,
         srt_text=srt_text,
         advice_sentences=advice_sentences or [],
         max_beats=max_beats,
+        occupied_v2=parsed_occupied,
     )
     if not beats:
-        raise gateway.Failure("当前 I/O 区间内未能规划出可铺画面的时间点。", 400)
+        raise gateway.Failure("当前 I/O 区间内没有可新铺画面的空位（V2 可能已铺满）。", 400)
 
     # 3. Generate concise Chinese visual search queries per beat
     beat_queries = _generate_beat_queries(title, beats)
@@ -329,8 +354,11 @@ def plan_auto_broll_for_io(
     # 4. Load both asset pools: active project `AI 素材` + local `Z:\FilmLibrary` (8765)
     project_assets = _load_imported_project_assets(store, project_id)
     used_project_cues: set[tuple[str, int]] = set()
+    used_project_counts: dict[str, int] = {}
     used_fl_shots: set[str] = set()
     used_fl_films: dict[str, int] = {}
+    last_project_fid = ""
+    last_fl_film = ""
 
     placements: list[dict[str, Any]] = []
     for slot_idx, (beat, vquery) in enumerate(zip(beats, beat_queries)):
@@ -338,7 +366,7 @@ def plan_auto_broll_for_io(
         dur = beat["duration_sec"]
         beat_tokens = _extract_tokens(f"{beat.get('spoken_text', '')} {vquery}")
 
-        # --- Score Pool 1: Project AI Assets ---
+        # --- Score Pool 1: Project AI Assets (semantic cue ranking + anti-consecutive-repeat) ---
         best_proj: tuple[float, dict[str, Any], int, dict[str, Any]] | None = None
         for asset in project_assets:
             score = 0.0
@@ -346,18 +374,29 @@ def plan_auto_broll_for_io(
                 score += 5.0
             overlap = len(beat_tokens & asset["tokens"])
             score += min(4.5, overlap * 1.1)
-            if score < 1.8 and len(project_assets) > 0:
-                # Still keep a baseline chance if FilmLibrary is offline
+            if score < 1.8:
                 score = 0.8
+            # Penalize back-to-back repeat of the exact same video file and overuse
+            if asset["file_id"] == last_project_fid:
+                score -= 2.8
+            score -= used_project_counts.get(asset["file_id"], 0) * 0.45
+
             cues = _ensure_asset_cues(store, project_id, asset)
             avail = [(ci, c) for ci, c in enumerate(cues) if (asset["file_id"], ci) not in used_project_cues]
             if not avail:
                 continue
+            # Pick the semantically best-matching unused cue instead of blindly grabbing avail[0]
+            avail.sort(
+                key=lambda pair: len(beat_tokens & _extract_tokens(str(pair[1].get("label") or ""))),
+                reverse=True,
+            )
             ci, cue = avail[0]
-            if best_proj is None or score > best_proj[0]:
-                best_proj = (score, asset, ci, cue)
+            cue_bonus = min(2.0, len(beat_tokens & _extract_tokens(str(cue.get("label") or ""))) * 0.8)
+            total_score = score + cue_bonus
+            if best_proj is None or total_score > best_proj[0]:
+                best_proj = (total_score, asset, ci, cue)
 
-        # --- Score Pool 2: Local Z:\FilmLibrary (8765) ---
+        # --- Score Pool 2: Local Z:\FilmLibrary (8765) with micro-clip & anti-repeat penalties ---
         best_fl: dict[str, Any] | None = None
         try:
             fl_res = media_integrations.search_film_library_shots(query=vquery, limit=6)
@@ -369,8 +408,12 @@ def plan_auto_broll_for_io(
             if not sid or sid in used_fl_shots:
                 continue
             film_name = str(s.get("film") or "")
-            # Soft diversity penalty so one film doesn't dominate every single slot
-            penalty = used_fl_films.get(film_name, 0) * 0.08
+            shot_dur = float(s.get("duration_sec") or 0.0)
+            penalty = used_fl_films.get(film_name, 0) * 0.10
+            if film_name and film_name == last_fl_film:
+                penalty += 0.22
+            if 0.0 < shot_dur < 3.2:
+                penalty += 0.25
             adj_score = float(s.get("score") or 0.0) - penalty
             if best_fl is None or adj_score > best_fl["_adj_score"]:
                 best_fl = {**s, "_adj_score": adj_score}
@@ -380,13 +423,14 @@ def plan_auto_broll_for_io(
         if best_proj is not None and best_fl is None:
             use_project = True
         elif best_proj is not None and best_fl is not None:
-            # Prefer project asset when explicitly targeting this timestamp (score >= 4.5) or alternating every 2nd slot with good relevance (>= 2.2)
             if best_proj[0] >= 4.5 or (best_proj[0] >= 2.2 and slot_idx % 2 == 0):
                 use_project = True
 
         if use_project and best_proj is not None:
             _, asset, ci, cue = best_proj
             used_project_cues.add((asset["file_id"], ci))
+            used_project_counts[asset["file_id"]] = used_project_counts.get(asset["file_id"], 0) + 1
+            last_project_fid = asset["file_id"]
             src_in = max(0.0, float(cue.get("start_sec") or 0.0))
             cue_dur = float(cue.get("end_sec") or (src_in + dur)) - src_in
             clip_dur = round(min(dur, max(2.4, cue_dur)) if cue_dur >= 2.2 else dur, 3)
@@ -425,6 +469,7 @@ def plan_auto_broll_for_io(
                 continue
             used_fl_shots.add(sid)
             used_fl_films[film_name] = used_fl_films.get(film_name, 0) + 1
+            last_fl_film = film_name
             shot_dur = float(best_fl.get("duration_sec") or dur)
             clip_dur = round(min(dur, max(2.2, shot_dur)) if shot_dur >= 2.0 else dur, 3)
             placements.append(

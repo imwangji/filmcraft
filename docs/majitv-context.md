@@ -113,14 +113,14 @@ E:\majitv\
 
 ## 5. 验证、构建与部署手册
 
-### 5.1 本地代码检查
+### 5.1 本地代码检查（强制回归门禁）
+
+每次提交新功能或修复 Bug 前，**必须**运行统一回归门禁脚本（确保所有 Rust 单测、native/wasm32 Clippy、以及全部 Python 回归测试 100% 通过，老功能不丢）：
 
 ```powershell
-cargo fmt --check
-cargo clippy -p filmcraft-ui-egui --all-targets -- -D warnings
-cargo clippy -p filmcraft-web --target wasm32-unknown-unknown --no-deps -- -D warnings
-cargo test -p filmcraft-ui-egui --lib
-py -3 -m unittest discover -s tools/range-ai -p 'test_*.py' -v
+powershell -ExecutionPolicy Bypass -File tools\range-ai\Run-MajitvRegression.ps1
+# 发布重启 8788 后附带线上冒烟校验：
+powershell -ExecutionPolicy Bypass -File tools\range-ai\Run-MajitvRegression.ps1 -LiveSmoke
 ```
 
 > 注：对 `filmcraft-web` 跑 `wasm32` clippy 时带 `--no-deps`，避免上游 `crates/engine/src/proxies.rs` 在 Rust 1.99 下触发无关的 `clippy::drop_non_drop` 报错。
@@ -198,7 +198,8 @@ py -3 .\Start-Majitv.py
 - `05f3a5c2` `MAJI-49`: Add unified 4-service stack manager `tools/range-ai/Start-MajitvStack.ps1` (copied to `E:\majitv\filmcraft\app\` by `Build-Majitv.ps1`, supports `-Action start|stop|restart|status -OpenBrowser -BindHost -WebOrigin`, auto-clears proxy env vars for OpenList `5244` and eliminates Windows `SO_REUSEADDR` port ghosts) plus concurrent `GET /api/v1/stack/health` diagnostics endpoint (Issue #36)
 - `9ae1b9b6` `MAJI-50`: Fix truncated base64 115 Cloud offline errors (`_parse_openlist_error` extracts `errcode`/`error_msg` cleanly without leaking 2KB base64 `"data"`), automatically skip magnets stuck at 0% in OpenList `undone` (`errcode 10008`), try up to 3 candidate magnets with 26s cold-torrent timeout, and cascade automatically to YouTube 1080p / Internet Archive when 115 magnets fail or stall (Issue #37)
 - `4189892f` `MAJI-51`: Fix empty `AI 素材 / 电影` and missing `.mkv` documentaries by fast stream-copy remuxing MKV/non-MP4 115 pulls to `+faststart` H.264+AAC `.mp4` (`openlist_bridge._ensure_web_mp4`), filtering out unrelated tracker spam via title-token overlap (`_torrent_matches_title`), adding 720p MP4 proxy fallback in `import_server_media_into_bin`, and automatically reconciling `source_plan.json` imported cards missing from project Media Bins (`reconcile_source_plan_bins`) (Issue #38)
-- `MAJI-52`: Add 1-click I/O Auto-Populate Visuals (`一键铺画面 (V2)`) via `tools/range-ai/auto_broll.py` (`/auto-broll-io`) and atomic `apply_auto_broll_batch` in `ai_advice.rs`: analyzes I/O range speech (captions / Whisper / `分析 I/O` advice), generates visual queries per beat, jointly matches active project `AI 素材` + local `Z:\FilmLibrary` (`8765`) shots without duplicates, and places all video-only slices onto V2 in ONE `Ctrl+Z` undoable edit group (Issue #39)
+- `312ad0e1` `MAJI-52`: Add 1-click I/O Auto-Populate Visuals (`一键铺画面 (V2)`) via `tools/range-ai/auto_broll.py` (`/auto-broll-io`) and atomic `apply_auto_broll_batch` in `ai_advice.rs`: analyzes I/O range speech (captions / Whisper / `分析 I/O` advice), generates visual queries per beat, jointly matches active project `AI 素材` + local `Z:\FilmLibrary` (`8765`) shots without duplicates, and places all video-only slices onto V2 in ONE `Ctrl+Z` undoable edit group (Issue #39)
+- `MAJI-53`: Fix 6 live-audited bugs (dynamic `max_beats` pacing up to 48 beats + existing-V2 `occupied_v2` skip + anti-consecutive-repeat + `<3.2s` micro-shot penalty + semantic cue ranking in `auto_broll.py`; deterministic SHA-256 GPU Whisper SRT disk cache in `range_transcribe.py`; adaptive `volumedetect` silence threshold for BGM/room-tone podcasts in `rough_cut.py`; embedded `.srt` sidecar preservation on MKV remux in `openlist_bridge.py` + `storage.py`; long-filename button clearance in `import_mode.rs` & compact `可剪高光片段` label) and add mandatory unified regression gate `tools/range-ai/Run-MajitvRegression.ps1` (Issue #40)
 
 > 仓库根目录有一个用户本地测试音频文件（未跟踪），提交时务必只 `git add` 本次需求相关文件，切勿 `git add -A`。
 

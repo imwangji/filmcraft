@@ -453,6 +453,22 @@ def _ensure_web_mp4(src_path: Path, stage_dir: Path, *, progress_cb=None) -> tup
         return src_path, src_path.name
     out_name = f"{src_path.stem}.mp4"
     out_mp4 = stage_dir / out_name
+    # Preserve any embedded text subtitle track as a sidecar .srt BEFORE remuxing so clip_locator hits Tier 2!
+    try:
+        sub_srt = stage_dir / f"{src_path.stem}.srt"
+        sub_proc = subprocess.run(
+            [ffmpeg, "-y", "-v", "error", "-i", str(src_path), "-map", "0:s:0", "-f", "srt", str(sub_srt)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=45,
+            check=False,
+        )
+        if sub_proc.returncode != 0 or not sub_srt.is_file() or sub_srt.stat().st_size < 16:
+            sub_srt.unlink(missing_ok=True)
+    except Exception:
+        pass
     if progress_cb:
         progress_cb("正在无损封装为浏览器原生 MP4…")
     # Fast path: copy video stream directly (0 video re-encoding, ~5-12s for 5GB), transcode audio to stereo AAC

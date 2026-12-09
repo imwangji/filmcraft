@@ -2025,7 +2025,7 @@ fn draw_sentence_card(
                 ui.horizontal_wrapped(|ui| {
                     if has_details {
                         let expanded = app.ai_advice.expanded_details.contains(&card_key);
-                        let label = if expanded { tl!("Hide Details ▾") } else { tl!("Details ▸") };
+                        let label = if expanded { tl!("Hide Details -") } else { tl!("Details +") };
                         let btn = ui.add(egui::Button::new(RichText::new(label).size(10.5).color(t.text_dim)).frame(false));
                         app.auto.add_response(&format!("aiAdvice.sentence.{}.details", s.index), &btn, label);
                         if btn.clicked() {
@@ -2036,9 +2036,9 @@ fn draw_sentence_card(
                     if has_refs {
                         let expanded = app.ai_advice.expanded_refs.contains(&card_key);
                         let label = if expanded {
-                            tlf!("Hide References ({count}) ▾", count = s.reference_examples.len())
+                            tlf!("Hide References ({count}) -", count = s.reference_examples.len())
                         } else {
-                            tlf!("References ({count}) ▸", count = s.reference_examples.len())
+                            tlf!("References ({count}) +", count = s.reference_examples.len())
                         };
                         let btn = ui.add(egui::Button::new(RichText::new(&label).size(10.5).color(t.hot_text)).frame(false));
                         app.auto.add_response(&format!("aiAdvice.sentence.{}.refs", s.index), &btn, &label);
@@ -2171,7 +2171,7 @@ fn draw_checklist_group_header(
     (done, total): (usize, usize),
 ) -> bool {
     let collapsed = app.ai_advice.collapsed_groups.contains(group_key);
-    let chevron = if collapsed { "▸" } else { "▾" };
+    let chevron = if collapsed { "+" } else { "-" };
     let resp =
         egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -3079,7 +3079,7 @@ fn draw_source_recommendation_card(
                         paint_subtle_tag(ui, tl!("New"), Color32::from_rgb(56, 189, 248));
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let chevron = if is_expanded { "▾" } else { "▸" };
+                        let chevron = if is_expanded { "-" } else { "+" };
                         let head_label = format!("{chevron} {}", item.title);
                         let toggle = ui.add(egui::Button::new(RichText::new(&head_label).font(Tokens::semibold(11.5)).color(t.text)).frame(false).truncate());
                         app.auto.add_response(&format!("aiAdvice.src.{cat_id}.{idx}.toggle"), &toggle, &item.title);
@@ -7658,7 +7658,7 @@ fn draw_rough_cut_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut e
     egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(5.0).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            let arrow = if open { "▾" } else { "▸" };
+            let arrow = if open { "-" } else { "+" };
             let header_lbl = if count > 0 {
                 tlf!("{arrow} Smart Rough-Cut ({count})", arrow = arrow, count = count)
             } else {
@@ -7855,6 +7855,14 @@ fn request_auto_broll_for_io(app: &mut FilmcraftApp, ctx: &egui::Context) {
 
     let (tx, rx) = mpsc::channel();
     let ctx_clone = ctx.clone();
+    let span_secs = (end - start).seconds().max(1.0);
+    let max_beats = (span_secs / 15.0).round().clamp(3.0, 48.0) as usize;
+    let occupied_v2: Vec<serde_json::Value> = app
+        .session
+        .active_sequence()
+        .and_then(|seq| seq.video_tracks.get(1))
+        .map(|v2| v2.items.iter().filter(|it| it.end() > start && it.start < end).map(|it| json!([it.start.seconds(), it.end().seconds()])).collect())
+        .unwrap_or_default();
     app.ai_advice.auto_broll_error = None;
     app.ai_advice.auto_broll_queue.clear();
     app.ai_advice.auto_broll_failed_paths.clear();
@@ -7870,7 +7878,8 @@ fn request_auto_broll_for_io(app: &mut FilmcraftApp, ctx: &egui::Context) {
             "srt": srt,
             "segments": seg_json,
             "advice_sentences": advice_json,
-            "max_beats": 10,
+            "occupied_v2": occupied_v2,
+            "max_beats": max_beats,
         }),
         Box::new(move |result| {
             let parsed = result.and_then(|val| serde_json::from_value::<AutoBrollResponse>(val).map_err(|e| e.to_string()));
@@ -8040,7 +8049,7 @@ fn draw_auto_broll_status(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens)
             let open = app.ai_advice.auto_broll_results_open;
             let count = app.ai_advice.auto_broll_results.len();
             ui.horizontal(|ui| {
-                let arrow = if open { "▾" } else { "▸" };
+                let arrow = if open { "-" } else { "+" };
                 let lbl = tlf!("{arrow} Auto-Populated V2 ({count} shots · Ctrl+Z undo)", arrow = arrow, count = count);
                 if ui.add(egui::Button::new(RichText::new(&lbl).font(Tokens::semibold(10.5)).color(Color32::from_rgb(16, 185, 129))).frame(false)).clicked() {
                     app.ai_advice.auto_broll_results_open = !app.ai_advice.auto_broll_results_open;

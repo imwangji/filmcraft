@@ -3714,8 +3714,8 @@
 	1 frame ({seconds} s)	1 帧（{seconds} 秒）
 	1/2	1/2
 	Add Track	添加轨道
-	Audio output failed: playing without sound (check Settings ▸ Audio Hardware)	音频输出失败：以无声音方式播放（检查 设置 ▸ 音频硬件）
-	Audio output is not responding: playing without sound (check Settings ▸ Audio Hardware)	音频输出未响应：以无声音方式播放（检查 设置 ▸ 音频硬件）
+	Audio output failed: playing without sound (check Settings + Audio Hardware)	音频输出失败：以无声音方式播放（检查 设置 + 音频硬件）
+	Audio output is not responding: playing without sound (check Settings + Audio Hardware)	音频输出未响应：以无声音方式播放（检查 设置 + 音频硬件）
 	Caption Export Settings	字幕导出设置
 	Check for Updates…	检查更新…
 	Checking for updates…	正在检查更新…
@@ -3931,7 +3931,6 @@
 	Action: {action}	执行动作：{action}
 	Keywords:	重点词：
 	SFX: {sfx}	音效：{sfx}
-	Search:	检索词：
 	Click to copy search term	点击复制检索词
 	Copied search term: {term}	已复制检索词：{term}
 	Templates:	参考模板：
@@ -3970,10 +3969,10 @@
 	NOW	当前
 	+ Marker	+ 标记
 	Punch-In 120%	推近 120%
-	Details ▸	详情 ▸
-	Hide Details ▾	收起详情 ▾
-	References ({count}) ▸	参考案例 ({count}) ▸
-	Hide References ({count}) ▾	收起参考 ({count}) ▾
+	Details +	详情 +
+	Hide Details -	收起详情 -
+	References ({count}) +	参考案例 ({count}) +
+	Hide References ({count}) -	收起参考 ({count}) -
 	Why: {reason}	思路：{reason}
 	Whole-Film Sources	整片片单
 	Recommend movies, documentaries, YouTube videos & interviews to download for the entire sequence	分析整个工程，推荐值得提前下载存入本地电影镜头库的电影、纪录片、YouTube 视频与公开采访
@@ -4043,10 +4042,8 @@
 	Downloading…	下载中…
 	Saved ✓	已入库 ✓
 	Download to Library	下载入库
-	Preview	预览
 	FilmLibrary Downloads ({active} active)	镜头库下载队列（{active} 项进行中）
 	Recent FilmLibrary Downloads ({count})	近期镜头库下载记录（{count}）
-	Refresh	刷新
 	Queued	排队中
 	Downloading	下载中
 	Indexing	入库中
@@ -4094,7 +4091,7 @@
 	Jump to Clip	跳到此片段
 	Recommended Film List	剪辑推荐片单
 	Recommended Film List ({count})	剪辑推荐片单 ({count})
-	Recommended Film List · …	剪辑推荐片单 · 分析中
+	Recommended Film List · …	剪辑推荐片单 · 分析中…
 	YouTube Videos	YouTube 视频
 	Documentaries	纪录片
 	Movies	电影
@@ -4104,7 +4101,6 @@
 	{total} recommendations	共推荐 {total} 项
 	Round {rounds}	第 {rounds} 轮
 	{count} in library	已在镜头库 {count}
-	Analyze	分析
 	Append Analysis	追加分析
 	Re-analyze	再次分析
 	Appending fresh recommendations in the background… You can keep editing freely.	正在后台追加分析更多推荐片源… 可继续剪辑或切换其他操作
@@ -4112,7 +4108,6 @@
 	Analyzing whole-film recommendation list in the background… You can keep editing freely.	正在后台分析整片剪辑推荐片单… 可继续剪辑或切换其他操作
 	No recommendations in this category yet. Click Append Analysis to discover more.	该分类暂无推荐项，可点击上方「追加分析」补充挖掘。
 	Core Pick	核心推荐
-	New	新追加
 	In Library ✓	已在镜头库 ✓
 	Suggested Shots	建议剪取画面
 	Click Analyze to generate categorized editing reference sources (YouTube Videos, Documentaries, Movies, Public Materials, and B-Roll Videos) for the entire project. Results are cached with this project.	点击「分析」对整部片子生成分类推荐片单（YouTube 视频、纪录片、电影、公开资料、B-Roll 空镜）。分析在后台运行不阻塞剪辑，结果自动随项目持久化保存。
@@ -4130,11 +4125,9 @@
 	Get Video	获取视频
 	Subtitle Highlight Cues (click to jump in Source)	字幕高光定位（点击在源监视器跳转）
 	Open clip in Source Monitor and jump to this timestamp	在源监视器打开该视频并跳转到此时间点
-	Configure YouTube Cookie	配置 YouTube Cookie
 	Paste browser Cookie header (F12 -> Network -> Cookie), cookies.txt, or Cookie-Editor JSON:	粘贴浏览器 F12 请求头 Cookie、cookies.txt 或 Cookie-Editor JSON：
 	Paste YouTube cookies here…	在此粘贴 YouTube Cookie…
 	Save Cookie & Retry	保存 Cookie 并重试
-	Downloading…	正在下载…
 	Select a candidate to download (1080p) & import into project	选择候选视频（1080p 下载并导入当前工程）
 	Searching YouTube candidates…	正在搜索 YouTube 候选视频…
 	No matches found. Paste a video URL below to import directly.	未搜到匹配视频，可在下方直接粘贴视频链接导入。
@@ -4146,7 +4139,6 @@
 	AI Assets	AI 素材
 	Server media import hook is unavailable in this build.	当前构建不支持服务端素材直接导入。
 	Candidate search stopped unexpectedly.	候选视频搜索意外中断。
-	Download request stopped unexpectedly.	下载请求意外中断。
 	Imported video into project Media Bin (AI Assets).	视频已自动导入工程素材箱（AI 素材）。
 	Saved video to local FilmLibrary (Z:\FilmLibrary\Films).	已将该视频存入本地镜头库（Z:\FilmLibrary\Films）。
 	Saved YouTube cookies ({count} entries). Retrying download…	已保存 YouTube Cookie（{count} 条），正在重新下载…
@@ -4166,7 +4158,6 @@
 	Search on Storyblocks	去 Storyblocks 搜
 	Close FilmLibrary	收起镜头库
 	Search FilmLibrary	搜镜头库
-	FilmLibrary	镜头库
 	Placed shot on V2 track (video-only, Ctrl+Z to undo).	已将镜头贴到 V2 轨（仅画面，按 Ctrl+Z 可撤销）。
 	Internet Archive Public Domain Footage (archive.org)	Internet Archive 公共档案馆影像（archive.org）
 	Searching Internet Archive…	正在搜索 Internet Archive 公共档案…
@@ -4183,7 +4174,6 @@
 	MCP arguments JSON must be an object ({...}).	MCP 参数 JSON 必须是对象（{...}）。
 	Direct Local MCP Toolbox	本机 MCP 直连工具箱
 	0 Token	零 Token 直连
-	Refresh	刷新
 	Reads ~/.codex/config.toml directly and invokes local MCP tools (e.g. torrent-search, brave-search) in ~1–2s without LLM overhead.	直接读取 ~/.codex/config.toml 中的本地 MCP 工具（如磁力搜索、Brave 搜索），1～2 秒直出结果不耗大模型 Token。
 	Loading configured MCP servers…	正在读取本机 MCP 服务配置…
 	No MCP servers found in ~/.codex/config.toml.	未在 ~/.codex/config.toml 中发现已配置的 MCP 服务。
@@ -4196,7 +4186,6 @@
 	Copy Output	复制结果
 	Copied output to clipboard.	已复制结果到剪贴板。
 	Dispatch to Local AGY / Codex	派单给本机 AGY / Codex
-	Background	后台非阻塞
 	Attach Project Context	附带当前工程上下文
 	Describe a research, footage sourcing, or editing automation task for AGY / Codex…	输入需要 AGY / Codex 后台执行的选题调研、找片源或剪辑任务…
 	Agent prompt	Agent 任务指令
@@ -4252,7 +4241,6 @@
 	Importing {active} ({done}/{total})	导入中 {active} 项（已完成 {done}/{total}）
 	115 Ready	115 就绪
 	Log In	去登录
-	Settings	设置
 	Hide Cloud	收起网盘
 	Cloud	网盘
 	Close Sources	收起片源
@@ -4263,10 +4251,9 @@
 	No recommendations in this category yet. Click Append More below to discover more.	该分类暂无推荐项，点击下方「追加更多」即可补充挖掘。
 	+ Append More {category}	+ 追加更多{category}
 	Go Search	去搜
-	Open	打开
 	Locate Clippable Scenes	定位可剪片段
 	Locating Clips…	正在定位片段…
-	Clippable Highlight Scenes	可剪高光片段（点击预览 / 一键上轨）
+	Clippable Highlight Scenes	可剪高光片段
 	Locating…	定位中…
 	Re-locate	重新定位
 	Place {tc} (V2)	贴到 {tc} (V2)
@@ -4280,7 +4267,6 @@
 	Generate & place subtle transition SFX on A2 (Ctrl+Z to undo)	生成并贴入转场提示音效到 A2 轨（可 Ctrl+Z 撤销）
 	Added title card at {tc} (Ctrl+Z to undo).	已在 {tc} 插入标题卡（可 Ctrl+Z 撤销）。
 	Placed SFX clip on A2 track (Ctrl+Z to undo).	已将提示音效贴到 A2 轨（可 Ctrl+Z 撤销）。
-	SFX	音效
 	Key Point	核心要点
 	No valid rough-cut intervals selected.	未勾选任何可删减区间。
 	Title card text cannot be empty.	标题卡文字不能为空。
@@ -4319,6 +4305,5 @@
 	Importing & placing matched clips onto V2…	正在将匹配画面自动铺上 V2 轨…
 	Placed {count} visuals on V2 ({proj} Project + {lib} FilmLibrary, Ctrl+Z to undo).	已一键铺入 {count} 个画面到 V2 轨（项目素材 {proj} 个 + 镜头库 {lib} 个，Ctrl+Z 全部撤销）。
 	{arrow} Auto-Populated V2 ({count} shots · Ctrl+Z undo)	{arrow} 本次已铺画面 ({count} 个镜头 · Ctrl+Z 撤销)
-	Project	项目素材
 	Library	镜头库
 	FilmLibrary Shots	镜头库精选

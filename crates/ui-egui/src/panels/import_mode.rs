@@ -296,7 +296,7 @@ fn draw_majitv_reusable_media_section(app: &mut FilmcraftApp, ui: &mut egui::Ui,
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let arrow = if open { "▾" } else { "▸" };
+                let arrow = if open { "-" } else { "+" };
                 let heading = tlf!("{arrow} Reuse Uploaded Media & Storage Space", arrow = arrow);
                 let toggle = ui.add(egui::Button::new(egui::RichText::new(&heading).font(Tokens::semibold(14.0)).color(t.text)).frame(false));
                 app.auto.add_response("import.reuseLibrary.toggle", &toggle, &heading);
@@ -384,11 +384,6 @@ fn draw_majitv_reusable_media_section(app: &mut FilmcraftApp, ui: &mut egui::Ui,
                         });
                         let busy_this = importing_id.as_deref() == Some(file.id.as_str());
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(&file.name).font(Tokens::ui(12.5)).color(t.text));
-                            ui.label(egui::RichText::new(format_bytes(file.bytes)).font(Tokens::ui(11.0)).color(t.text_dim));
-                            if !file.referenced {
-                                ui.label(egui::RichText::new(tl!("Unused")).font(Tokens::ui(10.5)).color(Color32::from_rgb(245, 158, 11)));
-                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let lbl = if already_in_proj {
                                     tl!("In Project")
@@ -404,6 +399,13 @@ fn draw_majitv_reusable_media_section(app: &mut FilmcraftApp, ui: &mut egui::Ui,
                                 if btn.clicked() {
                                     want_reuse = Some(file.clone());
                                 }
+                                if !file.referenced {
+                                    ui.label(egui::RichText::new(tl!("Unused")).font(Tokens::ui(10.5)).color(Color32::from_rgb(245, 158, 11)));
+                                }
+                                ui.label(egui::RichText::new(format_bytes(file.bytes)).font(Tokens::ui(11.0)).color(t.text_dim));
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(egui::RichText::new(&file.name).font(Tokens::ui(12.5)).color(t.text)).truncate());
+                                });
                             });
                         });
                     }

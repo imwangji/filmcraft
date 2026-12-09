@@ -725,7 +725,8 @@ class Handler(SimpleHTTPRequestHandler):
                 srt=parsed.get("srt") if isinstance(parsed.get("srt"), str) else "",
                 segments=parsed.get("segments") if isinstance(parsed.get("segments"), list) else [],
                 advice_sentences=parsed.get("advice_sentences") if isinstance(parsed.get("advice_sentences"), list) else [],
-                max_beats=int(parsed.get("max_beats") or 8),
+                occupied_v2=parsed.get("occupied_v2") if isinstance(parsed.get("occupied_v2"), list) else [],
+                max_beats=int(parsed.get("max_beats") or 0),
             )
             return self.json(result)
 
