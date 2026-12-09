@@ -49,6 +49,8 @@ async fn request_packaging_analyzer(endpoint: &str, body: Value, language: Langu
         "source-ingest-status" => "/api/v1/packaging-analyzer/source-ingest-status",
         "source-promote-library" => "/api/v1/packaging-analyzer/source-promote-library",
         "source-locate-clips" => "/api/v1/packaging-analyzer/source-locate-clips",
+        "rough-cut-plan" => "/api/v1/packaging-analyzer/rough-cut-plan",
+        "sfx-generate" => "/api/v1/packaging-analyzer/sfx-generate",
         "ia-search" => "/api/v1/packaging-analyzer/ia-search",
         "ia-ingest" => "/api/v1/packaging-analyzer/ia-ingest",
         "watch-folder" => "/api/v1/packaging-analyzer/watch-folder",

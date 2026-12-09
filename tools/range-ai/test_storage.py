@@ -1794,6 +1794,90 @@ class ServerApiTests(unittest.TestCase):
             self.assertGreaterEqual(len(res["highlight_cues"]), 1)
             self.assertAlmostEqual(res["highlight_cues"][0]["start_sec"], 725.0, delta=5.0)
 
+    def test_rough_cut_plan_and_sfx_generate(self) -> None:
+        import proxies as proxies_mod
+
+        ffmpeg = proxies_mod.find_ffmpeg()
+        if not ffmpeg:
+            self.skipTest("ffmpeg required for rough-cut and SFX synthesis test")
+
+        # 1. Generate a 5s WAV with a 2.0s silence gap in the middle (1.0s tone, 2.0s silence, 2.0s tone)
+        wav_path = Path(self.tmp.name) / "speech_with_pause.wav"
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo:d=2.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=520:duration=2.0",
+                "-filter_complex",
+                "[0:a][1:a][2:a]concat=n=3:v=0:a=1[out]",
+                "-map",
+                "[out]",
+                str(wav_path),
+            ],
+            check=True,
+        )
+        rec = self.server.storage.ingest_local_file(wav_path, "speech_with_pause.wav")
+        srt_sample = "1\n00:00:04,200 --> 00:00:04,800\n嗯\n"
+        st, _, data = self.request(
+            "POST",
+            "/api/v1/packaging-analyzer/rough-cut-plan",
+            body=json.dumps(
+                {
+                    "segments": [{"file_id": rec["id"], "source_in_sec": 0.0, "duration_sec": 5.0, "timeline_start_sec": 10.0}],
+                    "srt": srt_sample,
+                    "min_silence_sec": 0.75,
+                    "pad_sec": 0.12,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st, 200)
+        rc = json.loads(data)
+        self.assertTrue(rc["ok"])
+        self.assertGreaterEqual(rc["silence_count"], 1)
+        self.assertGreaterEqual(rc["filler_count"], 1)
+        silence_reg = next(r for r in rc["cut_regions"] if r["kind"] == "silence")
+        self.assertGreaterEqual(silence_reg["start_sec"], 10.9)
+        self.assertLessEqual(silence_reg["end_sec"], 13.1)
+
+        # 2. Synthesize whoosh SFX WAV into Storage and verify second call hits cache
+        st1, _, d1 = self.request(
+            "POST",
+            "/api/v1/packaging-analyzer/sfx-generate",
+            body=json.dumps({"preset": "whoosh"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st1, 200)
+        s1 = json.loads(d1)
+        self.assertTrue(s1["ok"])
+        self.assertFalse(s1["cached"])
+        self.assertTrue(s1["virtual_path"].startswith("/server-files/"))
+        self.assertGreater(s1["bytes"], 1000)
+
+        st2, _, d2 = self.request(
+            "POST",
+            "/api/v1/packaging-analyzer/sfx-generate",
+            body=json.dumps({"preset": "whoosh"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st2, 200)
+        s2 = json.loads(d2)
+        self.assertTrue(s2["cached"])
+        self.assertEqual(s1["file_id"], s2["file_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

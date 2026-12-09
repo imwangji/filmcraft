@@ -4274,3 +4274,23 @@
 	Place this exact clip slice on V2 (video-only, Ctrl+Z to undo)	把该精准片段贴到 V2 轨（仅画面不覆盖人声，可 Ctrl+Z 撤销）
 	Placed clip slice on V2 track (video-only, Ctrl+Z to undo).	已将精选片段贴到 V2 轨（仅画面，可 Ctrl+Z 撤销）。
 	Located {count} clippable scenes.	已定位 {count} 个可剪片段。
+	+ Title	+ 标题卡
+	+ SFX	+ 音效
+	Insert styled title card graphic on V3 (Ctrl+Z to undo)	在上方轨道插入中文强调标题卡（可 Ctrl+Z 撤销）
+	Generate & place subtle transition SFX on A2 (Ctrl+Z to undo)	生成并贴入转场提示音效到 A2 轨（可 Ctrl+Z 撤销）
+	Added title card at {tc} (Ctrl+Z to undo).	已在 {tc} 插入标题卡（可 Ctrl+Z 撤销）。
+	Placed SFX clip on A2 track (Ctrl+Z to undo).	已将提示音效贴到 A2 轨（可 Ctrl+Z 撤销）。
+	SFX	音效
+	Key Point	核心要点
+	No valid rough-cut intervals selected.	未勾选任何可删减区间。
+	Title card text cannot be empty.	标题卡文字不能为空。
+	Place dialogue clips on the timeline before scanning for rough-cut pauses.	请先将口播素材放到时间轴后再扫描气口。
+	No server audio segments or captions found in the active timeline range.	当前区间内暂无可扫描的音频片段或字幕。
+	Found {count} rough-cut intervals ({secs}s removable).	发现 {count} 处可删减区间（可省 {secs} 秒）。
+	{arrow} Smart Rough-Cut ({count})	{arrow} 口播一键粗剪 ({count})
+	{arrow} Smart Rough-Cut (Pauses / Fillers)	{arrow} 口播一键粗剪（气口 / 口癖）
+	Scanning…	扫描中…
+	Scan Pauses	扫描气口
+	Click Scan Pauses to detect long breath gaps and filler words.	点击「扫描气口」自动识别长静音停顿与口癖废话。
+	Apply Rough-Cut ({count} · -{secs}s)	一键应用粗剪 (删 {count} 处 · 省 {secs}s)
+	Removed {count} pause/filler regions (Ctrl+Z to undo).	已一键波纹删减 {count} 处气口/口癖（可 Ctrl+Z 撤销）。

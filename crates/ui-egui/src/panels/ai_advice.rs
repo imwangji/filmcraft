@@ -184,6 +184,11 @@ pub struct State {
     project_import_pending: Option<(String, PostImportAction, Receiver<Result<u64, String>>)>,
     promote_pending: Option<(String, Receiver<Result<String, String>>)>,
     locate_pending: Option<(String, Receiver<Result<Vec<HighlightCue>, String>>)>,
+    rough_cut_open: bool,
+    rough_cut_regions: Vec<RoughCutRegion>,
+    rough_cut_pending: Option<Receiver<Result<Vec<RoughCutRegion>, String>>>,
+    rough_cut_error: Option<String>,
+    sfx_pending: Option<(Tick, Receiver<Result<crate::hooks::ServerMediaImport, String>>)>,
     cookie_drawer_card: Option<String>,
     cookie_input: String,
     cookie_save_pending: Option<(String, String, Receiver<Result<usize, String>>)>,
@@ -303,12 +308,32 @@ pub struct HighlightCue {
     pub label: String,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RoughCutRegion {
+    pub id: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub duration_sec: f64,
+    pub timecode: String,
+    pub kind: String,
+    pub label: String,
+    pub text: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Copy, Debug)]
 enum PostImportAction {
     None,
     OpenInSource(Option<f64>),
     PlaceOnV2(Option<Tick>),
     PlaceRangeOnV2 { source_in: Option<Tick>, duration: Option<Tick>, target_tick: Option<Tick> },
+    PlaceAudioOnA2(Tick),
 }
 
 struct PendingProjectImport {
@@ -1223,6 +1248,7 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
 
     poll_source_ingest_tasks(app, ctx);
     poll_integrations_and_agents(app, ctx);
+    poll_rough_cut_and_sfx(app, ctx);
 }
 
 /// Draw the AI Editing Advice panel body.
@@ -1252,6 +1278,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 
     draw_toolbar(app, &ctx, &mut child, &t);
+    draw_rough_cut_drawer(app, &ctx, &mut child, &t);
     draw_input_drawer(app, &ctx, &mut child, &t);
     draw_tabs_bar(app, &mut child, &t);
 
@@ -1830,6 +1857,31 @@ fn draw_sentence_card(
                             Ok(false) => app.ui.status = tl!("Marker already exists at this position.").to_owned(),
                             Err(e) => app.ui.status = e,
                         }
+                    }
+
+                    let title_btn = ui
+                        .add(egui::Button::new(RichText::new(tl!("+ Title")).size(10.5).color(t.text)).corner_radius(4.0))
+                        .on_hover_text(tl!("Insert styled title card graphic on V3 (Ctrl+Z to undo)"));
+                    app.auto.add_response(&format!("aiAdvice.sentence.{}.addTitle", s.index), &title_btn, tl!("+ Title"));
+                    if title_btn.clicked() {
+                        let copy = suggest_title_card_copy(s);
+                        match apply_title_card_clip(&mut app.session, &copy, start_tick, end_tick) {
+                            Ok(_) => {
+                                app.session.set_playhead(start_tick);
+                                app.ui.status = tlf!("Added title card at {tc} (Ctrl+Z to undo).", tc = s.start_tc);
+                            }
+                            Err(e) => app.ui.status = e,
+                        }
+                    }
+
+                    let sfx_busy = app.ai_advice.sfx_pending.is_some();
+                    let sfx_btn = ui
+                        .add_enabled(!sfx_busy, egui::Button::new(RichText::new(tl!("+ SFX")).size(10.5).color(t.text)).corner_radius(4.0))
+                        .on_hover_text(tl!("Generate & place subtle transition SFX on A2 (Ctrl+Z to undo)"));
+                    app.auto.add_response(&format!("aiAdvice.sentence.{}.addSfx", s.index), &sfx_btn, tl!("+ SFX"));
+                    if sfx_btn.clicked() {
+                        let preset = choose_sfx_preset(s);
+                        request_sfx_on_a2(app, ctx, preset, start_tick);
                     }
 
                     if s.primary_technique == "host_punch_in" {
@@ -3670,6 +3722,10 @@ fn sync_project_source_plan_cache(app: &mut FilmcraftApp, ctx: &egui::Context) {
     app.ai_advice.project_import_pending = None;
     app.ai_advice.promote_pending = None;
     app.ai_advice.locate_pending = None;
+    app.ai_advice.rough_cut_regions.clear();
+    app.ai_advice.rough_cut_pending = None;
+    app.ai_advice.rough_cut_error = None;
+    app.ai_advice.sfx_pending = None;
     app.ai_advice.cookie_drawer_card = None;
     app.ai_advice.ia_open_card = None;
     app.ai_advice.ia_by_card.clear();
@@ -4352,6 +4408,15 @@ fn poll_project_import_and_locate(app: &mut FilmcraftApp, ctx: &egui::Context) {
                             }
                         }
                     }
+                    PostImportAction::PlaceAudioOnA2(target_tick) => match place_audio_sfx_on_a2(&mut app.session, ItemId(item_id), target_tick) {
+                        Ok(at) => {
+                            app.session.set_playhead(at);
+                            app.ui.status = tl!("Placed SFX clip on A2 track (Ctrl+Z to undo).").to_owned();
+                        }
+                        Err(e) => {
+                            app.ui.status = e;
+                        }
+                    },
                 }
                 ctx.request_repaint();
             }
@@ -7131,6 +7196,409 @@ pub fn apply_host_punch_in(session: &mut filmcraft_engine::Session, start_tick: 
         .map_err(|e| e.to_string())
 }
 
+// ---------------------------------------------------------------------------
+// MAJI-47: AI Smart Rough-Cut, 1-Click Title Card Graphic, and A2 SFX Helper
+// ---------------------------------------------------------------------------
+
+fn suggest_title_card_copy(s: &SentenceAdvice) -> String {
+    if !s.highlight_keywords.is_empty() {
+        return s.highlight_keywords.iter().take(3).cloned().collect::<Vec<_>>().join(" · ");
+    }
+    let clean = s.editor_action.trim();
+    if !clean.is_empty() {
+        return clean.chars().take(24).collect();
+    }
+    let text = s.text.trim();
+    if !text.is_empty() {
+        return text.chars().take(24).collect();
+    }
+    tl!("Key Point").to_owned()
+}
+
+fn choose_sfx_preset(s: &SentenceAdvice) -> &'static str {
+    let hint = format!("{} {}", s.sfx_cue, s.primary_technique).to_lowercase();
+    if hint.contains("pop") || hint.contains("弹") || hint.contains("叮") || hint.contains("keyword") {
+        "pop"
+    } else if hint.contains("chime") || hint.contains("bell") || hint.contains("金句") || hint.contains("card") {
+        "chime"
+    } else if hint.contains("rise") || hint.contains("swell") || hint.contains("紧张") {
+        "riser"
+    } else {
+        "whoosh"
+    }
+}
+
+/// Ripple-extract a set of `[start, end)` bad intervals (silences / filler words) right-to-left
+/// inside ONE single `Ctrl+Z` undoable edit group using only registered commands
+/// (`markers.markIn`, `markers.markOut`, `sequence.extract`), restoring previous In/Out marks.
+pub fn apply_rough_cut_intervals(session: &mut filmcraft_engine::Session, intervals: &[(Tick, Tick)]) -> Result<usize, String> {
+    let mut valid: Vec<(Tick, Tick)> = intervals.iter().copied().filter(|(s, e)| *e > *s).collect();
+    if valid.is_empty() {
+        return Err(tl!("No valid rough-cut intervals selected.").to_owned());
+    }
+    valid.sort_by_key(|(s, e)| (*s, *e));
+    let mut merged: Vec<(Tick, Tick)> = Vec::with_capacity(valid.len());
+    for (s, e) in valid {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    let prev_marks = session.active_sequence().map(|q| (q.mark_in, q.mark_out)).ok_or_else(|| tl!("No active sequence.").to_owned())?;
+    let count = merged.len();
+    session
+        .edit_group("Apply AI Rough Cut", |s| {
+            for (start, end) in merged.into_iter().rev() {
+                s.execute("markers.markIn", json!({"time": start.0}))?;
+                s.execute("markers.markOut", json!({"time": end.0}))?;
+                s.execute("sequence.extract", json!({}))?;
+            }
+            if let Some(mi) = prev_marks.0 {
+                let _ = s.execute("markers.markIn", json!({"time": mi.0}));
+            }
+            if let Some(mo) = prev_marks.1 {
+                let _ = s.execute("markers.markOut", json!({"time": mo.0}));
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
+/// Insert a styled Chinese emphasis title graphic clip spanning `[start_tick, end_tick)` on an upper
+/// video track (V3 if present, else top video track) using `graphics.newText` in one undo group.
+pub fn apply_title_card_clip(session: &mut filmcraft_engine::Session, text: &str, start_tick: Tick, end_tick: Tick) -> Result<u64, String> {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return Err(tl!("Title card text cannot be empty.").to_owned());
+    }
+    let (w, h, track_idx) = {
+        let seq = session.active_sequence().ok_or_else(|| tl!("No active sequence.").to_owned())?;
+        let idx = seq.video_tracks.len().saturating_sub(1).min(2);
+        (seq.settings.width as f64, seq.settings.height as f64, idx)
+    };
+    let dur_secs = if end_tick > start_tick { (end_tick - start_tick).seconds().clamp(1.2, 8.0) } else { 3.0 };
+    let mut created_id = 0u64;
+    session
+        .edit_group("Add AI Title Card", |s| {
+            let res = s.execute(
+                "graphics.newText",
+                json!({
+                    "text": clean,
+                    "newClip": true,
+                    "position": [w * 0.12, h * 0.74],
+                    "box": [w * 0.76, h * 0.18],
+                    "size": (h * 0.062).clamp(44.0, 96.0),
+                    "seconds": dur_secs,
+                    "track": track_idx,
+                    "time": start_tick.0,
+                }),
+            )?;
+            created_id = res.get("clip").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            if created_id > 0 {
+                let _ = s.execute(
+                    "graphics.set",
+                    json!({
+                        "clip": created_id,
+                        "layer": 0,
+                        "props": {
+                            "fill": "#ffffff",
+                            "stroke_enabled": true,
+                            "stroke": "#0f172a",
+                            "stroke_width": 6.0,
+                            "background_enabled": true,
+                            "background": "#0f172acc",
+                            "align": "center",
+                        }
+                    }),
+                );
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(created_id)
+}
+
+/// Place an audio SFX project item onto `A2` (creating a new audio track if fewer than 2 exist)
+/// as audio-only (`video: false, audio: true`) at `target_tick`.
+pub fn place_audio_sfx_on_a2(session: &mut filmcraft_engine::Session, item_id: ItemId, target_tick: Tick) -> Result<Tick, String> {
+    let (track_arg, at) = {
+        let seq = session.active_sequence().ok_or_else(|| tl!("No active sequence.").to_owned())?;
+        let track = if seq.audio_tracks.len() >= 2 { json!(seq.audio_tracks[1].id.0) } else { json!("new") };
+        (track, target_tick.max(Tick::ZERO))
+    };
+    session
+        .execute(
+            "timeline.place",
+            json!({
+                "item": item_id.0,
+                "audioTrack": track_arg,
+                "time": at.0,
+                "video": false,
+                "audio": true,
+            }),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(at)
+}
+
+fn request_rough_cut_scan(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        app.ai_advice.rough_cut_error = Some(tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned());
+        return;
+    };
+    let (start, end) = if let Some(r) = RangeAnchor::current(app) {
+        (r.start, r.end)
+    } else if let Some(seq) = app.session.active_sequence() {
+        let max_end = seq
+            .audio_tracks
+            .iter()
+            .flat_map(|t| t.items.iter())
+            .chain(seq.video_tracks.iter().flat_map(|t| t.items.iter()))
+            .map(|it| it.end())
+            .max()
+            .unwrap_or(Tick::ZERO);
+        (Tick::ZERO, max_end)
+    } else {
+        app.ai_advice.rough_cut_error = Some(tl!("No active sequence.").to_owned());
+        return;
+    };
+    if end <= start {
+        app.ai_advice.rough_cut_error = Some(tl!("Place dialogue clips on the timeline before scanning for rough-cut pauses.").to_owned());
+        return;
+    }
+    let segs = collect_range_segments(&app.session, start, end);
+    let srt = extract_range_srt(&app.session, start, end).map(|(s, _)| s).unwrap_or_default();
+    if segs.is_empty() && srt.trim().is_empty() {
+        app.ai_advice.rough_cut_error = Some(tl!("No server audio segments or captions found in the active timeline range.").to_owned());
+        return;
+    }
+    let seg_json: Vec<serde_json::Value> = segs
+        .iter()
+        .map(|s| {
+            json!({
+                "file_id": s.file_id,
+                "source_in_sec": s.source_in_sec,
+                "duration_sec": s.duration_sec,
+                "timeline_start_sec": start.seconds() + s.timeline_offset_sec,
+            })
+        })
+        .collect();
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.rough_cut_open = true;
+    app.ai_advice.rough_cut_error = None;
+    app.ai_advice.rough_cut_pending = Some(rx);
+    hook(
+        "rough-cut-plan".to_owned(),
+        json!({ "segments": seg_json, "srt": srt, "min_silence_sec": 0.75, "pad_sec": 0.12 }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|val| {
+                let arr = val.get("cut_regions").cloned().unwrap_or_else(|| json!([]));
+                serde_json::from_value::<Vec<RoughCutRegion>>(arr).map_err(|e| e.to_string())
+            });
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn request_sfx_on_a2(app: &mut FilmcraftApp, ctx: &egui::Context, preset: &str, target_tick: Tick) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        app.ui.status = tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned();
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.sfx_pending = Some((target_tick, rx));
+    hook(
+        "sfx-generate".to_owned(),
+        json!({ "preset": preset }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|val| {
+                let virtual_path = val.get("virtual_path").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+                let file_url = val.get("file_url").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+                let bytes = val.get("bytes").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                if virtual_path.is_empty() || file_url.is_empty() {
+                    return Err("Invalid SFX response".to_owned());
+                }
+                Ok(crate::hooks::ServerMediaImport {
+                    virtual_path,
+                    file_url,
+                    bytes,
+                    proxy_path: None,
+                    proxy_url: None,
+                    proxy_bytes: 0,
+                    bin_path: vec![tl!("AI Assets").to_owned(), tl!("SFX").to_owned()],
+                })
+            });
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn poll_rough_cut_and_sfx(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if let Some(rx) = app.ai_advice.rough_cut_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(regions)) => {
+                let count = regions.len();
+                let saved: f64 = regions.iter().map(|r| r.duration_sec).sum();
+                app.ai_advice.rough_cut_regions = regions;
+                app.ai_advice.rough_cut_error = None;
+                app.ui.status = tlf!("Found {count} rough-cut intervals ({secs}s removable).", count = count, secs = format!("{saved:.1}"));
+                ctx.request_repaint();
+            }
+            Ok(Err(err)) => {
+                app.ai_advice.rough_cut_error = Some(err.clone());
+                app.ui.status = err;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.rough_cut_pending = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    if let Some((target_tick, rx)) = app.ai_advice.sfx_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(req)) => {
+                if let Some(id) = find_project_item_by_path(&app.session, &req.virtual_path) {
+                    match place_audio_sfx_on_a2(&mut app.session, id, target_tick) {
+                        Ok(at) => {
+                            app.session.set_playhead(at);
+                            app.ui.status = tl!("Placed SFX clip on A2 track (Ctrl+Z to undo).").to_owned();
+                        }
+                        Err(e) => app.ui.status = e,
+                    }
+                } else {
+                    trigger_project_media_import(app, ctx, "sfx", req, PostImportAction::PlaceAudioOnA2(target_tick));
+                }
+                ctx.request_repaint();
+            }
+            Ok(Err(err)) => {
+                app.ui.status = err;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.sfx_pending = Some((target_tick, rx));
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+}
+
+fn draw_rough_cut_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens) {
+    let busy = app.ai_advice.rough_cut_pending.is_some();
+    let count = app.ai_advice.rough_cut_regions.len();
+    let open = app.ai_advice.rough_cut_open;
+    egui::Frame::NONE.fill(t.app_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(5.0).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let arrow = if open { "▾" } else { "▸" };
+            let header_lbl = if count > 0 {
+                tlf!("{arrow} Smart Rough-Cut ({count})", arrow = arrow, count = count)
+            } else {
+                tlf!("{arrow} Smart Rough-Cut (Pauses / Fillers)", arrow = arrow)
+            };
+            let toggle = ui.add(egui::Button::new(RichText::new(&header_lbl).font(Tokens::semibold(11.0)).color(t.text)).frame(false));
+            app.auto.add_response("aiAdvice.roughCut.toggle", &toggle, &header_lbl);
+            if toggle.clicked() {
+                app.ai_advice.rough_cut_open = !app.ai_advice.rough_cut_open;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let scan_lbl = if busy { tl!("Scanning…") } else { tl!("Scan Pauses") };
+                let scan = ui.add_enabled(
+                    !busy,
+                    egui::Button::new(RichText::new(scan_lbl).font(Tokens::semibold(10.5)).color(t.text))
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .fill(t.panel_bg)
+                        .stroke(Stroke::new(1.0, t.field_border))
+                        .corner_radius(4.0),
+                );
+                app.auto.add_response("aiAdvice.roughCut.scan", &scan, scan_lbl);
+                if scan.clicked() {
+                    request_rough_cut_scan(app, ctx);
+                }
+            });
+        });
+
+        if !app.ai_advice.rough_cut_open {
+            return;
+        }
+        if let Some(err) = app.ai_advice.rough_cut_error.clone() {
+            ui.label(RichText::new(err).size(10.5).color(Color32::from_rgb(239, 68, 68)));
+        }
+        if app.ai_advice.rough_cut_regions.is_empty() {
+            if !busy {
+                ui.label(RichText::new(tl!("Click Scan Pauses to detect long breath gaps and filler words.")).size(10.5).color(t.text_dim));
+            }
+            return;
+        }
+        let enabled_count = app.ai_advice.rough_cut_regions.iter().filter(|r| r.enabled).count();
+        let saved_sec: f64 = app.ai_advice.rough_cut_regions.iter().filter(|r| r.enabled).map(|r| r.duration_sec).sum();
+        ui.horizontal(|ui| {
+            let apply_lbl = tlf!("Apply Rough-Cut ({count} · -{secs}s)", count = enabled_count, secs = format!("{saved_sec:.1}"));
+            let apply = ui.add_enabled(
+                enabled_count > 0,
+                egui::Button::new(RichText::new(&apply_lbl).font(Tokens::semibold(10.5)).color(Color32::WHITE))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .fill(Color32::from_rgb(220, 38, 38))
+                    .corner_radius(4.0),
+            );
+            app.auto.add_response("aiAdvice.roughCut.apply", &apply, &apply_lbl);
+            if apply.clicked() {
+                let intervals: Vec<(Tick, Tick)> = app
+                    .ai_advice
+                    .rough_cut_regions
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .map(|r| (Tick::from_seconds_f64(r.start_sec), Tick::from_seconds_f64(r.end_sec)))
+                    .collect();
+                match apply_rough_cut_intervals(&mut app.session, &intervals) {
+                    Ok(removed) => {
+                        app.ai_advice.rough_cut_regions.clear();
+                        app.ui.status = tlf!("Removed {count} pause/filler regions (Ctrl+Z to undo).", count = removed);
+                    }
+                    Err(e) => app.ui.status = e,
+                }
+            }
+        });
+
+        egui::ScrollArea::vertical().id_salt("ai-advice-rough-cut-list").max_height(130.0).show(ui, |ui| {
+            let mut seek_to: Option<Tick> = None;
+            for region in &mut app.ai_advice.rough_cut_regions {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut region.enabled, "");
+                    let tc_btn = ui.add(
+                        egui::Button::new(RichText::new(&region.timecode).font(Tokens::mono(10.0)).color(t.accent))
+                            .fill(t.panel_bg)
+                            .stroke(Stroke::new(1.0, t.separator))
+                            .corner_radius(3.0),
+                    );
+                    if tc_btn.clicked() {
+                        seek_to = Some(Tick::from_seconds_f64(region.start_sec));
+                    }
+                    ui.label(RichText::new(&region.label).size(10.5).color(t.text_dim));
+                });
+            }
+            if let Some(tk) = seek_to {
+                app.session.set_playhead(tk);
+            }
+        });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7609,6 +8077,44 @@ mod tests {
 
         assert!(session.undo().is_some());
         assert!(session.active_sequence().unwrap().video_tracks.get(1).is_none_or(|tr| tr.items.is_empty()));
+    }
+
+    #[test]
+    fn apply_rough_cut_intervals_extracts_right_to_left_and_undoes_cleanly() {
+        let mut session = test_session();
+        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
+        let clip_id =
+            session.execute("file.newColorMatte", json!({"name": "Host.mp4", "color": "#112233", "seconds": 20.0})).unwrap()["item"].as_u64().unwrap();
+        session.execute("timeline.place", json!({"item": clip_id, "track": "V1", "time": 0})).unwrap();
+        let before_end = session.active_sequence().unwrap().video_tracks[0].items.iter().map(|i| i.end().seconds()).fold(0.0_f64, f64::max);
+        assert!((before_end - 20.0).abs() < 0.2);
+
+        let removed = apply_rough_cut_intervals(
+            &mut session,
+            &[(Tick::from_seconds_f64(2.0), Tick::from_seconds_f64(4.0)), (Tick::from_seconds_f64(10.0), Tick::from_seconds_f64(13.0))],
+        )
+        .unwrap();
+        assert_eq!(removed, 2);
+        let after_end = session.active_sequence().unwrap().video_tracks[0].items.iter().map(|i| i.end().seconds()).fold(0.0_f64, f64::max);
+        assert!(after_end < before_end - 4.0, "expected ~5s ripple-extracted, got before={before_end} after={after_end}");
+
+        assert!(session.undo().is_some());
+        let restored_end = session.active_sequence().unwrap().video_tracks[0].items.iter().map(|i| i.end().seconds()).fold(0.0_f64, f64::max);
+        assert!((restored_end - before_end).abs() < 0.2);
+    }
+
+    #[test]
+    fn apply_title_card_clip_creates_graphic_and_undoes_cleanly() {
+        let mut session = test_session();
+        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
+        let clip_id = apply_title_card_clip(&mut session, "数字永生 · 核心分歧", Tick::from_seconds_f64(3.0), Tick::from_seconds_f64(6.0)).unwrap();
+        assert!(clip_id > 0);
+        let has_clip = session.active_sequence().unwrap().video_tracks.iter().flat_map(|t| t.items.iter()).any(|it| it.id.0 == clip_id);
+        assert!(has_clip);
+
+        assert!(session.undo().is_some());
+        let still_there = session.active_sequence().unwrap().video_tracks.iter().flat_map(|t| t.items.iter()).any(|it| it.id.0 == clip_id);
+        assert!(!still_there);
     }
 
     #[test]

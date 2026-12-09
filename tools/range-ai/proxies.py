@@ -108,6 +108,14 @@ def _find_binary(env_key: str, default_name: str) -> str | None:
     return shutil.which(default_name)
 
 
+def find_ffmpeg() -> str | None:
+    return _find_binary("FILMCRAFT_FFMPEG_BIN", "ffmpeg")
+
+
+def find_ffprobe() -> str | None:
+    return _find_binary("FILMCRAFT_FFPROBE_BIN", "ffprobe")
+
+
 def probe_media(source_path: Path) -> dict:
     ffprobe = _find_binary("FILMCRAFT_FFPROBE_BIN", "ffprobe")
     if not ffprobe:

@@ -21,6 +21,7 @@ import media_downloader
 import media_integrations
 import clip_locator
 import openlist_bridge
+import rough_cut
 import project_media_ingest
 import range_transcribe
 import source_planner
@@ -654,6 +655,31 @@ class Handler(SimpleHTTPRequestHandler):
                 )
             except ValueError as err:
                 raise gateway.Failure(str(err), 400) from None
+            return self.json(result)
+
+        if sub == "/rough-cut-plan" and self.command == "POST":
+            parsed = self._read_json_dict(512 * 1024)
+            segments = parsed.get("segments") if isinstance(parsed.get("segments"), list) else []
+            srt = parsed.get("srt") if isinstance(parsed.get("srt"), str) else ""
+            if not segments and not srt.strip():
+                raise gateway.Failure("时间轴上暂无可分析的音频片段或字幕。", 400)
+            result = rough_cut.plan_rough_cut(
+                self.server.storage,
+                segments=segments,
+                srt=srt,
+                min_silence_sec=float(parsed.get("min_silence_sec") or 0.75),
+                pad_sec=float(parsed.get("pad_sec") or 0.12),
+                noise_db=float(parsed.get("noise_db") or -32.0),
+            )
+            return self.json(result)
+
+        if sub == "/sfx-generate" and self.command == "POST":
+            parsed = self._read_json_dict(16 * 1024)
+            preset = parsed.get("preset") if isinstance(parsed.get("preset"), str) else "whoosh"
+            try:
+                result = rough_cut.generate_sfx_asset(self.server.storage, preset=preset)
+            except RuntimeError as err:
+                raise gateway.Failure(str(err), 500) from None
             return self.json(result)
 
         if sub == "/ia-search" and self.command == "POST":
