@@ -74,7 +74,7 @@ pub(crate) enum Tool {
 }
 
 impl Tool {
-    const ALL: [Self; 3] = [Self::Packaging, Self::Materials, Self::Video];
+    const MENU_TOOLS: [Self; 2] = [Self::Materials, Self::Video];
 
     pub(crate) fn for_command(id: &str) -> Option<Self> {
         match id {
@@ -175,7 +175,10 @@ enum WorkerOutput {
 
 pub(crate) fn menu_items(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     let has_range = enabled(&app.session);
-    for tool in Tool::ALL {
+    // `Tool::Packaging` is superseded by `panels::ai_advice::menu_item` ("分析包装方案"), which
+    // automatically extracts & transcribes audio from the selected clip/I/O range and sends it to
+    // 2号AI包装系统 (127.0.0.1:8770) without asking the user to type dialogue manually.
+    for tool in Tool::MENU_TOOLS {
         let label = tool.label();
         let response = ui.add_enabled(has_range, egui::Button::new(label)).on_disabled_hover_text(tl!("Set both an In and an Out point."));
         app.auto.add_response(tool.menu_id(), &response, label);

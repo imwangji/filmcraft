@@ -252,6 +252,22 @@ fn export_preview_command<'a>(app: &FilmcraftApp, id: &'a str, params: &Value) -
     }
 }
 
+fn ai_timeline_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str) -> Option<Result<Value, String>> {
+    match id {
+        "timeline.aiEditingAdvice" | "timeline.analyzePackaging" | "timeline.rangeAi" => {
+            let res = if crate::panels::ai_advice::enabled(&app.session) {
+                crate::panels::ai_advice::open_for_current_range(app, ctx)
+            } else {
+                crate::panels::ai_advice::open_for_selected_clips(app, ctx)
+            };
+            Some(res.map(|()| Value::Null))
+        }
+        "timeline.aiEditingAdviceClip" => Some(crate::panels::ai_advice::open_for_selected_clips(app, ctx).map(|()| Value::Null)),
+        "timeline.searchEditingAssets" => Some(crate::panels::ai_advice::search_assets_for_selected_clips(app, ctx).map(|()| Value::Null)),
+        _ => crate::range_ai::Tool::for_command(id).map(|tool| crate::range_ai::open(app, tool).map(|()| Value::Null)),
+    }
+}
+
 /// Execute a UI or engine command by id.
 pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut params: Value) -> Result<Value, String> {
     if app.majitv && demo_command(id) {
@@ -260,17 +276,8 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
     if let Some(result) = server_hub_command(app, ctx, id, &params, !app.engine_call) {
         return result;
     }
-    if id == "timeline.aiEditingAdvice" {
-        return crate::panels::ai_advice::open_for_current_range(app, ctx).map(|()| Value::Null);
-    }
-    if id == "timeline.aiEditingAdviceClip" {
-        return crate::panels::ai_advice::open_for_selected_clips(app, ctx).map(|()| Value::Null);
-    }
-    if id == "timeline.searchEditingAssets" {
-        return crate::panels::ai_advice::search_assets_for_selected_clips(app, ctx).map(|()| Value::Null);
-    }
-    if let Some(tool) = crate::range_ai::Tool::for_command(id) {
-        return crate::range_ai::open(app, tool).map(|()| Value::Null);
+    if let Some(result) = ai_timeline_command(app, ctx, id) {
+        return result;
     }
     app.ui.script.sync_project(&app.session.project_instance);
     if let Some(command) = export_preview_command(app, id, &params) {
@@ -1272,8 +1279,8 @@ pub fn menu_items_for(session: &filmcraft_engine::Session) -> Vec<MenuItem> {
         if c.menu.is_empty() {
             continue;
         }
-        let enabled = if c.id == "timeline.aiEditingAdvice" {
-            crate::panels::ai_advice::enabled(session)
+        let enabled = if c.id == "timeline.aiEditingAdvice" || c.id == "timeline.analyzePackaging" {
+            crate::panels::ai_advice::enabled(session) || crate::panels::ai_advice::clip_enabled(session)
         } else if c.id == "timeline.aiEditingAdviceClip" || c.id == "timeline.searchEditingAssets" {
             crate::panels::ai_advice::clip_enabled(session)
         } else {
