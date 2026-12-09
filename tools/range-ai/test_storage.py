@@ -2306,6 +2306,8 @@ class ServerApiTests(unittest.TestCase):
         for p in res["placements"]:
             self.assertTrue(p["virtual_path"].startswith("/server-files/"))
             self.assertTrue(p["sfx_virtual_path"].startswith("/server-files/"))
+            self.assertTrue(p["sfx_url"].startswith("/api/v1/storage/files/"), f"sfx_url missing: {p}")
+            self.assertGreater(p["sfx_bytes"], 1000)
             mp4_path, _, _ = self.server.storage.resolve_file(p["file_id"])
             self.assertTrue(mp4_path.is_file())
             self.assertGreater(mp4_path.stat().st_size, 4000)

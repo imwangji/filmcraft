@@ -1098,14 +1098,16 @@ def plan_and_render_auto_packaging(
             sfx = sfx_by_preset.get(str(item.get("sfx_preset") or "pop"))
             if sfx:
                 item["sfx_file_id"] = sfx.get("file_id") or ""
-                item["sfx_filename"] = sfx.get("filename") or ""
+                item["sfx_filename"] = sfx.get("name") or sfx.get("filename") or ""
                 item["sfx_virtual_path"] = sfx.get("virtual_path") or ""
-                item["sfx_url"] = sfx.get("url") or ""
+                item["sfx_url"] = sfx.get("file_url") or sfx.get("url") or ""
+                item["sfx_bytes"] = int(sfx.get("bytes") or 0)
             else:
                 item["sfx_file_id"] = ""
                 item["sfx_filename"] = ""
                 item["sfx_virtual_path"] = ""
                 item["sfx_url"] = ""
+                item["sfx_bytes"] = 0
             placements.append(item)
 
     placements.sort(key=lambda x: float(x.get("timeline_start_sec") or 0.0))
