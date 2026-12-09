@@ -2054,6 +2054,114 @@ class ServerApiTests(unittest.TestCase):
         header = out_path.read_bytes()[:12]
         self.assertEqual(header[4:8], b"ftyp")
 
+    def test_auto_broll_io_blends_project_assets_and_film_library_without_overlap(self) -> None:
+        import auto_broll
+        import clip_asset_search
+        import media_integrations
+        import source_planner
+        from unittest import mock as umock
+
+        # 1. Create a project with an imported movie in source_plan.json covering 00:00:05
+        st_p, _, pdata = self.request(
+            "POST",
+            "/api/v1/storage/projects",
+            body=json.dumps({"name": "AutoBrollTest"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_p, 201)
+        pid = (json.loads(pdata).get("project") or json.loads(pdata))["id"]
+
+        her_mp4 = Path(self.tmp.name) / "Her.2013.mp4"
+        her_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"H" * 2048)
+        her_rec = self.server.storage.ingest_local_file(her_mp4, "Her.2013.mp4")
+
+        shot_mp4 = Path(self.tmp.name) / "FL_City_01.mp4"
+        shot_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"C" * 2048)
+        shot_rec = self.server.storage.ingest_local_file(shot_mp4, "FL_City_01.mp4")
+
+        source_planner.save_project_source_plan(
+            self.server.storage.projects_root,
+            pid,
+            {
+                "movies": [
+                    {
+                        "title": "她 Her",
+                        "scenes_to_clip": "AI 与人类情感对话 未来都市",
+                        "covered_timecodes": ["00:00:05"],
+                        "imported_file_id": her_rec["id"],
+                        "imported_name": her_rec["name"],
+                        "imported_virtual_path": her_rec["path"],
+                        "imported_file_url": her_rec["url"],
+                        "imported_bytes": her_rec["bytes"],
+                        "highlight_cues": [
+                            {"start_sec": 120.0, "end_sec": 126.0, "timecode": "02:00", "label": "AI 情感对话"},
+                        ],
+                    }
+                ]
+            },
+        )
+
+        srt = (
+            "1\n00:00:04,000 --> 00:00:09,000\n当人工智能能够理解人类情感时，我们与AI的关系会彻底改变。\n\n"
+            "2\n00:00:15,000 --> 00:00:21,000\n科学家在实验室里用显微镜观察细胞分裂和基因编辑的突破。\n"
+        )
+
+        with umock.patch.object(
+            clip_asset_search,
+            "_plan_queries_with_llm",
+            return_value=(
+                {
+                    1: {"library_queries": ["AI 情感对话 未来都市"]},
+                    2: {"library_queries": ["实验室 显微镜 细胞分裂"]},
+                },
+                "mock",
+            ),
+        ), umock.patch.object(
+            media_integrations,
+            "search_film_library_shots",
+            return_value={
+                "shots": [
+                    {
+                        "shot_id": "shot-lab-01",
+                        "film": "实验室纪录片",
+                        "duration_sec": 5.0,
+                        "timecode": "00:10 - 00:15",
+                        "description": "显微镜下细胞分裂特写",
+                        "score": 0.91,
+                    }
+                ]
+            },
+        ), umock.patch.object(
+            media_integrations,
+            "ingest_library_shot",
+            return_value={
+                "shot_id": "shot-lab-01",
+                "virtual_path": shot_rec["path"],
+                "file_url": shot_rec["url"],
+                "bytes": shot_rec["bytes"],
+                "proxy_path": "",
+                "proxy_url": "",
+                "proxy_bytes": 0,
+            },
+        ):
+            st, _, data = self.request(
+                "POST",
+                "/api/v1/packaging-analyzer/auto-broll-io",
+                body=json.dumps({"project_id": pid, "title": "AI永生", "start_ms": 0, "end_ms": 25000, "srt": srt}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 200)
+            res = json.loads(data)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["count"], 2)
+            self.assertEqual(res["project_asset_count"], 1)
+            self.assertEqual(res["film_library_count"], 1)
+            p0, p1 = res["placements"]
+            self.assertEqual(p0["source_kind"], "project_asset")
+            self.assertEqual(p0["source_in_sec"], 120.0)
+            self.assertEqual(p1["source_kind"], "film_library")
+            self.assertGreater(p1["timeline_start_sec"], p0["timeline_start_sec"] + p0["duration_sec"])
+
 
 if __name__ == "__main__":
     unittest.main()

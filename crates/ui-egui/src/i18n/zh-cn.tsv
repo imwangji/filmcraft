@@ -4309,3 +4309,16 @@
 	Import to Project	导入当前工程
 	Imported existing media “{name}” into project.	已将已有素材「{name}」导入当前工程。
 	This build does not support instant media reuse.	当前版本暂不支持快捷复用已有素材。
+	Auto-Populate V2	一键铺画面 (V2)
+	Populating V2…	正在铺画面…
+	Auto-match shots from Project AI Assets + FilmLibrary and place onto V2 across I/O (Ctrl+Z to undo)	根据 I/O 区间口播自动联合匹配项目 AI 素材与镜头库，一键铺满 V2 轨（可 Ctrl+Z 撤销）
+	No matched shots available to place on V2.	没有可铺上 V2 轨的匹配画面。
+	Invalid I/O range for Auto-Populate V2.	当前 I/O 区间无效，无法铺画面。
+	Analyzing I/O speech and matching visuals from Project AI Assets + FilmLibrary…	正在分析 I/O 口播并联合匹配项目素材与镜头库…
+	Matching visuals from Project AI Assets + FilmLibrary…	正在分析口播并匹配项目素材 + 镜头库画面…
+	Importing & placing matched clips onto V2…	正在将匹配画面自动铺上 V2 轨…
+	Placed {count} visuals on V2 ({proj} Project + {lib} FilmLibrary, Ctrl+Z to undo).	已一键铺入 {count} 个画面到 V2 轨（项目素材 {proj} 个 + 镜头库 {lib} 个，Ctrl+Z 全部撤销）。
+	{arrow} Auto-Populated V2 ({count} shots · Ctrl+Z undo)	{arrow} 本次已铺画面 ({count} 个镜头 · Ctrl+Z 撤销)
+	Project	项目素材
+	Library	镜头库
+	FilmLibrary Shots	镜头库精选

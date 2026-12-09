@@ -190,6 +190,13 @@ pub struct State {
     rough_cut_pending: Option<Receiver<Result<Vec<RoughCutRegion>, String>>>,
     rough_cut_error: Option<String>,
     sfx_pending: Option<(Tick, Receiver<Result<crate::hooks::ServerMediaImport, String>>)>,
+    auto_broll_pending: Option<Receiver<Result<AutoBrollResponse, String>>>,
+    auto_broll_queue: Vec<AutoBrollPlacement>,
+    auto_broll_import_pending: Option<(String, Receiver<Result<u64, String>>)>,
+    auto_broll_failed_paths: HashSet<String>,
+    auto_broll_results: Vec<AutoBrollPlacement>,
+    auto_broll_results_open: bool,
+    auto_broll_error: Option<String>,
     cookie_drawer_card: Option<String>,
     cookie_input: String,
     cookie_save_pending: Option<(String, String, Receiver<Result<usize, String>>)>,
@@ -322,6 +329,48 @@ pub struct RoughCutRegion {
     pub text: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct AutoBrollPlacement {
+    pub slot_index: usize,
+    pub timeline_start_sec: f64,
+    pub duration_sec: f64,
+    pub timecode: String,
+    pub spoken_text: String,
+    pub visual_query: String,
+    pub source_kind: String,
+    pub source_title: String,
+    pub shot_label: String,
+    pub source_in_sec: f64,
+    pub virtual_path: String,
+    pub file_url: String,
+    pub bytes: u64,
+    pub proxy_path: String,
+    pub proxy_url: String,
+    pub proxy_bytes: u64,
+    pub bin_category: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct AutoBrollResponse {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub count: usize,
+    pub project_asset_count: usize,
+    pub film_library_count: usize,
+    pub placements: Vec<AutoBrollPlacement>,
+}
+
+/// Resolved timeline placement descriptor for atomic batch V2 insertion.
+#[derive(Clone, Copy, Debug)]
+pub struct AutoBrollPlacementSpec {
+    pub item_id: ItemId,
+    pub source_in: Tick,
+    pub duration: Tick,
+    pub timeline_start: Tick,
 }
 
 fn default_true() -> bool {
@@ -1250,6 +1299,7 @@ pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
     poll_source_ingest_tasks(app, ctx);
     poll_integrations_and_agents(app, ctx);
     poll_rough_cut_and_sfx(app, ctx);
+    poll_auto_broll(app, ctx);
 }
 
 /// Draw the AI Editing Advice panel body.
@@ -1279,6 +1329,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 
     draw_toolbar(app, &ctx, &mut child, &t);
+    draw_auto_broll_status(app, &mut child, &t);
     draw_rough_cut_drawer(app, &ctx, &mut child, &t);
     draw_input_drawer(app, &ctx, &mut child, &t);
     draw_tabs_bar(app, &mut child, &t);
@@ -1443,6 +1494,24 @@ fn draw_toolbar(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, 
             if let Err(e) = res {
                 app.ui.status = e;
             }
+        }
+
+        let broll_busy = app.ai_advice.auto_broll_pending.is_some() || !app.ai_advice.auto_broll_queue.is_empty();
+        let can_broll = (has_io || has_clip) && !broll_busy;
+        let broll_label = if broll_busy { tl!("Populating V2…") } else { tl!("Auto-Populate V2") };
+        let broll_btn = ui
+            .add_enabled(
+                can_broll,
+                egui::Button::new(RichText::new(broll_label).font(Tokens::semibold(11.5)).color(if can_broll { Color32::WHITE } else { t.text_dim }))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .fill(if can_broll { Color32::from_rgb(16, 185, 129) } else { t.field_bg })
+                    .corner_radius(4.0),
+            )
+            .on_hover_text(tl!("Auto-match shots from Project AI Assets + FilmLibrary and place onto V2 across I/O (Ctrl+Z to undo)"))
+            .on_disabled_hover_text(tl!("Mark In/Out (I / O) or select a clip on the timeline first."));
+        app.auto.add_response("aiAdvice.autoPopulateV2", &broll_btn, broll_label);
+        if broll_btn.clicked() {
+            request_auto_broll_for_io(app, ctx);
         }
 
         if let Some(doc) = app.ai_advice.doc.clone() {
@@ -3744,6 +3813,12 @@ fn sync_project_source_plan_cache(app: &mut FilmcraftApp, ctx: &egui::Context) {
     app.ai_advice.rough_cut_pending = None;
     app.ai_advice.rough_cut_error = None;
     app.ai_advice.sfx_pending = None;
+    app.ai_advice.auto_broll_pending = None;
+    app.ai_advice.auto_broll_queue.clear();
+    app.ai_advice.auto_broll_import_pending = None;
+    app.ai_advice.auto_broll_failed_paths.clear();
+    app.ai_advice.auto_broll_results.clear();
+    app.ai_advice.auto_broll_error = None;
     app.ai_advice.cookie_drawer_card = None;
     app.ai_advice.ia_open_card = None;
     app.ai_advice.ia_by_card.clear();
@@ -7677,6 +7752,333 @@ fn draw_rough_cut_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut e
     });
 }
 
+// ---------------------------------------------------------------------------
+// MAJI-52: One-Click I/O Auto-Populate Visuals (V2)
+// ---------------------------------------------------------------------------
+
+/// Atomically place a batch of video-only B-roll slices onto track `V2` (creating `V2` once if
+/// absent) inside a single `Ctrl+Z` undoable edit group.
+pub fn apply_auto_broll_batch(session: &mut filmcraft_engine::Session, specs: &[AutoBrollPlacementSpec]) -> Result<usize, String> {
+    if specs.is_empty() {
+        return Err(tl!("No matched shots available to place on V2.").to_owned());
+    }
+    session.active_sequence().ok_or_else(|| tl!("No active sequence.").to_owned())?;
+    let mut placed = 0usize;
+    session
+        .edit_group("Auto-Populate B-Roll on V2", |s| {
+            for spec in specs {
+                let track_arg = {
+                    let seq = s.active_sequence().ok_or_else(|| filmcraft_engine::EngineError::Other("no active sequence".into()))?;
+                    if seq.video_tracks.len() >= 2 { json!(seq.video_tracks[1].id.0) } else { json!("new") }
+                };
+                let mut params = json!({
+                    "item": spec.item_id.0,
+                    "track": track_arg,
+                    "time": spec.timeline_start.max(Tick::ZERO).0,
+                    "video": true,
+                    "audio": false,
+                });
+                if let Some(obj) = params.as_object_mut() {
+                    if spec.source_in > Tick::ZERO {
+                        obj.insert("sourceIn".into(), json!(spec.source_in.0));
+                    }
+                    if spec.duration > Tick::ZERO {
+                        obj.insert("duration".into(), json!(spec.duration.0));
+                    }
+                }
+                s.execute("timeline.place", params)?;
+                placed += 1;
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(placed)
+}
+
+fn request_auto_broll_for_io(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        app.ai_advice.auto_broll_error = Some(tl!("This FilmCraft build has no AI packaging analyzer hook configured.").to_owned());
+        return;
+    };
+    let (start, end) = if let Some(r) = RangeAnchor::current(app) {
+        (r.start, r.end)
+    } else if let Some((s, e, _)) = selected_clips_range(&app.session) {
+        (s, e)
+    } else {
+        app.ai_advice.auto_broll_error = Some(tl!("Mark In/Out (I / O) or select a clip on the timeline first.").to_owned());
+        return;
+    };
+    if end <= start {
+        app.ai_advice.auto_broll_error = Some(tl!("Invalid I/O range for Auto-Populate V2.").to_owned());
+        return;
+    }
+    let project_id = active_server_project_id(&app.session).unwrap_or_default();
+    let title = app.session.project.name.clone();
+    let start_ms = tick_to_ms(start);
+    let end_ms = tick_to_ms(end);
+    let srt = extract_range_srt(&app.session, start, end).map(|(s, _)| s).unwrap_or_default();
+    let segs = collect_range_segments(&app.session, start, end);
+    let seg_json: Vec<serde_json::Value> = segs
+        .iter()
+        .map(|s| {
+            json!({
+                "file_id": s.file_id,
+                "source_in_sec": s.source_in_sec,
+                "duration_sec": s.duration_sec,
+                "timeline_offset_sec": s.timeline_offset_sec,
+                "speed": s.speed,
+            })
+        })
+        .collect();
+    let advice_json: Vec<serde_json::Value> = app
+        .ai_advice
+        .doc
+        .as_ref()
+        .map(|d| {
+            d.sentences
+                .iter()
+                .map(|s| {
+                    json!({
+                        "start_ms": s.start_ms,
+                        "end_ms": s.end_ms,
+                        "text": s.text,
+                        "needs_action": s.needs_action,
+                        "primary_technique": s.primary_technique,
+                        "editor_action": s.editor_action,
+                        "highlight_keywords": s.highlight_keywords,
+                        "asset_search_terms": s.asset_search_terms,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.auto_broll_error = None;
+    app.ai_advice.auto_broll_queue.clear();
+    app.ai_advice.auto_broll_failed_paths.clear();
+    app.ai_advice.auto_broll_pending = Some(rx);
+    app.ui.status = tl!("Analyzing I/O speech and matching visuals from Project AI Assets + FilmLibrary…").to_owned();
+    hook(
+        "auto-broll-io".to_owned(),
+        json!({
+            "project_id": project_id,
+            "title": title,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "srt": srt,
+            "segments": seg_json,
+            "advice_sentences": advice_json,
+            "max_beats": 10,
+        }),
+        Box::new(move |result| {
+            let parsed = result.and_then(|val| serde_json::from_value::<AutoBrollResponse>(val).map_err(|e| e.to_string()));
+            let _ = tx.send(parsed);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn poll_auto_broll(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if let Some(rx) = app.ai_advice.auto_broll_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(resp)) => {
+                app.ai_advice.auto_broll_error = None;
+                app.ai_advice.auto_broll_failed_paths.clear();
+                app.ai_advice.auto_broll_queue = resp.placements.clone();
+                app.ai_advice.auto_broll_results = resp.placements;
+                app.ai_advice.auto_broll_results_open = true;
+                ctx.request_repaint();
+            }
+            Ok(Err(err)) => {
+                app.ai_advice.auto_broll_error = Some(err.clone());
+                app.ui.status = err;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.auto_broll_pending = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    if let Some((vpath, rx)) = app.ai_advice.auto_broll_import_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(_)) => {
+                ctx.request_repaint();
+            }
+            Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                app.ai_advice.auto_broll_failed_paths.insert(vpath);
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.auto_broll_import_pending = Some((vpath, rx));
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+        }
+    }
+
+    if !app.ai_advice.auto_broll_queue.is_empty() {
+        advance_auto_broll_imports_and_commit(app, ctx);
+    }
+}
+
+fn advance_auto_broll_imports_and_commit(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let next_missing = app
+        .ai_advice
+        .auto_broll_queue
+        .iter()
+        .find(|p| {
+            !app.ai_advice.auto_broll_failed_paths.contains(&p.virtual_path)
+                && find_project_item_by_path(&app.session, &p.virtual_path).is_none()
+                && (p.proxy_path.is_empty() || find_project_item_by_path(&app.session, &p.proxy_path).is_none())
+        })
+        .cloned();
+    if let Some(missing) = next_missing {
+        if let Some(hook) = &app.hooks.import_server_media {
+            let bin = if missing.bin_category == "film_library" {
+                vec![tl!("AI Assets").to_owned(), tl!("FilmLibrary Shots").to_owned()]
+            } else {
+                bin_path_for_category(&missing.bin_category)
+            };
+            let req = crate::hooks::ServerMediaImport {
+                virtual_path: missing.virtual_path.clone(),
+                file_url: missing.file_url.clone(),
+                bytes: missing.bytes,
+                proxy_path: (!missing.proxy_path.is_empty()).then(|| missing.proxy_path.clone()),
+                proxy_url: (!missing.proxy_url.is_empty()).then(|| missing.proxy_url.clone()),
+                proxy_bytes: missing.proxy_bytes,
+                bin_path: bin,
+            };
+            let (tx, rx) = mpsc::channel();
+            let ctx_clone = ctx.clone();
+            app.ai_advice.auto_broll_import_pending = Some((missing.virtual_path, rx));
+            hook(
+                req,
+                Box::new(move |res| {
+                    let _ = tx.send(res);
+                    ctx_clone.request_repaint();
+                }),
+            );
+            return;
+        }
+        app.ai_advice.auto_broll_failed_paths.insert(missing.virtual_path);
+    }
+
+    let queue = std::mem::take(&mut app.ai_advice.auto_broll_queue);
+    let mut specs = Vec::new();
+    let mut proj_cnt = 0usize;
+    let mut lib_cnt = 0usize;
+    for p in &queue {
+        let item_id = find_project_item_by_path(&app.session, &p.virtual_path)
+            .or_else(|| (!p.proxy_path.is_empty()).then(|| find_project_item_by_path(&app.session, &p.proxy_path)).flatten());
+        if let Some(id) = item_id {
+            specs.push(AutoBrollPlacementSpec {
+                item_id: id,
+                source_in: Tick::from_seconds_f64(p.source_in_sec.max(0.0)),
+                duration: Tick::from_seconds_f64(p.duration_sec.max(1.5)),
+                timeline_start: Tick::from_seconds_f64(p.timeline_start_sec.max(0.0)),
+            });
+            if p.source_kind == "project_asset" {
+                proj_cnt += 1;
+            } else {
+                lib_cnt += 1;
+            }
+        }
+    }
+    match apply_auto_broll_batch(&mut app.session, &specs) {
+        Ok(placed) => {
+            if let Some(first) = specs.first() {
+                app.session.set_playhead(first.timeline_start);
+            }
+            app.ui.status =
+                tlf!("Placed {count} visuals on V2 ({proj} Project + {lib} FilmLibrary, Ctrl+Z to undo).", count = placed, proj = proj_cnt, lib = lib_cnt);
+        }
+        Err(err) => {
+            app.ai_advice.auto_broll_error = Some(err.clone());
+            app.ui.status = err;
+        }
+    }
+    ctx.request_repaint();
+}
+
+fn draw_auto_broll_status(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    let busy = app.ai_advice.auto_broll_pending.is_some() || !app.ai_advice.auto_broll_queue.is_empty();
+    let has_err = app.ai_advice.auto_broll_error.is_some();
+    let has_res = !app.ai_advice.auto_broll_results.is_empty();
+    if !busy && !has_err && !has_res {
+        return;
+    }
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 18))
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 185, 129, 95)))
+        .corner_radius(5.0)
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let msg = if app.ai_advice.auto_broll_pending.is_some() {
+                        tl!("Matching visuals from Project AI Assets + FilmLibrary…")
+                    } else {
+                        tl!("Importing & placing matched clips onto V2…")
+                    };
+                    ui.label(RichText::new(msg).font(Tokens::semibold(10.5)).color(t.text));
+                });
+                return;
+            }
+            if let Some(err) = app.ai_advice.auto_broll_error.clone() {
+                ui.label(RichText::new(err).size(10.5).color(Color32::from_rgb(239, 68, 68)));
+                return;
+            }
+            let open = app.ai_advice.auto_broll_results_open;
+            let count = app.ai_advice.auto_broll_results.len();
+            ui.horizontal(|ui| {
+                let arrow = if open { "▾" } else { "▸" };
+                let lbl = tlf!("{arrow} Auto-Populated V2 ({count} shots · Ctrl+Z undo)", arrow = arrow, count = count);
+                if ui.add(egui::Button::new(RichText::new(&lbl).font(Tokens::semibold(10.5)).color(Color32::from_rgb(16, 185, 129))).frame(false)).clicked() {
+                    app.ai_advice.auto_broll_results_open = !app.ai_advice.auto_broll_results_open;
+                }
+            });
+            if !app.ai_advice.auto_broll_results_open {
+                return;
+            }
+            let mut seek_to: Option<Tick> = None;
+            egui::ScrollArea::vertical().id_salt("ai-advice-auto-broll-list").max_height(130.0).show(ui, |ui| {
+                for p in &app.ai_advice.auto_broll_results {
+                    ui.horizontal(|ui| {
+                        let tc = ui.add(
+                            egui::Button::new(RichText::new(&p.timecode).font(Tokens::mono(10.0)).color(t.accent))
+                                .fill(t.panel_bg)
+                                .stroke(Stroke::new(1.0, t.separator))
+                                .corner_radius(3.0),
+                        );
+                        if tc.clicked() {
+                            seek_to = Some(Tick::from_seconds_f64(p.timeline_start_sec));
+                        }
+                        let src_tag = if p.source_kind == "project_asset" { tl!("Project") } else { tl!("Library") };
+                        paint_subtle_tag(
+                            ui,
+                            src_tag,
+                            if p.source_kind == "project_asset" { Color32::from_rgb(59, 130, 246) } else { Color32::from_rgb(16, 185, 129) },
+                        );
+                        let desc = format!("{} · {:.1}s", p.source_title, p.duration_sec);
+                        ui.add(egui::Label::new(RichText::new(desc).size(10.5).color(t.text_dim)).truncate());
+                    });
+                }
+            });
+            if let Some(tk) = seek_to {
+                app.session.set_playhead(tk);
+            }
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8214,6 +8616,43 @@ mod tests {
 
         attempted.insert("/server-files/her-id/Her.2013.mp4".into());
         assert!(missing_imported_cards_for_bin_sync(&session, &plan, &attempted).is_empty());
+    }
+
+    #[test]
+    fn apply_auto_broll_batch_places_multiple_v2_clips_in_one_undo_group() {
+        let mut session = test_session();
+        session.execute("file.newSequence", json!({"name": "Seq"})).unwrap();
+        let m1 = session.execute("file.newColorMatte", json!({"name": "Her.mp4", "color": "#aa4422", "seconds": 30.0})).unwrap()["item"].as_u64().unwrap();
+        let m2 = session.execute("file.newColorMatte", json!({"name": "Shot2.mp4", "color": "#2244aa", "seconds": 10.0})).unwrap()["item"].as_u64().unwrap();
+        let specs = vec![
+            AutoBrollPlacementSpec {
+                item_id: ItemId(m1),
+                source_in: Tick::from_seconds_f64(4.0),
+                duration: Tick::from_seconds_f64(4.5),
+                timeline_start: Tick::from_seconds_f64(2.0),
+            },
+            AutoBrollPlacementSpec {
+                item_id: ItemId(m2),
+                source_in: Tick::ZERO,
+                duration: Tick::from_seconds_f64(4.0),
+                timeline_start: Tick::from_seconds_f64(10.0),
+            },
+            AutoBrollPlacementSpec {
+                item_id: ItemId(m1),
+                source_in: Tick::from_seconds_f64(12.0),
+                duration: Tick::from_seconds_f64(5.0),
+                timeline_start: Tick::from_seconds_f64(18.0),
+            },
+        ];
+        let placed = apply_auto_broll_batch(&mut session, &specs).unwrap();
+        assert_eq!(placed, 3);
+        let seq = session.active_sequence().unwrap();
+        assert_eq!(seq.video_tracks[1].items.len(), 3, "all 3 shots must land on V2");
+        assert!(seq.audio_tracks.iter().all(|tr| tr.items.is_empty()), "auto-broll must be video-only");
+
+        // Single Ctrl+Z removes all 3 clips together
+        assert!(session.undo().is_some());
+        assert!(session.active_sequence().unwrap().video_tracks.get(1).is_none_or(|tr| tr.items.is_empty()));
     }
 
     #[test]

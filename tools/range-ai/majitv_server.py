@@ -19,6 +19,7 @@ import clip_asset_search
 import gateway
 import media_downloader
 import media_integrations
+import auto_broll
 import clip_locator
 import openlist_bridge
 import rough_cut
@@ -710,6 +711,21 @@ class Handler(SimpleHTTPRequestHandler):
                 min_silence_sec=float(parsed.get("min_silence_sec") or 0.75),
                 pad_sec=float(parsed.get("pad_sec") or 0.12),
                 noise_db=float(parsed.get("noise_db") or -32.0),
+            )
+            return self.json(result)
+
+        if sub == "/auto-broll-io" and self.command == "POST":
+            parsed = self._read_json_dict(1024 * 1024)
+            result = auto_broll.plan_auto_broll_for_io(
+                self.server.storage,
+                project_id=parsed.get("project_id") if isinstance(parsed.get("project_id"), str) else "",
+                title=parsed.get("title") if isinstance(parsed.get("title"), str) else "",
+                start_ms=int(parsed.get("start_ms") or 0),
+                end_ms=int(parsed.get("end_ms") or 0),
+                srt=parsed.get("srt") if isinstance(parsed.get("srt"), str) else "",
+                segments=parsed.get("segments") if isinstance(parsed.get("segments"), list) else [],
+                advice_sentences=parsed.get("advice_sentences") if isinstance(parsed.get("advice_sentences"), list) else [],
+                max_beats=int(parsed.get("max_beats") or 8),
             )
             return self.json(result)
 
