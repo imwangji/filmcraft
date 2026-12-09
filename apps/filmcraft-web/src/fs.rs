@@ -30,6 +30,12 @@ const READ_AHEAD: u64 = 3;
 pub const CACHE_BUDGET: usize = 384 << 20;
 /// Largest Blob `read_file` will load whole (captions, interchange documents, projects).
 const WHOLE_FILE_MAX: u64 = 256 << 20;
+/// Cooldown before a previously failed chunk fetch is automatically retried (ms).
+/// Prevents a single transient network blip or brief server restart from permanently
+/// poisoning a media file into `MEDIA UNREADABLE`.
+const FAILED_RETRY_COOLDOWN_MS: f64 = 3_000.0;
+/// Backoff delays (ms) between automatic retries of transient remote Range chunk fetches.
+const REMOTE_FETCH_RETRY_DELAYS_MS: [i32; 2] = [150, 450];
 
 #[derive(Clone)]
 enum Backing {
@@ -51,7 +57,7 @@ struct Fs {
     bytes: usize,
     clock: u64,
     inflight: HashSet<(u32, u64)>,
-    failed: HashMap<(u32, u64), String>,
+    failed: HashMap<(u32, u64), (String, f64)>,
     /// Called when fetched bytes arrive (repaint the UI so pending frames are retried).
     on_data: Option<Rc<dyn Fn()>>,
     /// Called after a file was written (path, bytes): the app offers it as a download.
@@ -300,7 +306,7 @@ pub async fn prefetch_with_progress(path: &str, a: u64, b: u64, cancelled: impl 
             let fs = fs.borrow();
             let mut bytes = 0u64;
             for c in c0..c1 {
-                if let Some(err) = fs.failed.get(&(id, c)) {
+                if let Some((err, _)) = fs.failed.get(&(id, c)) {
                     return (bytes, Some(err.clone()));
                 }
                 if fs.chunks.contains_key(&(id, c)) {
@@ -377,28 +383,70 @@ impl Fs {
     }
 }
 
-async fn fetch_remote_chunk(url: &str, a: u64, b: u64) -> Result<Vec<u8>, wasm_bindgen::JsValue> {
-    if a >= b {
-        return Ok(Vec::new());
+fn monotonic_ms() -> f64 {
+    DOWNLOAD_CLOCK.with(|clock| clock.elapsed().as_secs_f64() * 1000.0)
+}
+
+fn is_retryable_http_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn active_failure_for(failed: &mut HashMap<(u32, u64), (String, f64)>, id: u32, missing: &[u64], now_ms: f64) -> Option<String> {
+    let mut expired = Vec::new();
+    let mut active = None;
+    for &c in missing {
+        if let Some((err, at)) = failed.get(&(id, c)) {
+            if now_ms - *at >= FAILED_RETRY_COOLDOWN_MS {
+                expired.push((id, c));
+            } else if active.is_none() {
+                active = Some(err.clone());
+            }
+        }
     }
-    let window = web_sys::window().ok_or_else(|| wasm_bindgen::JsValue::from_str("no window"))?;
+    for key in expired {
+        failed.remove(&key);
+    }
+    active
+}
+
+async fn fetch_remote_chunk_once(window: &web_sys::Window, url: &str, a: u64, b: u64) -> Result<Vec<u8>, (wasm_bindgen::JsValue, bool)> {
     let init = web_sys::RequestInit::new();
     init.set_method("GET");
     init.set_mode(web_sys::RequestMode::SameOrigin);
-    let request = web_sys::Request::new_with_str_and_init(url, &init)?;
-    request.headers().set("Range", &format!("bytes={a}-{}", b - 1))?;
-    let response: web_sys::Response = JsFuture::from(window.fetch_with_request(&request)).await?.dyn_into()?;
+    let request = web_sys::Request::new_with_str_and_init(url, &init).map_err(|e| (e, false))?;
+    request.headers().set("Range", &format!("bytes={a}-{}", b - 1)).map_err(|e| (e, false))?;
+    let response: web_sys::Response = JsFuture::from(window.fetch_with_request(&request)).await.map_err(|e| (e, true))?.dyn_into().map_err(|e| (e, true))?;
     let status = response.status();
     if status != 206 && !(status == 200 && a == 0) {
-        return Err(wasm_bindgen::JsValue::from_str(&format!("{url}: HTTP {status}")));
+        return Err((wasm_bindgen::JsValue::from_str(&format!("{url}: HTTP {status}")), is_retryable_http_status(status)));
     }
-    let buf = JsFuture::from(response.array_buffer()?).await?;
+    let buf = JsFuture::from(response.array_buffer().map_err(|e| (e, true))?).await.map_err(|e| (e, true))?;
     let mut data = js_sys::Uint8Array::new(&buf).to_vec();
     let expected = (b - a) as usize;
     if status == 200 && data.len() > expected {
         data.truncate(expected);
     }
     Ok(data)
+}
+
+async fn fetch_remote_chunk(url: &str, a: u64, b: u64) -> Result<Vec<u8>, wasm_bindgen::JsValue> {
+    if a >= b {
+        return Ok(Vec::new());
+    }
+    let window = web_sys::window().ok_or_else(|| wasm_bindgen::JsValue::from_str("no window"))?;
+    for attempt in 0..=REMOTE_FETCH_RETRY_DELAYS_MS.len() {
+        match fetch_remote_chunk_once(&window, url, a, b).await {
+            Ok(data) => return Ok(data),
+            Err((err, retryable)) => {
+                if retryable && let Some(&delay_ms) = REMOTE_FETCH_RETRY_DELAYS_MS.get(attempt) {
+                    sleep(delay_ms).await;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(wasm_bindgen::JsValue::from_str("remote chunk fetch exhausted retries"))
 }
 
 /// Start fetching chunk `c` of stream `id` unless it is cached or already on its way.
@@ -443,7 +491,7 @@ fn request(id: u32, c: u64) {
                         fs.evict();
                     }
                     Err(e) => {
-                        fs.failed.insert((id, c), format!("{e:?}"));
+                        fs.failed.insert((id, c), (format!("{e:?}"), monotonic_ms()));
                     }
                 }
             }
@@ -479,7 +527,8 @@ impl ByteReader for BlobReader {
             let fs = fs.borrow();
             (c0..=c1).filter(|c| !fs.chunks.contains_key(&(self.id, *c))).collect()
         });
-        if let Some(e) = FS.with(|fs| missing.iter().find_map(|c| fs.borrow().failed.get(&(self.id, *c)).cloned())) {
+        let now_ms = monotonic_ms();
+        if let Some(e) = FS.with(|fs| active_failure_for(&mut fs.borrow_mut().failed, self.id, &missing, now_ms)) {
             return Err(io::Error::other(format!("file read failed: {e}")));
         }
         if !missing.is_empty() {
@@ -703,5 +752,22 @@ mod exclusive_write_tests {
             fs.entries.remove(existing);
             fs.entries.remove(fresh);
         });
+    }
+
+    #[test]
+    fn failed_remote_chunks_expire_after_cooldown_and_retry() {
+        let mut failed = HashMap::new();
+        failed.insert((7, 10), ("Failed to fetch".to_owned(), 1_000.0));
+        // Inside cooldown: failure is reported so callers don't spin tightly.
+        assert_eq!(active_failure_for(&mut failed, 7, &[10], 2_500.0).as_deref(), Some("Failed to fetch"));
+        assert!(failed.contains_key(&(7, 10)));
+        // Past cooldown (3s): stale failure is evicted so BlobReader re-fetches and self-heals.
+        assert_eq!(active_failure_for(&mut failed, 7, &[10], 4_001.0), None);
+        assert!(!failed.contains_key(&(7, 10)));
+        // Transient statuses retry while 404/416 fail fast.
+        assert!(is_retryable_http_status(502));
+        assert!(is_retryable_http_status(503));
+        assert!(!is_retryable_http_status(404));
+        assert!(!is_retryable_http_status(416));
     }
 }
