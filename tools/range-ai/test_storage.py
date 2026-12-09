@@ -1982,6 +1982,78 @@ class ServerApiTests(unittest.TestCase):
                 time.sleep(0.1)
             self.assertIn(jid, yt_called)
 
+    def test_torrent_title_relevance_filter_and_mkv_remux_to_mp4(self) -> None:
+        import openlist_bridge
+        import proxies as proxies_mod
+
+        # 1. Relevance filter rejects unrelated anime/TV spam while accepting real movies/documentaries
+        self.assertFalse(
+            openlist_bridge._torrent_matches_title(
+                "The.Laid-Off.Cheat-Granting.Mage.Enjoys.a.Second.Lease.on.Life.S01E10.1080p.mkv",
+                "The Age of AI",
+                "The Age of AI: And Our Human Future",
+            )
+        )
+        self.assertFalse(
+            openlist_bridge._torrent_matches_title(
+                "visionquest.s01e08.1080p.web.h264-cakes.mkv",
+                "Carrie 2026 S01E08",
+                "Carrie",
+            )
+        )
+        self.assertTrue(
+            openlist_bridge._torrent_matches_title(
+                "Ghost in the Shell 1995 BluRay 1080p DDP 5 1 x264-hallowed.mkv",
+                "Ghost in the Shell 1995",
+                "攻壳机动队 Ghost in the Shell",
+            )
+        )
+        self.assertTrue(
+            openlist_bridge._torrent_matches_title(
+                "Human Nature 2001 1080p BluRay x264-OFT.mkv",
+                "Human Nature",
+                "Human Nature",
+            )
+        )
+
+        # 2. _ensure_web_mp4 remuxes a real MKV (H.264 + AC3) into a faststart MP4 with AAC audio
+        ffmpeg = proxies_mod.find_ffmpeg()
+        if not ffmpeg:
+            self.skipTest("ffmpeg required for MKV -> MP4 remux test")
+        stage = Path(self.tmp.name) / "mkv_stage"
+        stage.mkdir(parents=True, exist_ok=True)
+        src_mkv = stage / "sample_doc.mkv"
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=320x180:d=1.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.0",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "ac3",
+                str(src_mkv),
+            ],
+            check=True,
+        )
+        out_path, out_name = openlist_bridge._ensure_web_mp4(src_mkv, stage)
+        self.assertEqual(out_name, "sample_doc.mp4")
+        self.assertTrue(out_path.is_file())
+        self.assertFalse(src_mkv.exists())
+        header = out_path.read_bytes()[:12]
+        self.assertEqual(header[4:8], b"ftyp")
+
 
 if __name__ == "__main__":
     unittest.main()

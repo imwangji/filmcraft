@@ -183,15 +183,39 @@ pub async fn import_server_media_into_bin(req: filmcraft_ui_egui::ServerMediaImp
             ensure_bin_path(&mut w.app, root, &bin_dirs)
         })
         .await;
-        let res = import_path(req.virtual_path.clone(), target_bin).await?;
-        res.get("items").and_then(Value::as_array).and_then(|arr| arr.first()).and_then(Value::as_u64).ok_or_else(|| {
-            res.get("errors")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| "导入媒体到工程失败。".to_owned())
-        })?
+        let primary_res = import_path(req.virtual_path.clone(), target_bin).await;
+        let primary_id =
+            primary_res.as_ref().ok().and_then(|res| res.get("items").and_then(Value::as_array).and_then(|arr| arr.first()).and_then(Value::as_u64));
+        if let Some(id) = primary_id {
+            id
+        } else if let (Some(p_path), Some(p_url)) = (req.proxy_path.clone().filter(|s| !s.is_empty()), req.proxy_url.clone().filter(|s| !s.is_empty()))
+            && req.proxy_bytes > 0
+        {
+            // Fallback for legacy un-remuxed large MKV files: import the ready H.264+AAC 720p MP4 proxy cleanly
+            fs::register_remote(&p_path, p_url.clone(), req.proxy_bytes);
+            crate::proxy_cache::ensure_cached(p_path.clone(), p_url, req.proxy_bytes);
+            prewarm(&p_path, req.proxy_bytes).await;
+            let fallback_res = import_path(p_path, target_bin).await?;
+            fallback_res.get("items").and_then(Value::as_array).and_then(|arr| arr.first()).and_then(Value::as_u64).ok_or_else(|| {
+                fallback_res
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "导入媒体到工程失败。".to_owned())
+            })?
+        } else {
+            let res = primary_res?;
+            res.get("items").and_then(Value::as_array).and_then(|arr| arr.first()).and_then(Value::as_u64).ok_or_else(|| {
+                res.get("errors")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "导入媒体到工程失败。".to_owned())
+            })?
+        }
     };
 
     if let (Some(p_path), Some(p_url)) = (req.proxy_path.filter(|s| !s.is_empty()), req.proxy_url.filter(|s| !s.is_empty()))

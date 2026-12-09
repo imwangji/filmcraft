@@ -399,6 +399,127 @@ _TORRENT_NOISE_RE = re.compile(
     r"\b(?:netflix|pbs|nova|bbc|horizon|hbo|disney\+?|apple\s*tv\+?|amazon|prime|youtube|documentary|docuseries|movie|film|full|official|trailer|hd|4k|1080p)\b",
     re.IGNORECASE,
 )
+_TITLE_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "from", "that", "this", "our", "how", "why", "who",
+        "what", "when", "where", "your", "into", "over", "under", "about", "part", "season",
+        "episode", "film", "movie", "documentary", "full", "official", "video",
+    }
+)
+
+
+def _significant_ascii_tokens(text: str) -> list[str]:
+    cleaned = _TORRENT_NOISE_RE.sub(" ", text or "")
+    raw_tokens = re.findall(r"[a-z0-9]+", cleaned.lower())
+    out: list[str] = []
+    for tok in raw_tokens:
+        if len(tok) < 2:
+            continue
+        if re.fullmatch(r"(?:19|20)\d\d", tok) or re.fullmatch(r"s\d+e\d+", tok):
+            continue
+        if tok in _TITLE_STOPWORDS:
+            continue
+        if tok not in out:
+            out.append(tok)
+    return out
+
+
+def _torrent_matches_title(filename: str, query: str, title: str = "") -> bool:
+    """Reject unrelated tracker spam (e.g. random anime) by verifying core title-token overlap."""
+    # Prefer English/ASCII tokens from clean title (pre-colon short title first) or query
+    source = title.split(":", 1)[0] if (title and ":" in title) else (title or query)
+    tokens = _significant_ascii_tokens(source)
+    if not tokens:
+        tokens = _significant_ascii_tokens(query)
+    if not tokens:
+        return True
+    fname_tokens = set(re.findall(r"[a-z0-9]+", (filename or "").lower()))
+    hits = sum(1 for tok in tokens if tok in fname_tokens)
+    needed = 1 if len(tokens) == 1 else max(2, (len(tokens) + 1) // 2)
+    return hits >= min(needed, len(tokens))
+
+
+def _ensure_web_mp4(src_path: Path, stage_dir: Path, *, progress_cb=None) -> tuple[Path, str]:
+    """Remux non-MP4 downloads (especially MKV with EAC3/AC3 5.1) into +faststart H.264+AAC MP4
+    so FilmCraft Web imports them in <100ms with full browser audio compatibility.
+    """
+    import subprocess
+    import proxies as proxies_mod
+
+    if src_path.suffix.lower() == ".mp4":
+        return src_path, src_path.name
+    ffmpeg = proxies_mod.find_ffmpeg()
+    if not ffmpeg or not src_path.is_file():
+        return src_path, src_path.name
+    out_name = f"{src_path.stem}.mp4"
+    out_mp4 = stage_dir / out_name
+    if progress_cb:
+        progress_cb("正在无损封装为浏览器原生 MP4…")
+    # Fast path: copy video stream directly (0 video re-encoding, ~5-12s for 5GB), transcode audio to stereo AAC
+    cmd_copy = [
+        ffmpeg,
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(src_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-ac",
+        "2",
+        "-b:a",
+        "192k",
+        "-movflags",
+        "+faststart",
+        str(out_mp4),
+    ]
+    proc = subprocess.run(cmd_copy, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, check=False)
+    if proc.returncode == 0 and out_mp4.is_file() and out_mp4.stat().st_size > 1024:
+        src_path.unlink(missing_ok=True)
+        return out_mp4, out_name
+    out_mp4.unlink(missing_ok=True)
+    # Fallback: video codec not MP4-muxable (e.g. VP9/MPEG2) -> fast libx264
+    cmd_enc = [
+        ffmpeg,
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(src_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "21",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-ac",
+        "2",
+        "-b:a",
+        "192k",
+        "-movflags",
+        "+faststart",
+        str(out_mp4),
+    ]
+    proc2 = subprocess.run(cmd_enc, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900, check=False)
+    if proc2.returncode == 0 and out_mp4.is_file() and out_mp4.stat().st_size > 1024:
+        src_path.unlink(missing_ok=True)
+        return out_mp4, out_name
+    out_mp4.unlink(missing_ok=True)
+    return src_path, src_path.name
 
 
 def _torrent_query_variants(query: str, title: str = "") -> list[str]:
@@ -450,7 +571,8 @@ def search_torrents_structured(query: str, limit: int = 6, title: str = "") -> d
         )
         raw_text = res.get("text") or ""
         last_preview = raw_text[:500]
-        items = parse_torrent_search_text(raw_text, limit=limit)
+        items = parse_torrent_search_text(raw_text, limit=max(limit * 2, 10))
+        items = [it for it in items if _torrent_matches_title(it.get("filename", ""), variant, title)][: max(1, min(12, int(limit or 6)))]
         if items:
             return {"query": variant, "count": len(items), "results": items, "raw_preview": last_preview}
     return {"query": q, "count": 0, "results": [], "raw_preview": last_preview}
@@ -664,6 +786,11 @@ def _run_openlist_pull_job(store: storage_mod.Storage, job_id: str) -> None:
                 saved_path=str(final_path),
             )
         else:
+            tmp_file, safe_name = _ensure_web_mp4(
+                tmp_file,
+                stage_dir,
+                progress_cb=lambda lbl: _update_pull_job(job_id, status="ingesting", stage_label=lbl, percent=86.0),
+            )
             _update_pull_job(job_id, status="ingesting", stage_label="正在导入工程并生成 720p 代理…", percent=88.0)
             record = store.ingest_local_file(tmp_file, safe_name, move=True)
             file_id = record["id"]
@@ -1162,6 +1289,11 @@ def _run_openlist_auto_ingest_job(store: storage_mod.Storage, job_id: str) -> No
                                 speed=f"{spd:.1f} MB/s",
                             )
 
+            tmp_file, safe_name = _ensure_web_mp4(
+                tmp_file,
+                stage_dir,
+                progress_cb=lambda lbl: project_media_ingest._update_job(job_id, status="ingesting", stage_label=lbl, percent=79.0, speed=""),
+            )
             project_media_ingest._update_job(job_id, status="ingesting", stage_label="正在写入工程素材库…", percent=80.0, speed="")
             record = store.ingest_local_file(tmp_file, safe_name, move=True)
             file_id = record["id"]

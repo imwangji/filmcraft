@@ -180,6 +180,7 @@ pub struct State {
     ingest_poll_pending: Option<Receiver<Result<Vec<SourceIngestJob>, String>>>,
     ingest_last_poll_secs: f64,
     imported_job_ids: HashSet<String>,
+    synced_bin_paths: HashSet<String>,
     pending_project_imports: VecDeque<PendingProjectImport>,
     project_import_pending: Option<(String, PostImportAction, Receiver<Result<u64, String>>)>,
     promote_pending: Option<(String, Receiver<Result<String, String>>)>,
@@ -3734,6 +3735,7 @@ fn sync_project_source_plan_cache(app: &mut FilmcraftApp, ctx: &egui::Context) {
     app.ai_advice.ingest_batch_pending = None;
     app.ai_advice.ingest_poll_pending = None;
     app.ai_advice.imported_job_ids.clear();
+    app.ai_advice.synced_bin_paths.clear();
     app.ai_advice.pending_project_imports.clear();
     app.ai_advice.project_import_pending = None;
     app.ai_advice.promote_pending = None;
@@ -4390,6 +4392,66 @@ fn poll_source_ingest_tasks(app: &mut FilmcraftApp, ctx: &egui::Context) {
     }
 
     poll_project_import_and_locate(app, ctx);
+    reconcile_source_plan_bins(app);
+}
+
+/// Find cards marked imported in `source_plan.json` whose media file is not yet present in the
+/// active project's Media Bin (e.g. finished across reloads or after server-side remux).
+pub fn missing_imported_cards_for_bin_sync(
+    session: &filmcraft_engine::Session,
+    plan: &SourcePlanDoc,
+    already_attempted: &HashSet<String>,
+) -> Vec<(String, crate::hooks::ServerMediaImport)> {
+    let categories: [(&str, &[SourceRecommendation]); 5] = [
+        ("youtube_videos", &plan.youtube_videos),
+        ("documentaries", &plan.documentaries),
+        ("movies", &plan.movies),
+        ("public_materials", &plan.public_materials),
+        ("broll_videos", &plan.broll_videos),
+    ];
+    let mut missing = Vec::new();
+    for (cat_id, items) in categories {
+        for (idx, item) in items.iter().enumerate() {
+            if item.imported_virtual_path.is_empty() || item.imported_file_url.is_empty() || item.imported_bytes == 0 {
+                continue;
+            }
+            if already_attempted.contains(&item.imported_virtual_path) {
+                continue;
+            }
+            let in_bin = find_project_item_by_path(session, &item.imported_virtual_path).is_some()
+                || (!item.imported_proxy_path.is_empty() && find_project_item_by_path(session, &item.imported_proxy_path).is_some());
+            if in_bin {
+                continue;
+            }
+            missing.push((
+                format!("{cat_id}:{idx}"),
+                crate::hooks::ServerMediaImport {
+                    virtual_path: item.imported_virtual_path.clone(),
+                    file_url: item.imported_file_url.clone(),
+                    bytes: item.imported_bytes,
+                    proxy_path: (!item.imported_proxy_path.is_empty()).then(|| item.imported_proxy_path.clone()),
+                    proxy_url: (!item.imported_proxy_url.is_empty()).then(|| item.imported_proxy_url.clone()),
+                    proxy_bytes: item.imported_proxy_bytes,
+                    bin_path: bin_path_for_category(cat_id),
+                },
+            ));
+        }
+    }
+    missing
+}
+
+fn reconcile_source_plan_bins(app: &mut FilmcraftApp) {
+    if app.hooks.import_server_media.is_none() {
+        return;
+    }
+    let Some(plan) = app.ai_advice.source_plan.as_ref() else {
+        return;
+    };
+    let missing = missing_imported_cards_for_bin_sync(&app.session, plan, &app.ai_advice.synced_bin_paths);
+    for (card_key, req) in missing {
+        app.ai_advice.synced_bin_paths.insert(req.virtual_path.clone());
+        app.ai_advice.pending_project_imports.push_back(PendingProjectImport { card_key, req, post_action: PostImportAction::None });
+    }
 }
 
 fn poll_project_import_and_locate(app: &mut FilmcraftApp, ctx: &egui::Context) {
@@ -8131,6 +8193,27 @@ mod tests {
         assert!(session.undo().is_some());
         let still_there = session.active_sequence().unwrap().video_tracks.iter().flat_map(|t| t.items.iter()).any(|it| it.id.0 == clip_id);
         assert!(!still_there);
+    }
+
+    #[test]
+    fn missing_imported_cards_for_bin_sync_finds_cards_missing_from_media_bin() {
+        let session = test_session();
+        let mut plan = SourcePlanDoc::default();
+        plan.movies.push(SourceRecommendation {
+            title: "Her (2013)".into(),
+            imported_virtual_path: "/server-files/her-id/Her.2013.mp4".into(),
+            imported_file_url: "/api/v1/storage/files/her-id/Her.2013.mp4".into(),
+            imported_bytes: 1_900_000_000,
+            ..Default::default()
+        });
+        let mut attempted = HashSet::new();
+        let missing = missing_imported_cards_for_bin_sync(&session, &plan, &attempted);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].0, "movies:0");
+        assert_eq!(missing[0].1.bin_path.last().map(String::as_str), Some(tl!("Movies")));
+
+        attempted.insert("/server-files/her-id/Her.2013.mp4".into());
+        assert!(missing_imported_cards_for_bin_sync(&session, &plan, &attempted).is_empty());
     }
 
     #[test]
