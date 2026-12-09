@@ -353,7 +353,11 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Type", storage.guess_content_type(filename))
         self.send_header("Content-Length", str(length))
         self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Cache-Control", "private, max-age=3600")
+        # Never allow Chromium's HTTP disk cache to serve a cached whole-file HTTP 200
+        # response (from background OPFS proxy pre-download) to subsequent Range requests,
+        # which caused `fs.rs` to reject `HTTP 200` for `a > 0` as `MEDIA UNREADABLE`.
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("Vary", "Range")
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
         self.end_headers()

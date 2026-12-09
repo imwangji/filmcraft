@@ -2320,6 +2320,15 @@ class ServerApiTests(unittest.TestCase):
         self.assertIn("2号AI包装系统", majitv_server.DEFAULT_ANALYZER_START_SCRIPT)
         self.assertGreaterEqual(majitv_server.ANALYZER_TIMEOUT_SEC, 240)
 
+    def test_maji59_stored_media_sends_no_store_and_vary_range(self) -> None:
+        src = Path(self.tmp.name) / "range_cache_guard.mp4"
+        src.write_bytes(b"0123456789ABCDEF" * 64)
+        rec = self.server.storage.ingest_local_file(src, "range_cache_guard.mp4")
+        st, hdrs, _ = self.request("GET", rec["url"], headers={"Range": "bytes=16-63"})
+        self.assertEqual(st, 206)
+        self.assertIn("no-store", hdrs.get("Cache-Control", "").lower())
+        self.assertIn("range", hdrs.get("Vary", "").lower())
+
 
 if __name__ == "__main__":
     unittest.main()
