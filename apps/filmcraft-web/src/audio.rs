@@ -16,7 +16,8 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 /// Seconds of audio kept queued ahead of the worklet.
-const AHEAD_S: f64 = 0.25;
+/// Keep enough headroom (~850 ms) so UI-thread video clip switches on V2 do not starve audio.
+const AHEAD_S: f64 = 0.85;
 /// Frames per posted block.
 const BLOCK: usize = 2048;
 
@@ -135,9 +136,12 @@ impl Handle {
         if s.fill.is_none() {
             return;
         }
+        if s.ctx.state() != web_sys::AudioContextState::Running {
+            let _ = s.ctx.resume();
+        }
         let target = (AHEAD_S * s.ctx.sample_rate() as f64) as u64;
         let mut guard = 0;
-        while s.queued.saturating_sub(Self::estimate(&s)) < target && guard < 16 {
+        while s.queued.saturating_sub(Self::estimate(&s)) < target && guard < 32 {
             guard += 1;
             let mut buf = vec![0f32; BLOCK * 2];
             if let Some(f) = s.fill.as_mut() {

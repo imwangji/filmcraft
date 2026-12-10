@@ -41,6 +41,10 @@ async fn request_packaging_analyzer(endpoint: &str, body: Value, language: Langu
     let url = match endpoint {
         "analyze" => "/api/v1/packaging-analyzer/analyze",
         "analyze-range" => "/api/v1/packaging-analyzer/analyze-range",
+        "render-beat" => "/api/v1/packaging-analyzer/render-beat",
+        "swap-beat" => "/api/v1/packaging-analyzer/swap-beat",
+        "refine-beat" => "/api/v1/packaging-analyzer/refine-beat",
+        "render-status" => "/api/v1/packaging-analyzer/render-status",
         "source-plan" => "/api/v1/packaging-analyzer/source-plan",
         "source-plan-load" => "/api/v1/packaging-analyzer/source-plan-load",
         "source-candidates" => "/api/v1/packaging-analyzer/source-candidates",

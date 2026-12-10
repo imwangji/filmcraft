@@ -216,6 +216,54 @@ pub struct State {
     expanded_sentences: HashSet<String>,
     expanded_source_cards: HashSet<String>,
     ref_thumbs: BTreeMap<String, Option<egui::TextureHandle>>,
+    beat_renders: BTreeMap<String, BeatRenderProgress>,
+    beat_render_start_pending: Option<(String, Tick, Option<ClipId>, Option<PackagingClipMeta>, Receiver<Result<serde_json::Value, String>>)>,
+    beat_render_poll_pending: Option<(String, Receiver<Result<serde_json::Value, String>>)>,
+    beat_render_last_poll_secs: f64,
+    batch_render_queue: VecDeque<BatchBeatJob>,
+    batch_render_total: usize,
+    batch_render_done: usize,
+    feedback_dialog: Option<FeedbackDialogState>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PackagingClipMeta {
+    plan_id: String,
+    beat_index: usize,
+    ref_id: String,
+    render_id: String,
+    narration: String,
+    start_sec: f64,
+    end_sec: f64,
+}
+
+#[derive(Clone, Debug)]
+struct BatchBeatJob {
+    card_key: String,
+    plan_id: String,
+    beat_index: usize,
+    target_tick: Tick,
+    meta: PackagingClipMeta,
+}
+
+#[derive(Clone, Debug)]
+struct FeedbackDialogState {
+    clip_id: ClipId,
+    meta: PackagingClipMeta,
+    feedback: String,
+    swap_reference: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct BeatRenderProgress {
+    render_id: String,
+    status: String,
+    stage: String,
+    error: String,
+    target_tick: Tick,
+    replace_clip: Option<ClipId>,
+    meta: Option<PackagingClipMeta>,
+    placed: bool,
 }
 
 /// Whole-project downloadable source recommendation list (`POST /api/v1/packaging-analyzer/source-plan`).
@@ -260,12 +308,13 @@ pub struct HighlightCue {
     pub label: String,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum PostImportAction {
     None,
     OpenInSource(Option<f64>),
     PlaceOnV2(Option<Tick>),
     PlaceRangeOnV2 { source_in: Option<Tick>, duration: Option<Tick>, target_tick: Option<Tick> },
+    PlacePackagingV2 { target_tick: Tick, replace_clip: Option<ClipId>, meta: Option<PackagingClipMeta> },
 }
 
 struct PendingProjectImport {
@@ -781,6 +830,21 @@ pub fn menu_item(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui,
 /// - When an In/Out range IS also marked, offers both `分析包装方案（I/O 区间）`
 ///   and `分析包装方案（当前片段）` so there is no ambiguity.
 pub fn clip_menu_items(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui) {
+    if let Some((clip_id, meta)) = selected_packaging_clip_info(&app.session) {
+        let busy = app.ai_advice.beat_render_start_pending.is_some() || app.ai_advice.beat_renders.values().any(|r| r.status == "running");
+        let swap_btn = ui.add_enabled(!busy, egui::Button::new("🔄 换一个包装")).on_disabled_hover_text("已有包装正在后台生成，请稍候...");
+        if swap_btn.clicked() {
+            start_swap_or_refine_packaging(app, ctx, clip_id, meta.clone(), None, true);
+            ui.close();
+        }
+        let refine_btn = ui.add_enabled(!busy, egui::Button::new("💬 对这个包装提建议...")).on_disabled_hover_text("已有包装正在后台生成，请稍候...");
+        if refine_btn.clicked() {
+            app.ai_advice.feedback_dialog = Some(FeedbackDialogState { clip_id, meta, feedback: String::new(), swap_reference: false });
+            ui.close();
+        }
+        ui.separator();
+    }
+
     let has_io = enabled(&app.session);
     let has_clip = clip_enabled(&app.session);
 
@@ -887,6 +951,7 @@ pub fn open_for_selected_clips(app: &mut FilmcraftApp, ctx: &egui::Context) -> R
 /// Poll any in-flight packaging analysis, cached project source-plan load, or background
 /// source-plan generation; called once per frame so background jobs never block editing.
 pub fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    poll_beat_renders(app, ctx);
     sync_project_source_plan_cache(app, ctx);
 
     if let Some(rx) = &app.ai_advice.pending {
@@ -1150,6 +1215,32 @@ fn draw_toolbar(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, 
                 app.ui.status = e;
             }
         }
+
+        // Batch one-click produce & place all analyzed sentences onto V2 track.
+        let batch_busy = !app.ai_advice.batch_render_queue.is_empty()
+            || app.ai_advice.beat_render_start_pending.is_some()
+            || app.ai_advice.beat_renders.values().any(|r| r.status == "running");
+        if let Some(doc) = app.ai_advice.doc.clone() {
+            let plan_id = doc.analysis_id.trim().to_owned();
+            if !plan_id.is_empty() && !doc.sentences.is_empty() {
+                let batch_label = if batch_busy && app.ai_advice.batch_render_total > 0 {
+                    format!("正在铺上 V2 轨 ({}/{})...", app.ai_advice.batch_render_done, app.ai_advice.batch_render_total)
+                } else if batch_busy {
+                    "正在生产包装...".to_owned()
+                } else {
+                    format!("一键全部铺上 V2 轨 ({})", doc.sentences.len())
+                };
+                let batch_btn = ui.add_enabled(
+                    !batch_busy,
+                    egui::Button::new(RichText::new(&batch_label).font(Tokens::semibold(11.5)).color(if !batch_busy { Color32::WHITE } else { t.text_dim }))
+                        .fill(if !batch_busy { Color32::from_rgb(124, 58, 237) } else { t.field_bg })
+                        .corner_radius(4.0),
+                );
+                if batch_btn.clicked() {
+                    start_batch_packaging_render(app, ctx, &doc);
+                }
+            }
+        }
     });
 
     if let Some((clip_label, range_tc)) = target_display {
@@ -1282,7 +1373,48 @@ fn draw_sentence_row(
             if seek.on_hover_text(tl!("Jump playhead to this sentence")).clicked() {
                 app.session.set_playhead(start_tick);
             }
+
+            let plan_id = app.ai_advice.doc.as_ref().map(|d| d.analysis_id.clone()).unwrap_or_default();
+            if !plan_id.is_empty() {
+                let render_state = app.ai_advice.beat_renders.get(&card_key).cloned();
+                let is_running = render_state.as_ref().is_some_and(|r| r.status == "running");
+                let is_placed = render_state.as_ref().is_some_and(|r| r.placed);
+                let btn_text = if is_running {
+                    "生产中..."
+                } else if is_placed {
+                    "已上 V2 轨 ✓（重做）"
+                } else {
+                    "生产包装并上轨"
+                };
+                let render_btn = ui.add_enabled(
+                    !is_running && app.ai_advice.beat_render_start_pending.is_none(),
+                    egui::Button::new(RichText::new(btn_text).font(Tokens::semibold(10.5)).color(Color32::WHITE))
+                        .fill(if is_placed { Color32::from_rgb(16, 185, 129) } else { t.accent })
+                        .corner_radius(3.0),
+                );
+                app.auto.add_response(&format!("aiAdvice.sentence.{num}.render"), &render_btn, btn_text);
+                if render_btn.clicked() {
+                    let meta = PackagingClipMeta {
+                        plan_id: plan_id.clone(),
+                        beat_index: s.index.max(num),
+                        ref_id: s.reference_examples.first().map(|r| r.case_id.clone()).unwrap_or_default(),
+                        render_id: String::new(),
+                        narration: s.text.clone(),
+                        start_sec: s.start_ms as f64 / 1000.0,
+                        end_sec: s.end_ms as f64 / 1000.0,
+                    };
+                    start_beat_packaging_render(app, ctx, &card_key, &plan_id, s.index.max(num), start_tick, None, Some(meta));
+                }
+            }
         });
+
+        if let Some(rs) = app.ai_advice.beat_renders.get(&card_key) {
+            if rs.status == "running" && !rs.stage.is_empty() {
+                ui.label(RichText::new(&rs.stage).size(10.5).color(t.hot_text));
+            } else if rs.status == "failed" && !rs.error.is_empty() {
+                ui.label(RichText::new(format!("生产失败：{}", rs.error)).size(10.5).color(Color32::from_rgb(239, 68, 68)));
+            }
+        }
 
         // Full spoken dialogue
         if !s.text.is_empty() {
@@ -1474,6 +1606,489 @@ fn get_or_load_ref_thumb(ctx: &egui::Context, cache: &mut BTreeMap<String, Optio
     });
     cache.insert(key.to_owned(), decoded.clone());
     decoded
+}
+
+/// Returns the active rendering stage label if `clip_id` is currently being swapped or refined.
+pub fn active_clip_render_stage(app: &FilmcraftApp, clip_id: ClipId) -> Option<&str> {
+    app.ai_advice
+        .beat_renders
+        .values()
+        .find(|r| r.status == "running" && r.replace_clip == Some(clip_id))
+        .map(|r| if r.stage.is_empty() { "正在重新生成包装..." } else { r.stage.as_str() })
+}
+
+fn selected_packaging_clip_info(session: &filmcraft_engine::Session) -> Option<(ClipId, PackagingClipMeta)> {
+    let seq = session.active_sequence()?;
+    let clip_id = *session.state.selection.first()?;
+    let (_, clip) = seq.find_item(clip_id)?;
+    let item = session.project.items.get(&clip.item)?;
+    let plan_id = item.metadata.get("pkg_v2_plan_id")?.trim().to_owned();
+    if plan_id.is_empty() {
+        return None;
+    }
+    let beat_index = item.metadata.get("pkg_v2_beat_index").and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
+    let ref_id = item.metadata.get("pkg_v2_ref_id").cloned().unwrap_or_default();
+    let render_id = item.metadata.get("pkg_v2_render_id").cloned().unwrap_or_default();
+    let narration = item.metadata.get("pkg_v2_narration").cloned().unwrap_or_default();
+    let start_sec = clip.start.0 as f64 / TICKS_PER_SECOND as f64;
+    let end_sec = (clip.start.0 + clip.duration.0) as f64 / TICKS_PER_SECOND as f64;
+    Some((clip_id, PackagingClipMeta { plan_id, beat_index, ref_id, render_id, narration, start_sec, end_sec }))
+}
+
+/// Modal dialog for right-click "💬 对这个包装提建议..." + floating live progress pill for active renders.
+pub fn draw_dialogs(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    // 1. Live floating progress pill (bottom-right) whenever any packaging render is running or recently failed
+    let active_render: Option<(String, BeatRenderProgress)> = app
+        .ai_advice
+        .beat_renders
+        .iter()
+        .find(|(_, r)| r.status == "running")
+        .or_else(|| app.ai_advice.beat_renders.iter().rev().find(|(_, r)| r.status == "failed"))
+        .map(|(k, r)| (k.clone(), r.clone()));
+
+    if let Some((card_key, prog)) = active_render {
+        let mut dismiss = false;
+        let t = app.tokens;
+        let is_err = prog.status == "failed";
+        egui::Area::new(egui::Id::unique("ai_packaging_render_toast"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -34.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(t.panel_bg)
+                    .stroke(Stroke::new(1.2, if is_err { Color32::from_rgb(239, 68, 68) } else { Color32::from_rgb(124, 58, 237) }))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(360.0);
+                        ui.horizontal(|ui| {
+                            if !is_err {
+                                ui.spinner();
+                            }
+                            let title = if is_err {
+                                "⚠ 包装重新生成失败"
+                            } else if prog.replace_clip.is_some() {
+                                "🔄 正在重新生成并替换包装..."
+                            } else {
+                                "✨ 正在生产 AI 包装..."
+                            };
+                            ui.label(RichText::new(title).font(Tokens::semibold(12.0)).color(if is_err { Color32::from_rgb(239, 68, 68) } else { t.text }));
+                            if is_err {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("×").clicked() {
+                                        dismiss = true;
+                                    }
+                                });
+                            }
+                        });
+                        if let Some(m) = prog.meta.as_ref() {
+                            ui.label(RichText::new(format!("节拍 #{} · {:.1}s – {:.1}s", m.beat_index, m.start_sec, m.end_sec)).size(11.0).color(t.text_dim));
+                        }
+                        let detail = if is_err { &prog.error } else { &prog.stage };
+                        if !detail.is_empty() {
+                            ui.label(RichText::new(detail).size(11.0).color(if is_err { Color32::from_rgb(239, 68, 68) } else { t.hot_text }));
+                        }
+                    });
+            });
+        if dismiss {
+            app.ai_advice.beat_renders.remove(&card_key);
+        }
+    }
+
+    // 2. Right-click feedback modal dialog
+    let Some(mut dlg) = app.ai_advice.feedback_dialog.take() else {
+        return;
+    };
+    let mut open = true;
+    let mut submit = false;
+    let mut cancel = false;
+
+    egui::Window::new("💬 对这个包装提建议")
+        .id(egui::Id::unique("ai_packaging_feedback_dialog"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_size(egui::vec2(460.0, 270.0))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            let t = app.tokens;
+            ui.label(
+                RichText::new(format!("片段时间：{:.1}s – {:.1}s（节拍 #{}）", dlg.meta.start_sec, dlg.meta.end_sec, dlg.meta.beat_index))
+                    .size(12.0)
+                    .color(t.text_dim),
+            );
+            if !dlg.meta.narration.trim().is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("旁白：{}", dlg.meta.narration)).size(12.0).color(t.text));
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("写下你的修改想法或方向（AI 会按你的意见重做并自动替换当前轨道上的包装）：").size(12.0).color(t.text));
+            ui.add_space(4.0);
+            ui.add(
+                egui::TextEdit::multiline(&mut dlg.feedback)
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("例如：换一张没有水印的高清实景图；把卡片标题改成AI抗衰老；整体色调更暗更有科技感；节奏再紧凑一点..."),
+            );
+            ui.add_space(6.0);
+            ui.checkbox(&mut dlg.swap_reference, "同时换一个参考模板（不勾选则保留当前版式风格，按建议微调）");
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let can_send = !dlg.feedback.trim().is_empty();
+                    let ok_btn = ui.add_enabled(
+                        can_send,
+                        egui::Button::new(RichText::new("按建议重新生成并替换").color(if can_send { Color32::WHITE } else { t.text_dim }))
+                            .fill(if can_send { Color32::from_rgb(124, 58, 237) } else { t.field_bg })
+                            .corner_radius(4.0),
+                    );
+                    if ok_btn.clicked() {
+                        submit = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        });
+
+    if submit {
+        let fb = dlg.feedback.trim().to_owned();
+        start_swap_or_refine_packaging(app, ctx, dlg.clip_id, dlg.meta, Some(fb), dlg.swap_reference);
+    } else if open && !cancel {
+        app.ai_advice.feedback_dialog = Some(dlg);
+    }
+}
+
+fn start_batch_packaging_render(app: &mut FilmcraftApp, ctx: &egui::Context, doc: &AnalysisDoc) {
+    let plan_id = doc.analysis_id.trim().to_owned();
+    if plan_id.is_empty() || doc.sentences.is_empty() {
+        return;
+    }
+    let range_base_sec = app.ai_advice.range.map(|r| r.start.0 as f64 / TICKS_PER_SECOND as f64).unwrap_or(0.0);
+    app.ai_advice.batch_render_queue.clear();
+    for (idx, s) in doc.sentences.iter().enumerate() {
+        let num = idx + 1;
+        let beat_index = s.index.max(num);
+        let card_key = format!("s-{}-{beat_index}", doc.analysis_id);
+        let start_sec = range_base_sec + (s.start_ms as f64 / 1000.0);
+        let end_sec = if s.end_ms > s.start_ms { range_base_sec + (s.end_ms as f64 / 1000.0) } else { start_sec + s.duration_sec.max(1.0) };
+        let target_tick = Tick((start_sec * TICKS_PER_SECOND as f64).round() as i64);
+        let meta = PackagingClipMeta {
+            plan_id: plan_id.clone(),
+            beat_index,
+            ref_id: s.reference_examples.first().map(|r| r.case_id.clone()).unwrap_or_default(),
+            render_id: String::new(),
+            narration: s.text.clone(),
+            start_sec,
+            end_sec,
+        };
+        app.ai_advice.batch_render_queue.push_back(BatchBeatJob { card_key, plan_id: plan_id.clone(), beat_index, target_tick, meta });
+    }
+    app.ai_advice.batch_render_total = app.ai_advice.batch_render_queue.len();
+    app.ai_advice.batch_render_done = 0;
+    app.ui.status = format!("开始批量生产 {} 条 AI 包装并自动铺上 V2 轨道...", app.ai_advice.batch_render_total);
+    pump_batch_render_queue(app, ctx);
+}
+
+fn pump_batch_render_queue(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if app.ai_advice.beat_render_start_pending.is_some() || app.ai_advice.beat_renders.values().any(|r| r.status == "running") {
+        return;
+    }
+    if let Some(job) = app.ai_advice.batch_render_queue.pop_front() {
+        start_beat_packaging_render(app, ctx, &job.card_key, &job.plan_id, job.beat_index, job.target_tick, None, Some(job.meta));
+    }
+}
+
+fn start_swap_or_refine_packaging(
+    app: &mut FilmcraftApp,
+    ctx: &egui::Context,
+    clip_id: ClipId,
+    meta: PackagingClipMeta,
+    user_feedback: Option<String>,
+    swap_reference: bool,
+) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        app.ui.status = "当前环境不支持调用 2 号包装生产服务。".to_owned();
+        return;
+    };
+    let card_key = format!("clip-replace-{}-{}", clip_id.0, meta.beat_index);
+    let target_tick = Tick((meta.start_sec * TICKS_PER_SECOND as f64).round() as i64);
+    let stage_msg = if user_feedback.is_some() {
+        "正在按你的建议重新生成包装（完成后将自动替换当前轨道片段）..."
+    } else {
+        "正在为你换一个全新包装模板并重新渲染（完成后将自动替换当前轨道片段）..."
+    };
+    app.ui.status = stage_msg.to_owned();
+    app.ai_advice.beat_renders.insert(
+        card_key.clone(),
+        BeatRenderProgress {
+            render_id: String::new(),
+            status: "running".to_owned(),
+            stage: stage_msg.to_owned(),
+            error: String::new(),
+            target_tick,
+            replace_clip: Some(clip_id),
+            meta: Some(meta.clone()),
+            placed: false,
+        },
+    );
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.beat_render_start_pending = Some((card_key, target_tick, Some(clip_id), Some(meta.clone()), rx));
+    let exclude = if meta.ref_id.is_empty() { vec![] } else { vec![meta.ref_id.clone()] };
+    let (endpoint, payload) = if let Some(fb) = user_feedback {
+        (
+            "refine-beat",
+            json!({
+                "plan_id": meta.plan_id,
+                "beat_index": meta.beat_index,
+                "user_feedback": fb,
+                "swap_reference": swap_reference,
+                "exclude_ref_ids": exclude,
+                "base_render_id": meta.render_id,
+                "output_format": "mp4",
+                "background_file": "auto",
+            }),
+        )
+    } else {
+        (
+            "swap-beat",
+            json!({
+                "plan_id": meta.plan_id,
+                "beat_index": meta.beat_index,
+                "exclude_ref_ids": exclude,
+                "output_format": "mp4",
+                "background_file": "auto",
+            }),
+        )
+    };
+    hook(
+        endpoint.to_owned(),
+        payload,
+        Box::new(move |res| {
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn start_beat_packaging_render(
+    app: &mut FilmcraftApp,
+    ctx: &egui::Context,
+    card_key: &str,
+    plan_id: &str,
+    beat_index: usize,
+    target_tick: Tick,
+    replace_clip: Option<ClipId>,
+    meta: Option<PackagingClipMeta>,
+) {
+    let Some(hook) = &app.hooks.packaging_analyze else {
+        app.ui.status = "当前环境不支持调用 2 号包装生产服务。".to_owned();
+        return;
+    };
+    app.ai_advice.beat_renders.insert(
+        card_key.to_owned(),
+        BeatRenderProgress {
+            render_id: String::new(),
+            status: "running".to_owned(),
+            stage: "正在提交 2 号系统生产任务（Brave 拉真图 + Storyblocks 动态背景 + Remotion）...".to_owned(),
+            error: String::new(),
+            target_tick,
+            replace_clip,
+            meta: meta.clone(),
+            placed: false,
+        },
+    );
+    let (tx, rx) = mpsc::channel();
+    let ctx_clone = ctx.clone();
+    app.ai_advice.beat_render_start_pending = Some((card_key.to_owned(), target_tick, replace_clip, meta, rx));
+    hook(
+        "render-beat".to_owned(),
+        json!({
+            "plan_id": plan_id,
+            "beat_index": beat_index,
+            "output_format": "mp4",
+            "background_file": "auto",
+            "use_saved_template": true,
+        }),
+        Box::new(move |res| {
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        }),
+    );
+}
+
+fn poll_beat_renders(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if let Some((card_key, target_tick, replace_clip, mut meta, rx)) = app.ai_advice.beat_render_start_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(val)) => {
+                let rid = val.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                let stage = val.get("stage").and_then(|v| v.as_str()).unwrap_or("生产中...").to_owned();
+                if let Some(m) = meta.as_mut() {
+                    if !rid.is_empty() {
+                        m.render_id = rid.clone();
+                    }
+                    if let Some(new_ref) = val.get("new_reference_id").and_then(|v| v.as_str()) {
+                        if !new_ref.is_empty() {
+                            m.ref_id = new_ref.to_owned();
+                        }
+                    }
+                }
+                if rid.is_empty() {
+                    app.ai_advice.beat_renders.insert(
+                        card_key,
+                        BeatRenderProgress {
+                            render_id: String::new(),
+                            status: "failed".to_owned(),
+                            stage: String::new(),
+                            error: "未返回渲染任务编号".to_owned(),
+                            target_tick,
+                            replace_clip,
+                            meta,
+                            placed: false,
+                        },
+                    );
+                } else {
+                    app.ai_advice.beat_renders.insert(
+                        card_key,
+                        BeatRenderProgress {
+                            render_id: rid,
+                            status: "running".to_owned(),
+                            stage,
+                            error: String::new(),
+                            target_tick,
+                            replace_clip,
+                            meta,
+                            placed: false,
+                        },
+                    );
+                    app.ai_advice.beat_render_last_poll_secs = 0.0;
+                }
+            }
+            Ok(Err(err)) => {
+                app.ui.status = format!("包装生产失败：{err}");
+                app.ai_advice.beat_renders.insert(
+                    card_key,
+                    BeatRenderProgress {
+                        render_id: String::new(),
+                        status: "failed".to_owned(),
+                        stage: String::new(),
+                        error: err,
+                        target_tick,
+                        replace_clip,
+                        meta,
+                        placed: false,
+                    },
+                );
+            }
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.beat_render_start_pending = Some((card_key, target_tick, replace_clip, meta, rx));
+            }
+            Err(TryRecvError::Disconnected) => {}
+        }
+    }
+
+    if let Some((card_key, rx)) = app.ai_advice.beat_render_poll_pending.take() {
+        match rx.try_recv() {
+            Ok(Ok(val)) => {
+                let status = val.get("status").and_then(|v| v.as_str()).unwrap_or("running").to_owned();
+                let stage = val.get("stage").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                let err = val.get("error_message").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                let mut import_req: Option<(crate::hooks::ServerMediaImport, Tick, Option<ClipId>, Option<PackagingClipMeta>)> = None;
+                let mut finished_one = false;
+                if let Some(entry) = app.ai_advice.beat_renders.get_mut(&card_key) {
+                    entry.status = status.clone();
+                    entry.stage = stage;
+                    entry.error = err.clone();
+                    if status == "failed" {
+                        finished_one = true;
+                        app.ui.status = format!("包装渲染失败：{err}");
+                    } else if status == "done" && !entry.placed {
+                        finished_one = true;
+                        if let Some(imp) = val.get("imported_file") {
+                            let vp = imp.get("virtual_path").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                            let url = imp.get("file_url").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                            let bytes = imp.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if !vp.is_empty() && !url.is_empty() && bytes > 0 {
+                                entry.placed = true;
+                                if let Some(m) = entry.meta.as_mut() {
+                                    if let Some(ref_id) = val.get("reference_id").and_then(|v| v.as_str()) {
+                                        if !ref_id.is_empty() {
+                                            m.ref_id = ref_id.to_owned();
+                                        }
+                                    }
+                                    if let Some(rid) = val.get("id").and_then(|v| v.as_str()) {
+                                        if !rid.is_empty() {
+                                            m.render_id = rid.to_owned();
+                                        }
+                                    }
+                                }
+                                import_req = Some((
+                                    crate::hooks::ServerMediaImport {
+                                        virtual_path: vp,
+                                        file_url: url,
+                                        bytes,
+                                        proxy_path: None,
+                                        proxy_url: None,
+                                        proxy_bytes: 0,
+                                        bin_path: vec!["2号AI包装".to_owned()],
+                                    },
+                                    entry.target_tick,
+                                    entry.replace_clip,
+                                    entry.meta.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some((req, tick, replace_clip, meta)) = import_req {
+                    let is_replace = replace_clip.is_some();
+                    trigger_project_media_import(app, ctx, &card_key, req, PostImportAction::PlacePackagingV2 { target_tick: tick, replace_clip, meta });
+                    app.ui.status = if is_replace {
+                        "新版包装已生成，正在自动替换时间线上的原片段...".to_owned()
+                    } else {
+                        "包装视频已生产完成，正在自动导入并放到 V2 轨道...".to_owned()
+                    };
+                }
+                if finished_one {
+                    if app.ai_advice.batch_render_total > 0 && app.ai_advice.batch_render_done < app.ai_advice.batch_render_total {
+                        app.ai_advice.batch_render_done += 1;
+                    }
+                    pump_batch_render_queue(app, ctx);
+                }
+            }
+            Ok(Err(_)) | Err(TryRecvError::Disconnected) => {}
+            Err(TryRecvError::Empty) => {
+                app.ai_advice.beat_render_poll_pending = Some((card_key, rx));
+            }
+        }
+    }
+
+    if app.ai_advice.beat_render_poll_pending.is_none() {
+        let next_running =
+            app.ai_advice.beat_renders.iter().find(|(_, r)| r.status == "running" && !r.render_id.is_empty()).map(|(k, r)| (k.clone(), r.render_id.clone()));
+        if let Some((card_key, rid)) = next_running {
+            let now = ctx.input(|i| i.time);
+            if now - app.ai_advice.beat_render_last_poll_secs >= 3.0 {
+                app.ai_advice.beat_render_last_poll_secs = now;
+                if let Some(hook) = &app.hooks.packaging_analyze {
+                    let (tx, rx) = mpsc::channel();
+                    let ctx_clone = ctx.clone();
+                    app.ai_advice.beat_render_poll_pending = Some((card_key, rx));
+                    hook(
+                        "render-status".to_owned(),
+                        json!({ "render_id": rid }),
+                        Box::new(move |res| {
+                            let _ = tx.send(res);
+                            ctx_clone.request_repaint();
+                        }),
+                    );
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        }
+    }
 }
 
 struct PillStyle {
@@ -3328,6 +3943,42 @@ fn poll_project_import_and_locate(app: &mut FilmcraftApp, ctx: &egui::Context) {
                             }
                         }
                     }
+                    PostImportAction::PlacePackagingV2 { target_tick, replace_clip, meta } => {
+                        if let Some(m) = meta.as_ref() {
+                            if let Some(proj_item) = std::sync::Arc::make_mut(&mut app.session.project).items.get_mut(&ItemId(item_id)) {
+                                proj_item.metadata.insert("pkg_v2_plan_id".to_owned(), m.plan_id.clone());
+                                proj_item.metadata.insert("pkg_v2_beat_index".to_owned(), m.beat_index.to_string());
+                                proj_item.metadata.insert("pkg_v2_ref_id".to_owned(), m.ref_id.clone());
+                                proj_item.metadata.insert("pkg_v2_render_id".to_owned(), m.render_id.clone());
+                                proj_item.metadata.insert("pkg_v2_narration".to_owned(), m.narration.clone());
+                            }
+                        }
+                        if let Some(old_clip_id) = replace_clip {
+                            match replace_packaging_clip_in_place(&mut app.session, old_clip_id, ItemId(item_id), target_tick) {
+                                Ok(at) => {
+                                    app.session.set_playhead(at);
+                                    app.ui.status = "已将时间线上的包装片段替换为最新版本（Ctrl+Z 可撤销）。".to_owned();
+                                }
+                                Err(e) => {
+                                    app.ui.status = e;
+                                }
+                            }
+                        } else {
+                            let dur = meta
+                                .as_ref()
+                                .filter(|m| m.end_sec > m.start_sec)
+                                .map(|m| Tick(((m.end_sec - m.start_sec) * TICKS_PER_SECOND as f64).round() as i64));
+                            match place_item_range_on_v2(&mut app.session, ItemId(item_id), None, dur, Some(target_tick)) {
+                                Ok(at) => {
+                                    app.session.set_playhead(at);
+                                    app.ui.status = "已将 2 号 AI 包装放到 V2 轨道（右键片段可换一个包装或提建议）。".to_owned();
+                                }
+                                Err(e) => {
+                                    app.ui.status = e;
+                                }
+                            }
+                        }
+                    }
                 }
                 ctx.request_repaint();
             }
@@ -3488,6 +4139,35 @@ pub fn place_item_range_on_v2(
 /// Place an imported project item onto track `V2` with video-only (`audio: false`).
 pub fn place_item_on_v2(session: &mut filmcraft_engine::Session, item_id: ItemId, target_tick: Option<Tick>) -> Result<Tick, String> {
     place_item_range_on_v2(session, item_id, None, None, target_tick)
+}
+
+fn replace_packaging_clip_in_place(
+    session: &mut filmcraft_engine::Session,
+    old_clip_id: ClipId,
+    new_item_id: ItemId,
+    fallback_tick: Tick,
+) -> Result<Tick, String> {
+    let existing = session.active_sequence().and_then(|seq| seq.find_item(old_clip_id).map(|(track, clip)| (track, clip.start, clip.duration)));
+    if let Some((track_id, start, duration)) = existing {
+        let _ = session.execute("timeline.select", json!({ "clips": [old_clip_id.0] }));
+        let _ = session.execute("edit.clear", json!({}));
+        session
+            .execute(
+                "timeline.place",
+                json!({
+                    "item": new_item_id.0,
+                    "track": track_id.0,
+                    "time": start.0,
+                    "duration": duration.0,
+                    "video": true,
+                    "audio": false,
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(start)
+    } else {
+        place_item_on_v2(session, new_item_id, Some(fallback_tick))
+    }
 }
 
 fn toggle_ia_drawer(app: &mut FilmcraftApp, ctx: &egui::Context, card_key: &str, query: &str) {

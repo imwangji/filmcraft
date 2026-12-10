@@ -317,6 +317,7 @@ impl FilmcraftApp {
                 self.playback.anchor_tick += Tick::from_seconds_f64(played * self.playback.speed);
                 self.playback.anchor_time = now;
                 self.playback.audio_clock = false;
+                self.playback.audio_retry_at = now + AUDIO_RETRY_S;
                 if let Some(a) = self.audio.as_mut() {
                     a.stop();
                 }

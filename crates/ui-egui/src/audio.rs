@@ -4,6 +4,9 @@ use super::{Session, panels};
 /// An output stream can open and then never call back (ALSA with a busy or misconfigured device,
 /// #136); playback must not freeze on it. Devices that are slow to start (Bluetooth) stay well
 /// under this.
+#[cfg(target_arch = "wasm32")]
+pub const AUDIO_STALL_S: f64 = 3.0;
+#[cfg(not(target_arch = "wasm32"))]
 pub const AUDIO_STALL_S: f64 = 1.0;
 
 /// How often (s) playback re-opens the output after its stream or device failed, while playing

@@ -524,6 +524,88 @@ class Handler(SimpleHTTPRequestHandler):
                 raise gateway.Failure("无效的参考片段编号。", 400)
             return self.stream_video(f"{base}/api/clip/{case_id}.mp4", allow_range=True)
 
+        if sub in {"/render-beat", "/swap-beat", "/refine-beat"} and self.command == "POST":
+            length = self.read_content_length(64 * 1024)
+            raw_body = self.read_exact(length)
+            _ensure_analyzer_online(base)
+            target_ep = {
+                "/render-beat": f"{base}/api/renders/beat",
+                "/swap-beat": f"{base}/api/renders/swap-beat",
+                "/refine-beat": f"{base}/api/renders/refine-beat",
+            }[sub]
+            req = Request(
+                target_ep,
+                data=raw_body,
+                method="POST",
+                headers={"Content-Type": "application/json; charset=utf-8"},
+            )
+            try:
+                with _direct_opener().open(req, timeout=30) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                return self.json(data)
+            except HTTPError as exc:
+                detail = ""
+                try:
+                    detail = exc.read().decode("utf-8", errors="ignore")[:240]
+                except Exception:
+                    pass
+                raise gateway.Failure(f"包装生产请求失败（HTTP {exc.code}）{(': ' + detail) if detail else ''}。", 502) from None
+            except (URLError, OSError):
+                raise gateway.Failure(f"无法连接 2 号包装渲染服务（{base}）。", 502) from None
+
+        if sub == "/render-status" and self.command == "POST":
+            length = self.read_content_length(32 * 1024)
+            raw_body = self.read_exact(length)
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise gateway.Failure("请求内容不是有效的 JSON。", 400) from None
+            render_id = str(parsed.get("render_id") or "").strip()
+            if not ANALYZER_ID.fullmatch(render_id):
+                raise gateway.Failure("无效的渲染任务编号。", 400)
+            req = Request(f"{base}/api/renders/{render_id}", method="GET")
+            try:
+                with _direct_opener().open(req, timeout=20) as resp:
+                    job = json.loads(resp.read().decode("utf-8"))
+            except HTTPError as exc:
+                raise gateway.Failure(f"查询渲染状态失败（HTTP {exc.code}）。", 502) from None
+            except (URLError, OSError):
+                raise gateway.Failure(f"无法连接 2 号包装渲染服务（{base}）。", 502) from None
+
+            if job.get("status") == "done" and job.get("video_url"):
+                cache_dir = self.server.storage.projects_root / "_v2_renders_cache"
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                marker = cache_dir / f"{render_id}.json"
+                if marker.exists():
+                    try:
+                        job["imported_file"] = json.loads(marker.read_text(encoding="utf-8"))
+                    except Exception:
+                        pass
+                if "imported_file" not in job:
+                    video_url = job["video_url"]
+                    dl_url = video_url if video_url.startswith("http") else f"{base}{video_url}"
+                    ext = ".webm" if str(video_url).endswith(".webm") else ".mp4"
+                    tmp_file = cache_dir / f"{render_id}{ext}"
+                    try:
+                        with _direct_opener().open(Request(dl_url, method="GET"), timeout=60) as vresp:
+                            tmp_file.write_bytes(vresp.read())
+                        fname = f"pkg_v2_beat{job.get('beat_index', 0)}_{render_id}{ext}"
+                        rec = self.server.storage.ingest_local_file(tmp_file, fname, move=True)
+                        file_id = rec["id"]
+                        safe_name = rec["name"]
+                        imported_info = {
+                            "file_id": file_id,
+                            "name": safe_name,
+                            "virtual_path": f"/server-files/{file_id}/{safe_name}",
+                            "file_url": f"/api/v1/storage/files/{file_id}/content",
+                            "bytes": int(rec.get("bytes") or rec.get("size") or 0),
+                        }
+                        marker.write_text(json.dumps(imported_info, ensure_ascii=False), encoding="utf-8")
+                        job["imported_file"] = imported_info
+                    except Exception as exc:
+                        job["import_error"] = str(exc)
+            return self.json(job)
+
         if sub == "/source-plan-load" and self.command == "POST":
             if self.headers.get_content_type() != "application/json":
                 raise gateway.Failure("请求类型须为 application/json。", 415)

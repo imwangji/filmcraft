@@ -292,6 +292,33 @@ pub(super) fn draw_clip(
             col,
         );
     }
+    // Non-blocking in-clip loading overlay while AI packaging is regenerating this clip
+    if let Some(stage) = crate::panels::ai_advice::active_clip_render_stage(app, it.id) {
+        let now = ctx.input(|i| i.time);
+        let phase = (now * 0.75).fract() as f32;
+        clip_p.rect_filled(body, 2.0, Color32::from_rgba_unmultiplied(22, 16, 42, 200));
+        clip_p.rect_stroke(body.shrink(0.5), 2.0, Stroke::new(1.5, Color32::from_rgb(167, 139, 250)), egui::StrokeKind::Inside);
+        // Animated indeterminate loading bar along the bottom edge of the clip
+        let bar_h = 3.0_f32.min(body.height() * 0.25);
+        let bar_y = body.max.y - bar_h;
+        let seg_w = (body.width() * 0.38).max(16.0);
+        let x0 = body.min.x - seg_w + (body.width() + seg_w) * phase;
+        let bar_rect = Rect::from_min_max(pos2(x0.max(body.min.x), bar_y), pos2((x0 + seg_w).min(body.max.x), body.max.y));
+        clip_p.rect_filled(bar_rect, 1.5, Color32::from_rgb(167, 139, 250));
+        if w > 36.0 {
+            let short = if w > 150.0 {
+                let mut s: String = stage.chars().take(18).collect();
+                if stage.chars().count() > 18 {
+                    s.push('…');
+                }
+                format!("🔄 {s}")
+            } else {
+                "🔄 生成中...".to_owned()
+            };
+            clip_p.text(body.center(), Align2::CENTER_CENTER, short, Tokens::semibold(11.0), Color32::from_rgb(245, 243, 255));
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
     // corner triangles where the clip reaches the media's first/last frame (no handles)
     let media_dur = app.session.project.item(it.item).map(|i| i.duration());
     let no_head = it.source_in <= Tick::ZERO;

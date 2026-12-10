@@ -193,10 +193,32 @@ pub(crate) fn request_peaks(app: &mut FilmcraftApp, item: ItemId, stream: usize)
     }
     // No source: try again on a later frame instead of leaving the item pending forever.
     let src = app.session.source(item)?;
+    let has_audio = !src.info().audio_streams.is_empty();
+    let now_s = app.now();
     {
         let mut pend = app.tl.peaks_pending.lock().unwrap_or_else(|e| e.into_inner());
         if pend.contains(&pkey) {
             return None;
+        }
+        if has_audio {
+            // Avoid tight retry loops while remote web audio is still streaming in.
+            thread_local! {
+                static LAST_EMPTY_RETRY: std::cell::RefCell<std::collections::HashMap<(ItemId, usize), f64>> =
+                    std::cell::RefCell::new(std::collections::HashMap::new());
+            }
+            let too_soon = LAST_EMPTY_RETRY.with(|m| {
+                let mut map = m.borrow_mut();
+                if let Some(&prev) = map.get(&pkey) {
+                    if now_s - prev < 2.0 {
+                        return true;
+                    }
+                }
+                map.insert(pkey, now_s);
+                false
+            });
+            if too_soon {
+                return None;
+            }
         }
         pend.push(pkey);
     }
@@ -205,7 +227,11 @@ pub(crate) fn request_peaks(app: &mut FilmcraftApp, item: ItemId, stream: usize)
     let dur = src.info().duration;
     let run = move || {
         let out = source_peaks(&*src, stream, dur);
-        peaks.lock().unwrap_or_else(|e| e.into_inner()).insert(pkey, Arc::new(out));
+        // Only cache empty peaks when the source truly has no audio streams; otherwise retry once
+        // the web audio stream becomes readable instead of staying blank forever.
+        if !out.is_empty() || !has_audio {
+            peaks.lock().unwrap_or_else(|e| e.into_inner()).insert(pkey, Arc::new(out));
+        }
         pending.lock().unwrap_or_else(|e| e.into_inner()).retain(|i| *i != pkey);
     };
     #[cfg(not(target_arch = "wasm32"))]
