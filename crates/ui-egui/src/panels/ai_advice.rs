@@ -215,6 +215,7 @@ pub struct State {
     openlist_error: Option<String>,
     expanded_sentences: HashSet<String>,
     expanded_source_cards: HashSet<String>,
+    ref_thumbs: BTreeMap<String, Option<egui::TextureHandle>>,
 }
 
 /// Whole-project downloadable source recommendation list (`POST /api/v1/packaging-analyzer/source-plan`).
@@ -643,6 +644,7 @@ pub struct ReferenceExample {
     pub title: String,
     #[serde(alias = "clip_url")]
     pub video_url: String,
+    pub thumbnail_png_b64: String,
     pub time_tc: String,
     pub visual_chain: Vec<String>,
     pub reason: String,
@@ -1350,8 +1352,33 @@ fn draw_sentence_row(
         }
 
         for (ri, ex) in s.reference_examples.iter().enumerate() {
+            let thumb_tex = (!ex.thumbnail_png_b64.is_empty())
+                .then(|| {
+                    let key = if ex.case_id.is_empty() { format!("{card_key}-ref-{ri}") } else { ex.case_id.clone() };
+                    get_or_load_ref_thumb(ctx, &mut app.ai_advice.ref_thumbs, &key, &ex.thumbnail_png_b64)
+                })
+                .flatten();
             egui::Frame::NONE.fill(t.panel_bg).stroke(Stroke::new(1.0, t.separator)).corner_radius(4.0).inner_margin(egui::Margin::same(7)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                if let Some(tex) = thumb_tex {
+                    let max_w = ui.available_width().min(192.0);
+                    let tex_size = tex.size_vec2();
+                    let aspect = if tex_size.y > 0.0 { tex_size.x / tex_size.y } else { 16.0 / 9.0 };
+                    let img_size = egui::vec2(max_w, (max_w / aspect).max(48.0));
+                    let thumb_btn = ui.add(egui::Image::new((tex.id(), img_size)).corner_radius(4.0).sense(egui::Sense::click()));
+                    // Paint a crisp corner play badge on the thumbnail
+                    let badge_rect = Rect::from_min_max(
+                        egui::pos2(thumb_btn.rect.right() - 40.0, thumb_btn.rect.bottom() - 20.0),
+                        egui::pos2(thumb_btn.rect.right() - 4.0, thumb_btn.rect.bottom() - 4.0),
+                    );
+                    ui.painter().rect_filled(badge_rect, 3.0, Color32::from_black_alpha(190));
+                    ui.painter().text(badge_rect.center(), egui::Align2::CENTER_CENTER, "▶ 6s", Tokens::semibold(9.5), Color32::WHITE);
+                    app.auto.add_response(&format!("aiAdvice.sentence.{num}.ref.{ri}.thumb"), &thumb_btn, tl!("Open Reference Clip"));
+                    if thumb_btn.on_hover_text(tl!("Open Reference Clip")).clicked() && !ex.case_id.is_empty() {
+                        let url = reference_clip_url(&ex.case_id);
+                        crate::links::open(app, ctx, &url);
+                    }
+                }
                 ui.horizontal_wrapped(|ui| {
                     let heading = if !ex.title.is_empty() { ex.title.as_str() } else { ex.case_id.as_str() };
                     ui.label(RichText::new(heading).font(Tokens::semibold(11.5)).color(t.text));
@@ -1409,6 +1436,44 @@ fn toggle_checked(set: &mut HashSet<String>, key: &str, checked: bool) {
     } else {
         set.remove(key);
     }
+}
+
+fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn get_or_load_ref_thumb(ctx: &egui::Context, cache: &mut BTreeMap<String, Option<egui::TextureHandle>>, key: &str, b64: &str) -> Option<egui::TextureHandle> {
+    if let Some(cached) = cache.get(key) {
+        return cached.clone();
+    }
+    let decoded = decode_base64_bytes(b64).and_then(|bytes| {
+        let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?.to_rgba8();
+        let (w, h) = img.dimensions();
+        let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+        Some(ctx.load_texture(format!("ai-advice-ref-thumb-{key}"), color, egui::TextureOptions::LINEAR))
+    });
+    cache.insert(key.to_owned(), decoded.clone());
+    decoded
 }
 
 struct PillStyle {
